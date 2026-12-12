@@ -151,12 +151,32 @@ def run_pip(command, desc=None, live=default_command_live):
     return run(command_args, desc=f"Installing {desc}", errdesc=f"Couldn't install {desc}", live=live)
 
 
-def check_run_python(code: str, *, return_error: bool = False) -> bool | tuple[bool, str]:
-    result = subprocess.run([python, "-c", code], capture_output=True, shell=False)
-    if return_error:
-        return result.returncode == 0, result.stderr
-    else:
-        return result.returncode == 0
+def check_torch_gpu():
+    """Probe the configured device once, using the same torch instance as Forge."""
+    if args.skip_prepare_environment or args.skip_torch_cuda_test or args.cpu or args.directml is not None:
+        return
+
+    import warnings
+
+    failure = None
+    with warnings.catch_warnings(record=True) as messages:
+        warnings.simplefilter("always")
+        try:
+            import torch
+
+            for name in ("cuda", "xpu", "mps"):
+                device = getattr(torch, name, None)
+                if device is not None and device.is_available():
+                    return
+        except (ImportError, OSError, RuntimeError, AssertionError) as exc:
+            failure = exc
+
+    diagnostic = " ".join([str(failure), *(str(item.message) for item in messages)]).lower()
+    if "older driver" in diagnostic or "driver on your system is too old" in diagnostic:
+        raise SystemError("Please update your GPU driver or manually install older version of PyTorch") from failure
+    if "no kernel image" in diagnostic:
+        raise SystemError("Please manually install older version of PyTorch") from failure
+    raise RuntimeError("PyTorch is not able to access any compute device (GPU)") from failure
 
 
 def git_fix_workspace(*args, **kwargs):
@@ -356,24 +376,6 @@ def prepare_environment():
         run(f'"{python}" -m {torch_command}', "Installing torch and torchvision", "Couldn't install torch", live=True)
         startup_timer.record("install torch")
 
-    if not args.skip_torch_cuda_test:
-        TORCH_CHECK: str = """
-import torch
-cuda = hasattr(torch, "cuda") and torch.cuda.is_available()
-xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
-mps = hasattr(torch, "mps") and torch.mps.is_available()
-assert cuda or xpu or mps
-        """
-
-        success, err = check_run_python(TORCH_CHECK, return_error=True)
-        if not success:
-            if "older driver" in str(err).lower():
-                raise SystemError("Please update your GPU driver or manually install older version of PyTorch")
-            if "no kernel image" in str(err).lower():
-                raise SystemError("Please manually install older version of PyTorch")
-            raise RuntimeError("PyTorch is not able to access any compute device (GPU)")
-        startup_timer.record("torch GPU test")
-
     if not is_installed("packaging"):
         run_pip(f"install {packaging_package}", "packaging")
 
@@ -440,7 +442,7 @@ assert cuda or xpu or mps
     if not os.path.isfile(requirements_file):
         requirements_file = os.path.join(script_path, requirements_file)
 
-    if not requirements_met(requirements_file):
+    if not args.skip_install and not requirements_met(requirements_file):
         run_pip(f'install -r "{requirements_file}"', "requirements")
         startup_timer.record("install requirements")
 
@@ -459,11 +461,13 @@ assert cuda or xpu or mps
         git_pull_recursive(extensions_dir)
         startup_timer.record("update extensions")
 
-    if not requirements_met(requirements_file):
+    if not args.skip_install and not requirements_met(requirements_file):
         run_pip(f'install -r "{requirements_file}"', "requirements")
         startup_timer.record("enforce requirements")
 
     if "--exit" in sys.argv:
+        # Setup-only runs never reach initialize_forge().
+        check_torch_gpu()
         print("Exiting because of --exit argument")
         exit(0)
 

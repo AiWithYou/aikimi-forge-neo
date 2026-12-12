@@ -2,8 +2,6 @@ import base64
 import json
 
 import gradio as gr
-from annotator.openpose import decode_json_as_poses, draw_poses
-from annotator.openpose.animalpose import draw_animalposes
 from lib_controlnet.logging import logger
 
 
@@ -40,7 +38,7 @@ class OpenposeEditor:
         self.pose_input = gr.Textbox(visible=False, elem_classes=["cnet-pose-json"])
         # The button to download the pose json.
         self.download_link = gr.HTML(
-            value=f'<a href="" download="">JSON</a>',
+            value='<a href="" download="">JSON</a>',
             visible=False,
             elem_classes=["cnet-download-pose"],
         )
@@ -66,6 +64,9 @@ class OpenposeEditor:
         type_filter: gr.Radio,
     ):
         def render_pose(pose_url: str) -> tuple[dict]:
+            from annotator.openpose import decode_json_as_poses, draw_poses
+            from annotator.openpose.animalpose import draw_animalposes
+
             json_string = parse_data_url(pose_url).decode("utf-8")
             pose = json.loads(json_string)
             if isinstance(pose, list):

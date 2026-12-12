@@ -8,6 +8,7 @@ modules/img2img.py whitespace=cr-at-eol
 modules/launch_utils.py whitespace=cr-at-eol
 modules/progress.py whitespace=cr-at-eol
 modules/sd_models.py whitespace=cr-at-eol
+modules/esrgan_model.py whitespace=cr-at-eol
 modules/ui.py whitespace=cr-at-eol
 modules/ui_common.py whitespace=cr-at-eol
 modules/ui_extra_networks.py whitespace=cr-at-eol

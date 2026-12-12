@@ -7,7 +7,6 @@ import torch
 
 from backend import memory_management
 from backend.args import dynamic_args
-from backend.loader import forge_loader
 from modules import (  # noqa
     cache,
     errors,
@@ -315,16 +314,18 @@ class SdModelData:
 model_data = SdModelData()
 
 
-def unload_model_weights(*args, **kwargs):
-    memory_management.unload_all_models()
-
-    del model_data.sd_model
-
-    model_data.sd_model = FakeInitialModel()
+def _release_checkpoint(replacement=None):
+    # Collect discarded weights before offloading models that still have owners.
+    model_data.sd_model = replacement
     model_data.forge_hash = ""
-
-    memory_management.soft_empty_cache()
     gc.collect()
+    memory_management.unload_all_models()
+    memory_management.soft_empty_cache()
+
+
+def unload_model_weights(*args, **kwargs):
+    modelloader.unload_postprocessing_models()
+    _release_checkpoint(FakeInitialModel())
 
 
 def list_loaded_weights():
@@ -427,11 +428,7 @@ def _forge_model_reload(current_hash):
         if getattr(model_data.sd_model, "end_image", None) is not None:
             _last_frame = model_data.sd_model.end_image.clone()
 
-        model_data.sd_model = None
-        model_data.forge_hash = ""
-        memory_management.unload_all_models()
-        memory_management.soft_empty_cache()
-        gc.collect()
+        _release_checkpoint()
 
     timer.record("unload existing model")
 
@@ -448,6 +445,8 @@ def _forge_model_reload(current_hash):
     dynamic_args.embedding_dir = cmd_opts.embeddings_dir
 
     try:
+        from backend.loader import forge_loader
+
         sd_model = forge_loader(state_dict, additional_state_dicts=additional_state_dicts)
     except Exception:
         model_data.sd_model = FakeInitialModel()

@@ -98,7 +98,7 @@ def adapters() -> dict[str, str]:
 def _lora_files(root: Path):
     shared = getattr(sys.modules.get("modules"), "shared", None)
     walker = getattr(shared, "walk_files", None)
-    if walker is not None:
+    if walker is not None and getattr(shared, "opts", None) is not None:
         yield from (Path(path) for path in walker(str(root), allowed_extensions=[".pt", ".ckpt", ".safetensors"]))
         return
 
@@ -154,7 +154,7 @@ def standard_anima_loras() -> dict[str, str]:
 
 def tokenizer_dir() -> Path:
     bundled = Path(__file__).resolve().parents[1] / "qwen35_tokenizer"
-    if (bundled / "tokenizer.json").is_file():
+    if (bundled / "tokenizer.json.xz").is_file():
         return bundled
     for candidate in (
         root / "qwen35_tokenizer" for root in text_encoder_roots()

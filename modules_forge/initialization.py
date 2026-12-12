@@ -54,6 +54,12 @@ def initialize_forge():
         try_expandable_segments()
         startup_timer.record("expandable_segments")
 
+    # Device selection and allocator configuration must precede the first torch import.
+    from modules.launch_utils import check_torch_gpu
+
+    check_torch_gpu()
+    startup_timer.record("torch GPU test")
+
     from backend import memory_management
 
     startup_timer.record("memory_management")
@@ -93,9 +99,3 @@ def initialize_forge():
     patch_basic.patch_all_basics()
 
     startup_timer.record("patch basics")
-
-    from backend.huggingface import process
-
-    process()
-
-    startup_timer.record("decompress tokenizers")

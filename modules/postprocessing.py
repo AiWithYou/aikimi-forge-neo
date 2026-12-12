@@ -2,7 +2,6 @@ import os
 from contextlib import contextmanager
 from itertools import chain
 
-import av
 import numpy as np
 from PIL import Image
 from tqdm import tqdm
@@ -134,6 +133,8 @@ def run_postprocessing(extras_mode, image, image_folder, input_dir, output_dir, 
 
 @_extras_job()
 def run_postprocessing_video(_mode, _img, _folder, _in_dir, _out_dir, _show, video_input, *args, save_output: bool = True):
+    import av
+
     from modules.video_writer import VideoEncodingCancelled
 
     for script in scripts.scripts_postproc.scripts_in_preferred_order():

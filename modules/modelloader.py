@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-import spandrel
-import spandrel_extra_arches
 import torch
 
 from backend.utils import load_torch_file
@@ -13,7 +12,8 @@ from modules import shared
 from modules.upscaler import Upscaler, UpscalerLanczos, UpscalerNearest, UpscalerNone  # noqa
 from modules.util import load_file_from_url  # noqa
 
-spandrel_extra_arches.install()
+if TYPE_CHECKING:
+    import spandrel
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +94,23 @@ def load_upscalers():
     ]
 
 
+def unload_postprocessing_models():
+    from modules.esrgan_model import UpscalerESRGAN
+    from modules.face_restoration_utils import CommonFaceRestoration
+
+    for entry in shared.sd_upscalers:
+        if isinstance(entry.scaler, UpscalerESRGAN):
+            entry.scaler.model = None
+    for restorer in shared.face_restorers:
+        if isinstance(restorer, CommonFaceRestoration):
+            restorer.unload()
+
+
 def load_spandrel_model(path: os.PathLike, device: torch.device | None, prefer_half: bool = False, *args, **kwargs) -> spandrel.ImageModelDescriptor:
+    import spandrel
+    import spandrel_extra_arches
+
+    spandrel_extra_arches.install(ignore_duplicates=True)
     sd = load_torch_file(path, safe_load=True, device=device)
     model_descriptor = spandrel.ModelLoader(device=device).load_from_state_dict(sd)
 

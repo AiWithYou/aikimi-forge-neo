@@ -4,9 +4,9 @@ PE-I2Iのプロンプト補助、保存済みW4A8モデル、Sparse固定75%、�
 
 | 元画像 | マスク外を固定した結果 |
 |---|---|
-| ![元の赤いカップ](../qwen-image21-v1.3.0/int8.png) | ![マスク外を固定して青くしたカップ](mask-preserved.png) |
+| ![元の赤いカップ](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/qwen-image21-v1.3.0/int8.png) | ![マスク外を固定して青くしたカップ](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/qwen-image21-v1.4.0/mask-preserved.png) |
 
-[モデルが生成した全体画像](model-generated.png)も保存しています。全体画像では細部や背景にも変化があります。固定版は、元画像・生成画像・明示マスクを同じ座標で合成した結果です。マスク外937,341画素のRGBAは、元画像と完全一致しました。境界のぼかしはマスクの内側だけに適用します。
+[モデルが生成した全体画像](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/qwen-image21-v1.4.0/model-generated.png)も保存しています。全体画像では細部や背景にも変化があります。固定版は、元画像・生成画像・明示マスクを同じ座標で合成した結果です。マスク外937,341画素のRGBAは、元画像と完全一致しました。境界のぼかしはマスクの内側だけに適用します。
 
 ## 条件と測定
 

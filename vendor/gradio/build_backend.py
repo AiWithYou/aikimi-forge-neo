@@ -1,10 +1,11 @@
-"""Repackage a verified upstream wheel with Pillow 13-compatible metadata."""
+"""Repackage the verified Gradio wheel with Pillow 13 support and the local JSON codec."""
 
 import base64
 import csv
 import hashlib
 import io
 import json
+import re
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -22,11 +23,25 @@ def patched_metadata():
         raise ValueError("Upstream Gradio metadata identity mismatch")
     old_version = f"Version: {UPSTREAM['upstream_version']}\n".encode()
     old_pillow = b"Requires-Dist: pillow<13.0,>=8.0\n"
-    if source.count(old_version) != 1 or source.count(old_pillow) != 1:
+    old_json = b"Requires-Dist: orjson~=3.0\n"
+    if any(source.count(line) != 1 for line in (old_version, old_pillow, old_json)):
         raise ValueError("Unexpected upstream Gradio requirements")
-    return source.replace(old_version, f"Version: {UPSTREAM['version']}\n".encode()).replace(
-        old_pillow, b"Requires-Dist: pillow<14.0,>=8.0\n"
+    return (
+        source.replace(old_version, f"Version: {UPSTREAM['version']}\n".encode())
+        .replace(old_pillow, b"Requires-Dist: pillow<14.0,>=8.0\n")
+        .replace(old_json, b"")
     )
+
+
+def patch_json_calls(source):
+    if source.count(b"import orjson\n") != 1:
+        raise ValueError("Unexpected Gradio JSON imports")
+    option = rb"(?m)^[ \t]*option=orjson\.OPT_SERIALIZE_NUMPY\s*\|\s*orjson\.OPT_PASSTHROUGH_DATETIME,\r?\n"
+    source = re.sub(option, b"", source)
+    if b"orjson.OPT_" in source:
+        raise ValueError("Unsupported Gradio JSON options")
+    replacement = b"# Modified by Aikimi Forge Neo to use the bundled JSON codec.\nfrom gradio import _aikimi_json\n"
+    return source.replace(b"import orjson\n", replacement).replace(b"orjson.", b"_aikimi_json.")
 
 
 def get_requires_for_build_wheel(config_settings=None):
@@ -57,7 +72,7 @@ def build_from_upstream(source, wheel_directory):
             raise ValueError("Official Gradio wheel metadata mismatch")
         if upstream.read(f"{OLD_DIST_INFO}/WHEEL") != (ROOT / "UPSTREAM-WHEEL").read_bytes():
             raise ValueError("Official Gradio wheel tags mismatch")
-        entries = []
+        entries = [("gradio/_aikimi_json.py", (ROOT / "_aikimi_json.py").read_bytes())]
         for info in upstream.infolist():
             name = info.filename
             path = PurePosixPath(name)
@@ -67,6 +82,8 @@ def build_from_upstream(source, wheel_directory):
                 continue
             target = name.replace(f"{OLD_DIST_INFO}/", f"{DIST_INFO}/", 1)
             content = metadata if name == f"{OLD_DIST_INFO}/METADATA" else upstream.read(info)
+            if name.endswith((".py", ".pyi")) and b"import orjson" in content:
+                content = patch_json_calls(content)
             entries.append((target, content))
 
     output = Path(wheel_directory)

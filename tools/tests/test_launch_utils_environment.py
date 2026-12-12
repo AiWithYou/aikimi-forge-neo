@@ -1,6 +1,10 @@
 import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -8,7 +12,64 @@ from unittest.mock import MagicMock, patch
 from modules import launch_utils
 
 
+@unittest.skipUnless(os.name == "nt", "Windows batch launcher")
+class WindowsLauncherTests(unittest.TestCase):
+    def run_launcher(self, *, existing=True, skip="", directory="test venv"):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copyfile(Path(launch_utils.script_path) / "webui.bat", root / "webui.bat")
+            # Record probes and reject any attempt to use the system-wide uv.
+            (root / "uv.cmd").write_text("@echo uv>>commands.txt\n@exit /b 1\n", encoding="ascii")
+            (root / "python.cmd").write_text("@echo %MODE% %*>>commands.txt\n@exit /b 0\n", encoding="ascii")
+            env = dict(os.environ, PYTHON="call python.cmd", MODE="system", SKIP_VENV=skip, VENV_DIR=directory)
+            if existing:
+                scripts = root / directory / "Scripts"
+                scripts.mkdir(parents=True)
+                (scripts / "Python.exe").touch()
+                (scripts / "activate.bat").write_text('@set "PYTHON=call python.cmd"\n@set MODE=venv\n', encoding="ascii")
+            else:
+                env.update(PYTHON=f'"{sys.executable}"', PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
+                (root / "launch.py").write_text(
+                    'import sys, pathlib\n'
+                    'assert pathlib.Path(sys.prefix) == pathlib.Path("test venv").resolve()\n'
+                    'pathlib.Path("commands.txt").write_text("venv " + " ".join(sys.argv))\n',
+                    encoding="ascii",
+                )
+            subprocess.run(  # noqa: S603 - Run the checked-in batch file in an isolated directory.
+                [os.environ["COMSPEC"], "/d", "/c", "webui.bat --exit"],
+                cwd=root,
+                env=env,
+                input=b"\n",
+                capture_output=True,
+                timeout=90,
+                check=False,
+            )
+            return (root / "commands.txt").read_text("ascii").splitlines()
+
+    def test_existing_venv_needs_no_system_python_or_uv_probe(self):
+        self.assertEqual(self.run_launcher(), ["venv launch.py --exit"])
+
+    def test_first_launch_creates_a_venv_in_the_selected_directory(self):
+        self.assertEqual(self.run_launcher(existing=False), ["venv launch.py --exit"])
+
+    def test_skip_modes_use_the_selected_python(self):
+        self.assertEqual(self.run_launcher(skip="1"), ["system launch.py --exit"])
+        self.assertEqual(self.run_launcher(directory="-"), ["system launch.py --exit"])
+
+
 class RequirementsMetTests(unittest.TestCase):
+    def test_builtin_installers_do_not_request_unused_packages(self):
+        root = Path(launch_utils.script_path)
+        files = (root / "requirements.txt", root / "extensions-builtin/forge_legacy_preprocessors/requirements.txt")
+        for path in files:
+            with self.subTest(file=path.name):
+                self.assertNotRegex(path.read_text("utf8"), r"(?im)^\s*(inflection|svglib|joblib)\b")
+
+    def test_anima_needs_no_separate_installer_process(self):
+        with patch.object(launch_utils, "run") as run:
+            launch_utils.run_extension_installer(Path(launch_utils.script_path) / "extensions-builtin/anima-3-8b")
+        run.assert_not_called()
+
     def _check(self, content, installed):
         with tempfile.TemporaryDirectory() as temp_dir:
             requirements = Path(temp_dir) / "requirements.txt"
@@ -45,7 +106,8 @@ class RequirementsMetTests(unittest.TestCase):
         self.assertFalse(self._check("./vendor/accelerate\n", {"accelerate": "1.15.0"}))
 
     def test_gradio_requires_the_pillow_compatible_distribution(self):
-        self.assertTrue(self._check("./vendor/gradio\n", {"gradio": "6.17.3+aikimi.1"}))
+        self.assertTrue(self._check("./vendor/gradio\n", {"gradio": "6.17.3+aikimi.2"}))
+        self.assertFalse(self._check("./vendor/gradio\n", {"gradio": "6.17.3+aikimi.1"}))
         self.assertFalse(self._check("./vendor/gradio\n", {"gradio": "6.17.3"}))
 
     def test_only_previous_managed_cuda_wheels_are_automatically_upgraded(self):
@@ -91,6 +153,9 @@ class PrepareEnvironmentTests(unittest.TestCase):
     @staticmethod
     def _args(**overrides):
         values = {
+            "cpu": False,
+            "directml": None,
+            "skip_prepare_environment": False,
             "skip_python_version_check": True,
             "reinstall_torch": False,
             "skip_torch_cuda_test": True,
@@ -133,29 +198,80 @@ class PrepareEnvironmentTests(unittest.TestCase):
         self.assertIn("install packaging==26.2", installed)
         self.assertIn("install bitsandbytes==0.49.2", installed)
 
+    def test_normal_launch_defers_the_gpu_probe_until_device_configuration(self):
+        with (
+            patch.object(launch_utils, "args", self._args(skip_torch_cuda_test=False)),
+            patch.object(launch_utils, "is_installed", return_value=True),
+            patch.object(launch_utils, "requirements_met", return_value=True) as check_requirements,
+            patch.object(launch_utils, "_torch_version", return_value=("2.13.0", "cu130")),
+            patch.object(launch_utils.subprocess, "run", side_effect=AssertionError("extra Python process")),
+            patch.object(launch_utils, "git_tag", return_value="test"),
+            patch.object(launch_utils.os, "remove", side_effect=OSError),
+            patch.object(launch_utils.startup_timer, "record"),
+            patch.object(sys, "argv", ["launch.py"]),
+        ):
+            launch_utils.prepare_environment()
+            with patch.object(launch_utils, "check_torch_gpu") as probe, self.assertRaises(SystemExit):
+                sys.argv.append("--exit")
+                launch_utils.prepare_environment()
+            probe.assert_called_once_with()
+            check_requirements.assert_not_called()
+
+    def test_installer_rechecks_pins_after_running_extensions(self):
+        with (
+            patch.object(launch_utils, "args", self._args(skip_install=False)),
+            patch.object(launch_utils, "is_installed", return_value=True),
+            patch.object(launch_utils, "_torch_version", return_value=("2.13.0", "cu130")),
+            patch.object(launch_utils, "_managed_torch_needs_upgrade", return_value=False),
+            patch.object(launch_utils, "requirements_met", side_effect=[True, False]),
+            patch.object(launch_utils, "run_extensions_installers") as install,
+            patch.object(launch_utils, "run_pip") as pip,
+            patch.object(launch_utils, "git_tag", return_value="test"),
+            patch.object(launch_utils.os, "remove", side_effect=OSError),
+            patch.object(launch_utils.startup_timer, "record"),
+            patch.object(sys, "argv", ["launch.py"]),
+        ):
+            launch_utils.prepare_environment()
+        install.assert_called_once()
+        pip.assert_called_once()
+        self.assertIn("requirements.txt", pip.call_args.args[0])
+
     def test_gpu_probe_reports_a_generic_compute_device_error(self):
         with (
             patch.object(launch_utils, "args", self._args(skip_torch_cuda_test=False)),
-            patch.object(launch_utils, "is_installed", return_value=True),
-            patch.object(launch_utils, "check_run_python", return_value=(False, "probe failed")),
-            patch.object(launch_utils, "git_tag", return_value="test"),
-            patch.object(launch_utils.os, "remove", side_effect=OSError),
-            patch.object(launch_utils.startup_timer, "record"),
+            patch.dict(sys.modules, {"torch": SimpleNamespace()}),
+            self.assertRaisesRegex(RuntimeError, "any compute device"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "any compute device"):
-                launch_utils.prepare_environment()
+            launch_utils.check_torch_gpu()
 
     def test_old_driver_probe_keeps_the_manual_pytorch_fallback(self):
+        def old_driver():
+            warnings.warn("older driver", stacklevel=2)
+            return False
+
+        torch = SimpleNamespace(cuda=SimpleNamespace(is_available=old_driver))
         with (
             patch.object(launch_utils, "args", self._args(skip_torch_cuda_test=False)),
-            patch.object(launch_utils, "is_installed", return_value=True),
-            patch.object(launch_utils, "check_run_python", return_value=(False, "older driver")),
-            patch.object(launch_utils, "git_tag", return_value="test"),
-            patch.object(launch_utils.os, "remove", side_effect=OSError),
-            patch.object(launch_utils.startup_timer, "record"),
+            patch.dict(sys.modules, {"torch": torch}),
+            self.assertRaisesRegex(SystemError, "manually install older version of PyTorch"),
         ):
-            with self.assertRaisesRegex(SystemError, "manually install older version of PyTorch"):
-                launch_utils.prepare_environment()
+            launch_utils.check_torch_gpu()
+
+    def test_cpu_directml_and_explicit_skip_do_not_require_cuda(self):
+        for override in ({"cpu": True}, {"directml": 0}, {"skip_prepare_environment": True}, {"skip_torch_cuda_test": True}):
+            args = self._args(**{"skip_torch_cuda_test": False, **override})
+            with self.subTest(override=override), patch.object(launch_utils, "args", args), patch.dict(sys.modules, {"torch": None}):
+                launch_utils.check_torch_gpu()
+
+    def test_supported_accelerators_pass_in_the_current_process(self):
+        for name in ("cuda", "xpu", "mps"):
+            torch = SimpleNamespace(**{name: SimpleNamespace(is_available=lambda: True)})
+            with (
+                self.subTest(device=name),
+                patch.object(launch_utils, "args", self._args(skip_torch_cuda_test=False)),
+                patch.dict(sys.modules, {"torch": torch}),
+            ):
+                launch_utils.check_torch_gpu()
 
 
 if __name__ == "__main__":

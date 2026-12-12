@@ -11,8 +11,7 @@ from typing import Any, Optional, Union, get_args, get_origin
 from unittest.mock import Mock, patch
 
 import gradio as gr
-from inflection import underscore
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import ConfigDict, Field, create_model
 
 from backend.text_processing import parsing
 from backend.text_processing.emphasis import uses_emphasis
@@ -196,19 +195,13 @@ def seed_request_model():
     namespace = {
         "__name__": __name__,
         "inspect": inspect,
-        "underscore": underscore,
         "Optional": Optional,
-        "Any": Any,
-        "BaseModel": BaseModel,
         "ConfigDict": ConfigDict,
         "Field": Field,
         "create_model": create_model,
     }
-    load_boundary_functions("modules/api/models.py", {"API_NOT_ALLOWED"}, namespace)
-    classes = load_classes("modules/api/models.py", {"ModelDef", "PydanticModelGenerator"}, namespace)
-    return classes.PydanticModelGenerator(
-        "SeedRestoreRequest", ProcessingFixture, [{"key": "infotext", "type": str, "default": ""}]
-    ).generate_model()
+    load_boundary_functions("modules/api/models.py", {"API_NOT_ALLOWED", "create_processing_model"}, namespace)
+    return namespace["create_processing_model"](ProcessingFixture, [{"key": "infotext", "type": str, "default": ""}])
 
 
 class SeedRestoreTests(unittest.TestCase):

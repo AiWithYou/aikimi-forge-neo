@@ -11,6 +11,105 @@ from unittest.mock import patch
 
 
 class ApplicationTests(unittest.TestCase):
+    def test_model_and_postprocessing_libraries_load_on_demand(self):
+        deferred = {
+            "av", "backend.loader", "diffusers", "facexlib", "scipy.stats",
+            "skimage.exposure", "spandrel", "spandrel_extra_arches", "torchsde", "transformers",
+        }
+        self.assertEqual(deferred & startup_modules, set())
+
+    def test_generation_request_models_keep_parameter_names_and_defaults(self):
+        from modules.api.models import StableDiffusionImg2ImgProcessingAPI, StableDiffusionTxt2ImgProcessingAPI
+
+        self.assertNotIn("inflection", sys.modules)
+        for model in (StableDiffusionTxt2ImgProcessingAPI, StableDiffusionImg2ImgProcessingAPI):
+            with self.subTest(model=model.__name__):
+                for key, field in model.model_fields.items():
+                    self.assertEqual(key, field.alias)
+                    self.assertEqual(key, key.lower())
+                request = model(prompt="a teapot", override_settings={"key": "value"})
+                self.assertEqual(request.sampler_index, "Euler")
+                self.assertFalse(request.save_images)
+                self.assertEqual(request.override_settings["key"], "value")
+                self.assertNotIn("outpath_samples", model.model_fields)
+        request = StableDiffusionImg2ImgProcessingAPI(init_images=["a"], include_init_images=True)
+        self.assertEqual(request.denoising_strength, 0.75)
+        self.assertNotIn("include_init_images", request.model_dump())
+
+    def test_face_helper_uses_configured_model_directory(self):
+        from modules import face_restoration_utils, shared
+
+        with (
+            patch.object(shared.cmd_opts, "gfpgan_models_path", str(self.root)),
+            patch("facexlib.utils.face_restoration_helper.FaceRestoreHelper") as helper,
+        ):
+            face_restoration_utils.create_face_helper("cpu")
+        self.assertEqual(helper.call_args.kwargs["model_rootpath"], str(self.root))
+
+    def test_brownian_tree_uses_forge_rng_with_repeatable_seeds(self):
+        import torch
+        from k_diffusion.sampling import BrownianTreeNoiseSampler
+
+        from modules import devices, rng
+
+        x = torch.zeros(2, 1, 4, 4)
+        with patch.object(devices, "randn_local", wraps=rng.randn_local) as randn:
+            first = BrownianTreeNoiseSampler(x, 0.1, 1.0, seed=[42, 7], cpu=True)
+            second = BrownianTreeNoiseSampler(x, 0.1, 1.0, seed=[42, 7], cpu=True)
+            self.assertTrue(torch.equal(first(1.0, 0.5), second(1.0, 0.5)))
+            self.assertTrue(randn.called)
+
+    def test_forge_releases_the_previous_upscaler_and_face_models(self):
+        import weakref
+        from unittest.mock import Mock
+
+        from modules import gfpgan_model, modelloader, sd_models, shared
+        from modules.esrgan_model import UpscalerESRGAN
+
+        class Model:
+            def to(self, _device):
+                return self
+
+        upscaler = UpscalerESRGAN(str(self.root))
+        restorer = gfpgan_model.FaceRestorerGFPGAN(str(self.root))
+        restorer.net = Mock()
+        restorer.face_helper = Mock()
+        with (
+            patch.object(shared, "sd_upscalers", upscaler.scalers),
+            patch.object(shared, "face_restorers", [restorer]),
+            patch.object(modelloader, "load_spandrel_model", side_effect=lambda *_args, **_kwargs: Model()) as load,
+        ):
+            first = weakref.ref(upscaler.load_model("a"))
+            self.assertIs(first(), upscaler.load_model("a"))
+            self.assertEqual(load.call_count, 1)
+            second = weakref.ref(upscaler.load_model("b"))
+            self.assertIsNone(first())
+            self.assertIsNotNone(second())
+            sd_models.unload_model_weights()
+            self.assertIsNone(second())
+            self.assertIsNone(restorer.net)
+            self.assertNotIn("face_helper", vars(restorer))
+            upscaler.load_model("b")
+            self.assertEqual(load.call_count, 3)
+
+    def test_discarded_checkpoint_dies_before_remaining_models_move_to_cpu(self):
+        import weakref
+
+        from modules import sd_models
+
+        class Checkpoint:
+            def __init__(self):
+                self.cycle = self
+
+        with patch.object(sd_models.model_data, "sd_model", None):
+            sd_models.model_data.sd_model = Checkpoint()
+            previous = weakref.ref(sd_models.model_data.sd_model)
+            with patch.object(sd_models.memory_management, "unload_all_models", side_effect=lambda: self.assertIsNone(previous())) as offload:
+                sd_models.unload_model_weights()
+            offload.assert_called_once_with()
+            self.assertIsInstance(sd_models.model_data.sd_model, sd_models.FakeInitialModel)
+            self.assertEqual(sd_models.model_data.forge_hash, "")
+
     def setUp(self):
         from modules import paths_internal
 
@@ -324,4 +423,10 @@ if __name__ == "__main__":
         from modules import initialize
 
         initialize.imports()
+        # Register the built-in upscalers and ControlNet without loading weights.
+        from modules import modelloader
+        from modules_forge import supported_controlnet  # noqa: F401
+
+        modelloader.load_upscalers()
+        startup_modules = frozenset(sys.modules)
         unittest.main(argv=[sys.argv[0], *selected_tests], verbosity=2)

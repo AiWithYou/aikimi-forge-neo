@@ -4,8 +4,6 @@ import math
 from functools import partial
 
 import torch
-import torchsde
-from scipy import integrate
 from tqdm.auto import trange
 
 from backend.patcher.base import set_model_options_post_cfg_function
@@ -69,10 +67,20 @@ def default_noise_sampler(x):
     return lambda sigma, sigma_next: torch.randn_like(x)
 
 
+def _torchsde_randn(size, dtype, device, seed):
+    from modules import devices
+
+    return devices.randn_local(seed, size).to(device=device, dtype=dtype)
+
+
 class BatchedBrownianTree:
     """A wrapper around torchsde.BrownianTree that enables batches of entropy"""
 
     def __init__(self, x, t0, t1, seed=None, **kwargs):
+        from torchsde import BrownianTree
+        from torchsde._brownian import brownian_interval
+
+        brownian_interval._randn = _torchsde_randn
         self.cpu_tree = kwargs.pop("cpu", True)
         t0, t1, self.sign = self.sort(t0, t1)
         w0 = kwargs.pop("w0", None)
@@ -90,7 +98,7 @@ class BatchedBrownianTree:
             seed = (seed,)
         if self.cpu_tree:
             t0, w0, t1 = t0.detach().cpu(), w0.detach().cpu(), t1.detach().cpu()
-        self.trees = tuple(torchsde.BrownianTree(t0, w0, t1, entropy=s, **kwargs) for s in seed)
+        self.trees = tuple(BrownianTree(t0, w0, t1, entropy=s, **kwargs) for s in seed)
 
     @staticmethod
     def sort(a, b):
@@ -309,6 +317,8 @@ def sample_dpm_2(model, x, sigmas, extra_args=None, callback=None, disable=None,
 
 
 def linear_multistep_coeff(order, t, i, j):
+    from scipy import integrate
+
     if order - 1 > i:
         raise ValueError(f"Order {order} too high for step {i}")
 

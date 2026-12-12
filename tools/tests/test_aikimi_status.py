@@ -35,22 +35,21 @@ class AikimiStatusTests(unittest.TestCase):
         self.assertEqual(Path(manifest["portrait"]).name, manifest["portrait"])
         self.assertTrue(all(state["message"] for state in manifest["states"].values()))
         with Image.open(ASSET_ROOT / manifest["portrait"]) as pet:
+            self.assertEqual(pet.size, (384, 384))
             self.assertEqual(pet.mode, "RGBA")
             self.assertEqual(pet.n_frames, 1)
             self.assertEqual(pet.getchannel("A").getextrema(), (0, 255))
             self.assertIsNone(pet.getchannel("A").crop((0, 0, pet.width, 1)).getbbox())
 
-    def test_legacy_character_sources_remain_available(self):
-        for name in ("idle", "working", "happy", "troubled"):
-            with self.subTest(name=name):
-                with Image.open(ASSET_ROOT / f"{name}.webp") as image:
-                    self.assertEqual(image.size, (512, 640))
-                    self.assertEqual(image.mode, "RGBA")
-                    self.assertEqual(image.getchannel("A").getextrema(), (0, 255))
+    def test_only_the_current_portrait_and_favicon_are_bundled(self):
+        manifest = json.loads((ASSET_ROOT / "manifest.json").read_text(encoding="utf-8"))
+        images = {path.name for path in ASSET_ROOT.iterdir() if path.suffix.lower() in {".png", ".webp"}}
+        self.assertEqual(images, {manifest["portrait"], "favicon.png"})
 
         with Image.open(ASSET_ROOT / "favicon.png") as favicon:
             self.assertEqual(favicon.size, (128, 128))
             self.assertEqual(favicon.mode, "RGBA")
+            self.assertEqual(favicon.getchannel("A").getextrema(), (0, 255))
 
     def test_model_snapshot_uses_shallow_loader_state(self):
         model_data = SimpleNamespace(

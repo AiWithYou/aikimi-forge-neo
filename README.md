@@ -33,10 +33,16 @@
 
 ### 1. リポジトリをクローンする
 
+`neo` のソースは **ZIPで約13 MiB、展開後は同梱ファイルを含めて約25 MiB** です。Gitの履歴、Python環境、生成モデルには別途空き容量が必要です。
+
+次のコマンドで `neo` の最新コミットだけを取得します。その後は [git pull](#更新方法) で更新できます。既存の環境を更新しても、取得済みのGit履歴は残ります。
+
 ```powershell
-git clone --branch neo https://github.com/AiWithYou/aikimi-forge-neo.git
+git clone --depth 1 --branch neo https://github.com/AiWithYou/aikimi-forge-neo.git
 cd aikimi-forge-neo
 ```
+
+ガイドの作例は閲覧時に GitHub から読み込みます。SDXL・Anima・Krea2 のトークナイザーは圧縮して同梱しているため、辞書の読み込みにネット接続は不要です。
 
 <a id="model-setup"></a>
 
@@ -71,7 +77,7 @@ P-H3の初回セットアップは、WebUIの **H3 Image → P-H3 Image → 準�
 
 | 夜景化 | 縦長への再構成 | 水彩風 |
 | --- | --- | --- |
-| [![夜景化](docs/assets/minimax-h3-image/night.webp)](docs/assets/minimax-h3-image/night.webp) | [![縦長への再構成](docs/assets/minimax-h3-image/portrait.webp)](docs/assets/minimax-h3-image/portrait.webp) | [![水彩風](docs/assets/minimax-h3-image/watercolor.webp)](docs/assets/minimax-h3-image/watercolor.webp) |
+| [![夜景化](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/night.webp)](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/night.webp) | [![縦長への再構成](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/portrait.webp)](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/portrait.webp) | [![水彩風](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/watercolor.webp)](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/watercolor.webp) |
 
 ### Ming Image 0.2 を Aikimi Forge Neo で使う
 
@@ -145,6 +151,8 @@ Qwen公式フルモデル（INT8／W4A8／BF16）は `.\aikimi-qwen-image21-setu
 3. 使いたい画面を開き、生成条件を設定して生成します。詳しい操作や作例は、上の表のモデル名から確認できます。
 
 通常の`LocalSafe`起動は自分のPC内だけで利用し、LANやインターネットへ自動公開しません。初回起動では本体の必要なライブラリも準備します。
+
+起動時の GPU 確認は本体で行います。モデル読み込み、顔補正、動画処理などのライブラリは使うときに読み込むため、起動後にその機能を初めて使う際に準備時間がかかります。
 
 <a id="起動profile"></a>
 

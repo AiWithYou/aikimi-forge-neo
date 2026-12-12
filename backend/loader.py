@@ -49,8 +49,10 @@ def load_huggingface_component(guess, component_name, lib_name, cls_name, repo_p
             cls = getattr(importlib.import_module(lib_name), cls_name)
             return cls.from_pretrained(os.path.join(repo_path, component_name))
         if component_name.startswith("tokenizer"):
+            from backend.huggingface import load_tokenizer
+
             cls = getattr(importlib.import_module(lib_name), cls_name)
-            comp = cls.from_pretrained(os.path.join(repo_path, component_name))
+            comp = load_tokenizer(cls, config_path)
             comp._eventual_warn_about_too_long_sequence = lambda *args, **kwargs: None
             return comp
 

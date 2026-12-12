@@ -1,7 +1,6 @@
 import inspect
 from typing import Any, Literal, Optional
 
-from inflection import underscore
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from modules.processing import StableDiffusionProcessingImg2Img, StableDiffusionProcessingTxt2Img
@@ -25,80 +24,47 @@ API_NOT_ALLOWED = {
 }
 
 
-class ModelDef(BaseModel):
-    """Assistance Class for Pydantic Dynamic Model Generation"""
+def create_processing_model(processing_class, additional_fields):
+    """Expose generation parameters under the same names used by the processing classes."""
+    params = {}
+    for base in inspect.getmro(processing_class):
+        if base is not object:
+            params.update(inspect.signature(base.__init__).parameters)
 
-    field: str
-    field_alias: str
-    field_type: Any
-    field_value: Any
-    field_exclude: bool = False
+    fields = {}
+    for name, param in params.items():
+        if name in API_NOT_ALLOWED:
+            continue
+        # Images are base64 strings in API requests.
+        annotation = str if param.annotation == "Image" else param.annotation
+        default = None if isinstance(param.default, property) else param.default
+        fields[name] = (Optional[annotation], Field(default=default, alias=name, exclude=False))
 
-
-class PydanticModelGenerator:
-    """
-    Takes in created classes and stubs them out in a way FastAPI/Pydantic is happy about:
-    source_data is a snapshot of the default values produced by the class
-    params are the names of the actual keys required by __init__
-    """
-
-    def __init__(
-        self,
-        model_name: str = None,
-        class_instance=None,
-        additional_fields=None,
-    ):
-        def field_type_generator(k, v):
-            field_type = v.annotation
-
-            if field_type == "Image":
-                # images are sent as base64 strings via API
-                field_type = "str"
-
-            return Optional[field_type]
-
-        def merge_class_params(class_):
-            all_classes = list(filter(lambda x: x is not object, inspect.getmro(class_)))
-            parameters = {}
-            for classes in all_classes:
-                parameters = {**parameters, **inspect.signature(classes.__init__).parameters}
-            return parameters
-
-        self._model_name = model_name
-        self._class_data = merge_class_params(class_instance)
-
-        self._model_def = [ModelDef(field=underscore(k), field_alias=k, field_type=field_type_generator(k, v), field_value=None if isinstance(v.default, property) else v.default) for (k, v) in self._class_data.items() if k not in API_NOT_ALLOWED]
-
-        for fields in additional_fields:
-            self._model_def.append(ModelDef(field=underscore(fields["key"]), field_alias=fields["key"], field_type=fields["type"], field_value=fields["default"], field_exclude=fields["exclude"] if "exclude" in fields else False))
-
-    def generate_model(self):
-        """
-        Creates a pydantic BaseModel
-        from the json and overrides provided at initialization
-        """
-        fields = {d.field: (d.field_type, Field(default=d.field_value, alias=d.field_alias, exclude=d.field_exclude)) for d in self._model_def}
-        DynamicModel = create_model(self._model_name, __config__=ConfigDict(populate_by_name=True, frozen=False), **fields)
-        return DynamicModel
+    for item in additional_fields:
+        name = item["key"]
+        fields[name] = (item["type"], Field(default=item["default"], alias=name, exclude=item.get("exclude", False)))
+    return create_model(processing_class.__name__, __config__=ConfigDict(populate_by_name=True), **fields)
 
 
-StableDiffusionTxt2ImgProcessingAPI = PydanticModelGenerator(
-    "StableDiffusionProcessingTxt2Img",
+_SCRIPT_FIELDS = [
+    {"key": "script_name", "type": str | None, "default": None},
+    {"key": "script_args", "type": list, "default": []},
+    {"key": "send_images", "type": bool, "default": True},
+    {"key": "save_images", "type": bool, "default": False},
+    {"key": "alwayson_scripts", "type": dict, "default": {}},
+    {"key": "force_task_id", "type": str | None, "default": None},
+    {"key": "infotext", "type": str | None, "default": None},
+]
+
+StableDiffusionTxt2ImgProcessingAPI = create_processing_model(
     StableDiffusionProcessingTxt2Img,
     [
         {"key": "sampler_index", "type": str, "default": "Euler"},
-        {"key": "script_name", "type": str | None, "default": None},
-        {"key": "script_args", "type": list, "default": []},
-        {"key": "send_images", "type": bool, "default": True},
-        {"key": "save_images", "type": bool, "default": False},
-        {"key": "alwayson_scripts", "type": dict, "default": {}},
-        {"key": "force_task_id", "type": str | None, "default": None},
-        {"key": "infotext", "type": str | None, "default": None},
+        *_SCRIPT_FIELDS,
     ],
-).generate_model()
+)
 
-StableDiffusionImg2ImgProcessingAPI = PydanticModelGenerator(
-    "StableDiffusionProcessingImg2Img",
+StableDiffusionImg2ImgProcessingAPI = create_processing_model(
     StableDiffusionProcessingImg2Img,
     [
         {"key": "sampler_index", "type": str, "default": "Euler"},
@@ -106,15 +72,9 @@ StableDiffusionImg2ImgProcessingAPI = PydanticModelGenerator(
         {"key": "denoising_strength", "type": float, "default": 0.75},
         {"key": "mask", "type": str | None, "default": None},
         {"key": "include_init_images", "type": bool, "default": False, "exclude": True},
-        {"key": "script_name", "type": str | None, "default": None},
-        {"key": "script_args", "type": list, "default": []},
-        {"key": "send_images", "type": bool, "default": True},
-        {"key": "save_images", "type": bool, "default": False},
-        {"key": "alwayson_scripts", "type": dict, "default": {}},
-        {"key": "force_task_id", "type": str | None, "default": None},
-        {"key": "infotext", "type": str | None, "default": None},
+        *_SCRIPT_FIELDS,
     ],
-).generate_model()
+)
 
 
 class TextToImageResponse(BaseModel):

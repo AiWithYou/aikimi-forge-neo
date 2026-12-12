@@ -131,7 +131,7 @@ RTX 3090の通常版INT8・CPU退避で、4 stepsによる新規生成と1枚参
 
 [4枚の原寸画像・元画像・プロンプト全文・測定条件](../../docs/assets/qwen-image21-fun-acc/README.md)
 
-![上段はT2I、下段は元画像の黒い服を緑にするI2I。各行の左は通常版40 steps、右はFun Acc 4 steps](../../docs/assets/qwen-image21-fun-acc/comparison.png)
+![上段はT2I、下段は元画像の黒い服を緑にするI2I。各行の左は通常版40 steps、右はFun Acc 4 steps](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/qwen-image21-fun-acc/comparison.png)
 
 | 用途 | 通常版40 steps | Fun Acc 4 steps | 生成処理の速度比 |
 | --- | ---: | ---: | ---: |

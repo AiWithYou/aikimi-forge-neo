@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from skimage.metrics import structural_similarity
 
 from .color import luminance
 from .frequency import EPSILON, gaussian_blur
@@ -97,6 +96,8 @@ def _weighted_ssim(
     if minimum < 3:
         mse = _weighted_mean(np.square(reference - candidate), weights)
         return float(np.clip(1.0 - 4.0 * mse, -1.0, 1.0))
+    from skimage.metrics import structural_similarity
+
     window = min(7, minimum if minimum % 2 else minimum - 1)
     if bool(np.all(weights >= 1.0 - 1e-7)):
         value = structural_similarity(

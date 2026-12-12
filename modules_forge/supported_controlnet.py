@@ -4,7 +4,6 @@ from collections import OrderedDict
 import torch
 
 from backend import memory_management
-from backend.nn.cnets import cldm
 from backend.operations import using_forge_operations
 from backend.patcher.controlnet import (
     ControlLora,
@@ -166,6 +165,8 @@ class ControlNetPatcher(ControlModelPatcher):
         if control_model is not None:
             logger.info("Reusing ControlNet Model...")
         else:
+            from backend.nn.cnets import cldm
+
             logger.info("Creating ControlNet Model...")
             with using_forge_operations(dtype=unet_dtype, manual_cast_enabled=computation_dtype != unet_dtype):
                 control_model = cldm.ControlNet(**controlnet_config).to(dtype=unet_dtype)

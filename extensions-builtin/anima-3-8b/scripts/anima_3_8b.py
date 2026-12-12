@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import gradio as gr
 from anima3b.files import adapters, standard_anima_loras
-from anima3b.runtime import Anima3BRuntime
 from anima3b.standard_lora import (
     NO_STANDARD_LORA,
     apply_standard_lora_selections,
@@ -37,12 +36,25 @@ def _standard_lora_selection_pairs(
     ]
 
 
+def _runtime_for(model):
+    # Both tabs use the same checkpoint. Its lifetime also owns the encoder weights.
+    runtime = getattr(model, "_anima3b_runtime", None)
+    if runtime is None:
+        from anima3b.runtime import Anima3BRuntime
+
+        runtime = model._anima3b_runtime = Anima3BRuntime()
+    return runtime
+
+
+def _restore(processing):
+    model = getattr(processing, "_anima3b_patched_model", processing.sd_model)
+    runtime = getattr(model, "_anima3b_runtime", None)
+    if runtime is not None:
+        runtime.restore(processing)
+
+
 class Anima3BScript(scripts.Script):
     sorting_priority = 260209301
-
-    def __init__(self):
-        super().__init__()
-        self.runtime = Anima3BRuntime()
 
     def title(self):
         return "Anima 3.8B"
@@ -309,9 +321,15 @@ class Anima3BScript(scripts.Script):
         **kwargs,
     ):
         del standard_lora, standard_lora_strength, additional_standard_lora_values
-        if not enabled and not self.runtime.is_v2_bundle(p.sd_model):
+        model = p.sd_model
+        if getattr(p, "_anima3b_patched_model", model) is not model:
+            _restore(p)
+        if not enabled and getattr(model, "text_processing_engine_anima", None) is None:
             return
-        self.runtime.install(
+        runtime = _runtime_for(model)
+        if not enabled and not runtime.is_v2_bundle(model):
+            return
+        runtime.install(
             p,
             adapter,
             strength,
@@ -319,7 +337,7 @@ class Anima3BScript(scripts.Script):
         )
 
     def before_process(self, p: StableDiffusionProcessing, *args):
-        self.runtime.restore(p)
+        _restore(p)
 
     def process_before_every_sampling(
         self,
@@ -339,7 +357,7 @@ class Anima3BScript(scripts.Script):
         if not enabled:
             return
         if offload_encoders:
-            released = self.runtime.offload_text_encoders(p.sd_model)
+            released = _runtime_for(p.sd_model).offload_text_encoders(p.sd_model)
             released = max(
                 int(getattr(p, "_anima3b_encoder_vram_released", 0)),
                 released,
@@ -349,8 +367,9 @@ class Anima3BScript(scripts.Script):
             p.extra_generation_params["Anima 3.8B encoder VRAM released"] = (
                 f"{released / (1024**3):.2f} GiB"
             )
+
     def postprocess(self, p, processed, *args):
-        self.runtime.restore(p)
+        _restore(p)
 
     def on_process_cleanup(self, p, *args):
-        self.runtime.restore(p)
+        _restore(p)

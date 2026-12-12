@@ -1,6 +1,4 @@
 import torch
-from transformers import CLIPVisionConfig, CLIPVisionModelWithProjection
-from transformers.initialization import no_init_weights
 
 from backend import memory_management
 from backend.operations import using_forge_operations
@@ -39,6 +37,9 @@ def clip_preprocess(image, size=224):
 
 class ClipVisionModel:
     def __init__(self, config):
+        from transformers import CLIPVisionConfig, CLIPVisionModelWithProjection
+        from transformers.initialization import no_init_weights
+
         config = CLIPVisionConfig(**config)
 
         self.load_device = memory_management.text_encoder_device()

@@ -90,7 +90,7 @@ CFG 1では負のプロンプトと負条件の層スキップを使いません
 
 ## 作例
 
-<img src="assets/moss-image-v4.9.0/anime-portrait.png" alt="MOSS-Image-SFTで生成した赤いマフラーのアニメ少女" width="416">
+<img src="https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/moss-image-v4.9.0/anime-portrait.png" alt="MOSS-Image-SFTで生成した赤いマフラーのアニメ少女" width="416">
 
 832×1216、50 steps、CFG 3、Shift 5、負条件の22層スキップON、Seed 2026101701、負のプロンプト空欄、LoRAなし。本体・テキストはINT8 ConvRot、VAEはFP32です。元のPNGにも生成条件を保存しています。
 

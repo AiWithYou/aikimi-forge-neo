@@ -53,6 +53,7 @@ def create_face_helper(device) -> FaceRestoreHelper:
         save_ext="png",
         use_parse=True,
         device=device,
+        model_rootpath=shared.cmd_opts.gfpgan_models_path,
     )
 
 
@@ -126,6 +127,10 @@ class CommonFaceRestoration(face_restoration.FaceRestoration):
     def face_helper(self) -> FaceRestoreHelper:
         return create_face_helper(self.get_device())
 
+    def unload(self):
+        self.net = None
+        self.__dict__.pop("face_helper", None)
+
     def send_model_to(self, device):
         if self.net:
             logger.debug("Sending %s to %s", self.net, device)
@@ -160,23 +165,3 @@ class CommonFaceRestoration(face_restoration.FaceRestoration):
         finally:
             if shared.opts.face_restoration_unload:
                 self.send_model_to(devices.cpu)
-
-
-def patch_facexlib(dirname: str) -> None:
-    import facexlib.detection
-    import facexlib.parsing
-
-    det_facex_load_file_from_url = facexlib.detection.load_file_from_url
-    par_facex_load_file_from_url = facexlib.parsing.load_file_from_url
-
-    def update_kwargs(kwargs):
-        return dict(kwargs, save_dir=dirname, model_dir=None)
-
-    def facex_load_file_from_url(**kwargs):
-        return det_facex_load_file_from_url(**update_kwargs(kwargs))
-
-    def facex_load_file_from_url2(**kwargs):
-        return par_facex_load_file_from_url(**update_kwargs(kwargs))
-
-    facexlib.detection.load_file_from_url = facex_load_file_from_url
-    facexlib.parsing.load_file_from_url = facex_load_file_from_url2

@@ -346,6 +346,18 @@ class Anima38ExtensionTests(unittest.TestCase):
             self.assertTrue(apply_standard_lora_selections(processing, [(name, 0.5) for name in found], found))
             self.assertEqual(processing.prompt.count("<lora:"), len(expected))
 
+    def test_lora_discovery_before_settings_are_ready_ignores_hidden_folders(self):
+        from anima3b.files import _lora_files
+
+        shared = SimpleNamespace(opts=None, walk_files=Mock(side_effect=AssertionError("settings not ready")))
+        with TemporaryDirectory() as folder, patch.dict(sys.modules, {"modules": SimpleNamespace(shared=shared)}):
+            root = Path(folder)
+            (root / ".cache").mkdir()
+            (root / ".cache" / "partial.safetensors").touch()
+            visible = root / "style.safetensors"
+            visible.touch()
+            self.assertEqual(list(_lora_files(root)), [visible])
+
     def test_standard_lora_names_match_actual_forge_registry_enumeration(self):
         import itertools
         import os

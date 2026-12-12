@@ -310,6 +310,7 @@ class PostprocessingReliabilityTests(unittest.TestCase):
             "tqdm": lambda values, **kwargs: values,
             "ui_common": SimpleNamespace(plaintext_to_html=lambda value: value),
         }
+        self.enterContext(patch.dict("sys.modules", av=namespace["av"]))
         source_functions(
             "modules/postprocessing.py",
             {"_extras_job", "run_postprocessing", "run_postprocessing_video"},

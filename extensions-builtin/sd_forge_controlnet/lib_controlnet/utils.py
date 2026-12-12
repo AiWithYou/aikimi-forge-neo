@@ -1,7 +1,6 @@
 import base64
-import io
 import os
-from typing import Callable, Optional
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -11,29 +10,6 @@ from lib_controlnet.lvminthin import lvmin_thin, nake_nms
 from PIL import Image, ImageFilter, ImageOps
 
 from modules import processing
-
-try:
-    from reportlab.graphics import renderPM
-    from svglib.svglib import svg2rlg
-except ImportError:
-    svgSupport = False
-else:
-    svgSupport = True
-
-
-def svg_preprocess(inputs: dict, preprocess: Callable):
-    if not inputs:
-        return None
-
-    if inputs["image"].startswith("data:image/svg+xml;base64,") and svgSupport:
-        svg_data = base64.b64decode(inputs["image"].replace("data:image/svg+xml;base64,", ""))
-        drawing = svg2rlg(io.BytesIO(svg_data))
-        png_data = renderPM.drawToString(drawing, fmt="PNG")
-        encoded_string = base64.b64encode(png_data)
-        base64_str = str(encoded_string, "utf-8")
-        base64_str = "data:image/png;base64," + base64_str
-        inputs["image"] = base64_str
-    return preprocess(inputs)
 
 
 def get_unique_axis0(data):

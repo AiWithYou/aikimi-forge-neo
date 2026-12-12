@@ -3,8 +3,6 @@ from __future__ import annotations
 import cv2
 import numpy as np
 from PIL import Image
-from skimage import color as skimage_color
-from skimage.segmentation import slic
 
 from modules.krea2_quality import adaptive_chroma_correct
 
@@ -326,6 +324,9 @@ def superpixel_chroma_flatten_bgr(
 
     if strength == 0.0:
         return bgr.copy()
+
+    from skimage import color as skimage_color
+    from skimage.segmentation import slic
 
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     rgb_float = rgb.astype(np.float32) / 255.0

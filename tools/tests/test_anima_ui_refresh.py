@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import sys
 import unittest
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,7 +28,7 @@ def accordion_for_ui_tests(value, **kwargs):
         yield checkbox
 
 
-def load_ui_module():
+def load_ui_module(runtime=Mock):
     catalog = {"loras": ["Style A", "Style B"], "adapters": ["adapter-a.safetensors"]}
     files = SimpleNamespace(
         adapters=lambda: dict.fromkeys(catalog["adapters"], "fixture"),
@@ -42,7 +44,7 @@ def load_ui_module():
         "modules.ui_components": SimpleNamespace(InputAccordion=accordion_for_ui_tests),
         "anima3b": ModuleType("anima3b"),
         "anima3b.files": files,
-        "anima3b.runtime": SimpleNamespace(Anima3BRuntime=Mock),
+        "anima3b.runtime": SimpleNamespace(Anima3BRuntime=runtime),
         "anima3b.standard_lora": SimpleNamespace(NO_STANDARD_LORA="None", apply_standard_lora_selections=Mock()),
     }
     path = ROOT / "extensions-builtin/anima-3-8b/scripts/anima_3_8b.py"
@@ -51,6 +53,56 @@ def load_ui_module():
     with patch.dict(sys.modules, stubs):
         spec.loader.exec_module(module)
     return module, catalog
+
+
+class AnimaRuntimeLifetimeTests(unittest.TestCase):
+    def setUp(self):
+        self.created = []
+        self.installed = []
+        self.restored = []
+        case = self
+
+        class Runtime:
+            def __init__(self):
+                case.created.append(weakref.ref(self))
+
+            def is_v2_bundle(self, model):
+                return getattr(model, "bundled", False)
+
+            def install(self, processing, *args):
+                case.installed.append(weakref.ref(self))
+                processing._anima3b_patched_model = processing.sd_model
+
+            def restore(self, processing):
+                if hasattr(processing, "_anima3b_patched_model"):
+                    case.restored.append(weakref.ref(self))
+                    del processing._anima3b_patched_model
+
+        module, _ = load_ui_module(Runtime)
+        self.enterContext(patch.dict(sys.modules, {"anima3b.runtime": SimpleNamespace(Anima3BRuntime=Runtime)}))
+        self.txt, self.img = module.Anima3BScript(), module.Anima3BScript()
+
+    def test_share_weights_between_tabs_only_while_checkpoint_is_loaded(self):
+        p = SimpleNamespace(sd_model=SimpleNamespace(text_processing_engine_anima=object(), bundled=True))
+        self.txt.process_batch(p, False, "", 1.0)
+        self.txt.postprocess(p, None)
+        self.img.process_batch(p, True, "", 1.0)
+        self.assertEqual(len(self.installed), 2)
+        self.assertIs(self.installed[0](), self.installed[1]())
+        self.assertIsNotNone(self.installed[0]())
+        p.sd_model = SimpleNamespace()
+        self.img.on_process_cleanup(p)
+        self.assertEqual(self.restored, self.installed)
+        gc.collect()
+        self.assertIsNone(self.installed[0]())
+
+    def test_unrelated_checkpoint_does_not_create_anima_runtime(self):
+        p = SimpleNamespace(sd_model=SimpleNamespace())
+        self.txt.before_process(p)
+        self.txt.process_batch(p, False, "", 1.0)
+        self.txt.postprocess(p, None)
+        self.txt.on_process_cleanup(p)
+        self.assertEqual(self.created, [])
 
 
 class AnimaUIRefreshTests(unittest.TestCase):

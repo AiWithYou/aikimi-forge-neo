@@ -2,7 +2,7 @@
 
 Aikimi Studio Neo v1.3.0のQwen Image 2.1新規生成を、2026年9月21日に同じPC・入力条件で比較しました。各1回の実測であり、平均値や画質の同等性を示す評価ではありません。
 
-![INT8とW4A8の実画像・実測比較](comparison.png)
+![INT8とW4A8の実画像・実測比較](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/qwen-image21-v1.3.0/comparison.png)
 
 ## 条件と数値の意味
 

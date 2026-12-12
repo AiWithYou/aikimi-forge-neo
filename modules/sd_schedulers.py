@@ -5,7 +5,6 @@ from typing import Callable
 import k_diffusion
 import numpy as np
 import torch
-from scipy import stats
 
 from modules import shared
 
@@ -138,6 +137,8 @@ def beta_scheduler(n, sigma_min, sigma_max, inner_model, device):
     Beta scheduler
     Based on "Beta Sampling is All You Need" [arXiv:2407.12173] (Lee et. al, 2024)
     """
+    from scipy import stats
+
     alpha = shared.opts.beta_dist_alpha
     beta = shared.opts.beta_dist_beta
 

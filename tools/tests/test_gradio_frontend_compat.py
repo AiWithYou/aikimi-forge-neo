@@ -14,7 +14,6 @@ from urllib.request import urlopen
 import gradio
 import httpx
 from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse
 from fastapi.testclient import TestClient
 
 from modules import gradio_frontend_compat
@@ -22,6 +21,11 @@ from modules.aikimi_security.gradio_file_guard import install_gradio_file_url_gu
 
 
 class GradioFrontendCompatibilityTests(unittest.TestCase):
+    def test_prepared_app_can_render_startup_responses_without_orjson(self):
+        app = gradio_frontend_compat.create_gradio_compatibility_app(gradio_frontend_compat.build_patched_tabs_asset())
+        response = app.router.default_response_class({"ready": True, "text": "起動"})
+        self.assertEqual(json.loads(response.body), {"ready": True, "text": "起動"})
+
     def test_apptree_pending_updates_keep_newer_values_and_partial_fields(self):
         node = shutil.which("node")
         if node is None:
@@ -1130,7 +1134,7 @@ class GradioFrontendCompatibilityTests(unittest.TestCase):
 
         asset = gradio_frontend_compat.build_patched_tabs_asset()
         prepared_app = gradio_frontend_compat.create_gradio_compatibility_app(asset)
-        self.assertIs(prepared_app.router.default_response_class, ORJSONResponse)
+        self.assertIs(prepared_app.router.default_response_class, gradio.routes.ORJSONResponse)
         install_gradio_file_url_guard(prepared_app)
         fetched_during_open: list[bytes] = []
         external_status_during_open: list[tuple[int, str | None]] = []

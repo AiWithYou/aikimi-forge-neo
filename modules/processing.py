@@ -16,7 +16,6 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image, ImageOps
-from skimage.exposure import match_histograms
 
 import modules.face_restoration
 import modules.paths as paths
@@ -64,6 +63,8 @@ def setup_color_correction(image: Image.Image) -> np.ndarray:
 
 
 def apply_color_correction(correction_target: np.ndarray, original_image: Image.Image):
+    from skimage.exposure import match_histograms
+
     image = cv2.cvtColor(
         match_histograms(
             cv2.cvtColor(np.asarray(original_image.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2LAB),
@@ -192,7 +193,7 @@ def _resolve_hires_output_path(global_path: str, hires_path: str, current_path: 
 
 @dataclass(repr=False)
 class StableDiffusionProcessing:
-    sd_model: "ForgeDiffusionEngine" = None
+    sd_model: "ForgeDiffusionEngine"
     outpath_samples: str = None
     outpath_grids: str = None
     prompt: str = ""

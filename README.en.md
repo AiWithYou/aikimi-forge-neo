@@ -31,10 +31,16 @@ GPU memory and disk space for model downloads and conversion depend on the model
 
 ### 1. Clone the repository
 
+The `neo` source is **about 13 MiB as a ZIP and 25 MiB unpacked**, including bundled files. Allow extra disk space for Git history, the Python environment, and model weights.
+
+The command below fetches only the latest commit on `neo`. You can still update with `git pull`. Updating an existing clone preserves its downloaded Git history.
+
 ```powershell
-git clone --branch neo https://github.com/AiWithYou/aikimi-forge-neo.git
+git clone --depth 1 --branch neo https://github.com/AiWithYou/aikimi-forge-neo.git
 cd aikimi-forge-neo
 ```
+
+The guides load example images from GitHub when you view them. Compressed tokenizers for SDXL, Anima and Krea2 ship with the app and work offline.
 
 ### 2. Install the models you want
 
@@ -67,7 +73,7 @@ Three edits of the same reference image change the lighting, composition, or med
 
 | Night lighting | Portrait recomposition | Watercolor |
 | --- | --- | --- |
-| [![Night lighting](docs/assets/minimax-h3-image/night.webp)](docs/assets/minimax-h3-image/night.webp) | [![Portrait recomposition](docs/assets/minimax-h3-image/portrait.webp)](docs/assets/minimax-h3-image/portrait.webp) | [![Watercolor](docs/assets/minimax-h3-image/watercolor.webp)](docs/assets/minimax-h3-image/watercolor.webp) |
+| [![Night lighting](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/night.webp)](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/night.webp) | [![Portrait recomposition](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/portrait.webp)](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/portrait.webp) | [![Watercolor](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/watercolor.webp)](https://raw.githubusercontent.com/AiWithYou/aikimi-forge-neo/4aed440915698e4790553626740be56331e4977e/docs/assets/minimax-h3-image/watercolor.webp) |
 
 ### Using Ming Image 0.2 in Aikimi Forge Neo
 
@@ -143,6 +149,8 @@ Preconverted Official Turbo [INT8](https://huggingface.co/Aikimi/Forge-Neo-Image
 3. Open the desired interface, set generation parameters, and generate. The model links above lead to instructions and examples.
 
 The default `LocalSafe` profile is accessible only from your PC. It does not automatically publish the WebUI to your LAN or the internet. The first launch also prepares the core libraries.
+
+The app checks the GPU in its main process. Libraries for loading models, restoring faces and processing videos load on demand, so the first use of each feature can take some extra time.
 
 <details>
 <summary>Low VRAM, API, and LAN launch profiles</summary>

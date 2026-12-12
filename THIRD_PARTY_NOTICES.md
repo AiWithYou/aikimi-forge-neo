@@ -61,7 +61,7 @@ QwenのINT8 ConvRot実行には専用環境の`comfy-kitchen==0.2.31`を利用�
 
 ## Gradioの依存条件調整
 
-[`vendor/gradio`](vendor/gradio/AIKIMI-PATCH.md)は、[Gradio 6.17.3の公式ホイール](https://pypi.org/project/gradio/6.17.3/)をSHA-256で検証し、Pillow 13向けの依存条件と配布版番号を変更するビルドです。Pythonコードと画面資産は公式版と同一です。[Apache-2.0のライセンス本文](vendor/gradio/LICENSE)、配布元と元のメタデータを同ディレクトリーに保持します。
+[`vendor/gradio`](vendor/gradio/AIKIMI-PATCH.md) は [Gradio 6.17.3の公式ホイール](https://pypi.org/project/gradio/6.17.3/) をSHA-256で検証し、Pillow 13向けの依存条件と配布版番号を変更します。`routes.py`、`utils.py`、JSONコンポーネントとその型定義から、追加した `_aikimi_json.py` を参照します。JSONの読み込みにはPython標準機能、書き出しにはPydantic Coreを使います。画面資産は公式版と同一です。[Apache-2.0のライセンス本文](vendor/gradio/LICENSE)、配布元と元のメタデータを同ディレクトリーに保持します。
 
 ## P-H3 Image
 

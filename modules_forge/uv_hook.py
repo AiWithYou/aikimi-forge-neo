@@ -7,20 +7,6 @@ PIP_MODULE_NAMES = frozenset({"pip", "pip.__main__"})
 BAD_PIP_FLAGS = ("--prefer-binary", "--ignore-installed", "-I")
 
 
-def _pre_check():
-    try:
-        subprocess.run(["uv", "--help"], capture_output=True)
-    except FileNotFoundError:
-        print("\n[Error] uv is not installed...")
-    except Exception:
-        print("\n[Error] Failed to access uv...")
-    else:
-        return
-
-    input("Press Enter to Continue...")
-    raise SystemExit
-
-
 def _set_cache():
     import os
 
@@ -86,8 +72,6 @@ def patch(symlink: bool, local: bool):
     if hasattr(subprocess, "__original_run"):
         return
 
-    _pre_check()
-
     if local:
         _set_cache()
 
@@ -118,6 +102,9 @@ def patch(symlink: bool, local: bool):
         if kwargs.get("shell", False):
             command = shlex.join(command).replace("'", '"')
 
-        return subprocess.__original_run(command, **kwargs)
+        try:
+            return subprocess.__original_run(command, **kwargs)
+        except FileNotFoundError as exc:
+            raise RuntimeError("Unable to start uv. Install uv or remove the uv launch flags.") from exc
 
     subprocess.run = patched_run

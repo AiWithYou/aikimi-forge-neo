@@ -16,9 +16,10 @@ class DependencySecurityVersionTests(unittest.TestCase):
                 self.assertIn("setuptools==84.1.0", path.read_text(encoding="utf-8"))
         self.assertIn("GitPython==3.2.1", files[0].read_text(encoding="utf-8"))
 
-    def test_isolated_locks_use_fixed_setuptools_and_filelock(self):
+    def test_forge_and_isolated_locks_use_fixed_filelock(self):
+        self.assertIn("filelock==4.5.1", (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines())
         for name in ("flux3-klein", "moss-image", "minimax-h3"):
             with self.subTest(name=name):
                 contents = (ROOT / "tools" / f"requirements-{name}.lock").read_text(encoding="utf-8")
                 self.assertIn("setuptools==84.1.0", contents)
-                self.assertIn("filelock==4.2.4", contents)
+                self.assertIn("filelock==4.5.1", contents)

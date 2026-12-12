@@ -22,7 +22,7 @@ download_anima38_v11_int8_convrot_models.bat
 | VAE | `models/VAE/qwen_image_vae.safetensors` | Anima共通 |
 
 
-Qwen3.5 tokenizerはextension内に同梱しています。生成時にHugging Face cacheや外部ネットワークへ接続しません。
+Qwen3.5 tokenizer は拡張内に圧縮して同梱しています。読み込み時だけ一時フォルダーに展開し、Hugging Face のキャッシュや外部ネットワークは使いません。
 
 ## 使い方
 
@@ -50,6 +50,8 @@ negative promptは既定でAnima標準encoderだけを使います。`Use adapte
 Qwen3.5の約1.2 GiBのembedding tableはCPUに保持し、promptで使うtoken行だけをGPUへ送ります。同じpromptでSeedだけを変えた場合は、ForgeのPersistent Cond Cacheがbundleまたはadapterのweight fingerprintを含む条件でconditioningを再利用します。
 
 v1.1は、Anima標準encoderとQwen3.5を順番に実行し、conditioningをRAMへ移した後で両encoderをsampling前に解放します。Semantic Connector v2はdenoiseの各stepで動くため、Forgeのsampling modelとして管理されます。旧v1は通常、text encoderをGPUへ残す方が高速です。旧v1でVRAMを優先する場合は、`Low VRAM: offload text encoders before sampling`を有効にしてください。
+
+同じチェックポイントを使っている間は、txt2img と img2img で Qwen3.5 とアダプターを共有します。チェックポイントの切り替え時や手動でモデルを解放したときは、RAM に保持したこれらの重みも解放します。
 
 最初の生成条件は次を目安にしてください。
 
@@ -79,6 +81,7 @@ A fox-girl jumps over a high fence.
 - Qwen3.5の未使用final projectionと中間tensor copyを省き、paddingなしpromptではPyTorchのcausal SDPA経路を使う実装です。
 - 同一promptでも、adapter、Qwen3.5、strength、negative設定の変更を検出した時点でconditioning cacheを破棄します。
 - 画像の生成parameterでは、bundle名、connector architecture、固定strength、任意のnegative strengthが記録対象です。旧v1の場合は、adapter名とstrengthを記録します。
+- 標準 LoRA の一覧は Forge の非表示ファイル設定に従います。設定の読み込み前は、名前が `.` で始まるフォルダーを除外します。
 - パネルで選んだ各Anima LoRAとstrengthは生成parameterへまとめ、Forge標準のLoRA hashも併記します。
 - encoder offloadを有効にした場合、解放量も生成parameterへの記録対象です。
 - 旧v1ではextensionを無効にすると、Forge標準のAnima処理を変更しません。v1.1 bundleはパネルを閉じた状態でも自動的に有効になります。

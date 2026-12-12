@@ -200,18 +200,6 @@ class InterruptedException(BaseException):
     pass
 
 
-def replace_torchsde_browinan():
-    import torchsde._brownian.brownian_interval
-
-    def torchsde_randn(size, dtype, device, seed):
-        return devices.randn_local(seed, size).to(device=device, dtype=dtype)
-
-    torchsde._brownian.brownian_interval._randn = torchsde_randn
-
-
-replace_torchsde_browinan()
-
-
 @lru_cache(maxsize=1, typed=False)
 def _parse_replacements(setting: str) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, float]]]:
     remove, replace, append = [], [], []

@@ -1,5 +1,4 @@
 import re
-from functools import lru_cache
 
 from PIL import Image
 
@@ -7,7 +6,6 @@ from backend.memory_management import free_memory, module_size, soft_empty_cache
 from modules import devices, errors, modelloader
 from modules.shared import opts
 from modules.upscaler import Upscaler, UpscalerData
-from modules.upscaler_utils import upscale_with_model
 
 PREFER_HALF = opts.prefer_fp16_upscalers
 if PREFER_HALF:
@@ -47,6 +45,9 @@ class UpscalerESRGAN(Upscaler):
             self.scalers.append(scaler_data)
 
     def do_upscale(self, img: Image.Image, selected_model: str):
+        # Import the RRDB patches before constructing the first model.
+        from modules.upscaler_utils import upscale_with_model
+
         soft_empty_cache()
 
         try:
@@ -68,8 +69,12 @@ class UpscalerESRGAN(Upscaler):
             tile_overlap=opts.ESRGAN_tile_overlap,
         )
 
-    @lru_cache(maxsize=4, typed=False)
     def load_model(self, path: str):
+        if self.model is not None and self._loaded_path == path:
+            return self.model
+
+        # Drop the old GPU weights before allocating their replacement.
+        self.model = None
         if not path.startswith("http"):
             filename = path
         else:
@@ -81,4 +86,6 @@ class UpscalerESRGAN(Upscaler):
 
         model = modelloader.load_spandrel_model(filename, device=devices.cpu, prefer_half=PREFER_HALF)
         model.to(devices.device_esrgan)
+        self._loaded_path = path
+        self.model = model
         return model

@@ -48,7 +48,6 @@ def setup_model(dirname: str) -> None:
     global gfpgan_face_restorer
 
     try:
-        face_restoration_utils.patch_facexlib(dirname)
         gfpgan_face_restorer = FaceRestorerGFPGAN(model_path=dirname)
         shared.face_restorers.append(gfpgan_face_restorer)
     except Exception:

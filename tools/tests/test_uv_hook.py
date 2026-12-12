@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -96,9 +97,18 @@ class RewritePipToUvTests(unittest.TestCase):
 class PatchedRunTests(unittest.TestCase):
     def setUp(self):
         self._real_run = subprocess.run
-        uv_check = mock.patch("modules_forge.uv_hook._pre_check")
-        uv_check.start()
-        self.addCleanup(uv_check.stop)
+
+    def test_patch_does_not_start_a_process_to_probe_uv(self):
+        with mock.patch.object(subprocess, "run") as run:
+            patch(symlink=False, local=False)
+            run.assert_not_called()
+
+    def test_missing_uv_is_reported_when_an_install_is_requested(self):
+        with mock.patch.object(subprocess, "run") as run:
+            patch(symlink=False, local=False)
+            run.side_effect = FileNotFoundError
+            with self.assertRaisesRegex(RuntimeError, "uv"):
+                subprocess.run([sys.executable, "-m", "pip", "install", "tqdm"])  # noqa: S603 - mocked
 
     def tearDown(self):
         subprocess.run = self._real_run

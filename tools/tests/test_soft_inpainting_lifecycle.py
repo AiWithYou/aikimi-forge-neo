@@ -13,7 +13,6 @@ from unittest import mock
 
 import numpy as np
 import torch
-from joblib import delayed
 from PIL import Image, ImageFilter, ImageOps
 
 from modules import masking
@@ -21,16 +20,6 @@ from modules import masking
 ROOT = Path(__file__).resolve().parents[2]
 SOFT_PATH = ROOT / "extensions-builtin/soft-inpainting/scripts/soft_inpainting.py"
 SETTINGS = (True, 1, 0.5, 4, 0, 0.5, 2)
-
-
-class SerialParallel:
-    """Keep the real histogram algorithm while running its tasks on this CPU."""
-
-    def __init__(self, **_kwargs):
-        pass
-
-    def __call__(self, jobs):
-        return [function(*args, **kwargs) for function, args, kwargs in jobs]
 
 
 def load_functions(relative_path, names, scope):
@@ -127,9 +116,6 @@ class SoftInpaintingLifecycleTests(unittest.TestCase):
             "torch": torch,
             "np": np,
             "math": math,
-            "Parallel": SerialParallel,
-            "cpu_count": lambda: 8,
-            "delayed": delayed,
             "scripts": SimpleNamespace(
                 ScriptBuiltinUI=object, PostSampleArgs=object, PostProcessMaskOverlayArgs=object
             ),
@@ -138,6 +124,7 @@ class SoftInpaintingLifecycleTests(unittest.TestCase):
         names = {
             "processing_uses_inpainting",
             "apply_adaptive_masks",
+            "apply_masks",
             "weighted_histogram_filter",
             "get_gaussian_kernel",
             "smootherstep",
@@ -207,6 +194,54 @@ class SoftInpaintingLifecycleTests(unittest.TestCase):
         result = SimpleNamespace(index=0, mask_for_overlay=p.mask_for_overlay, overlay_image=None)
         self.script.postprocess_maskoverlay(p, result, *settings)
         return result
+
+    def test_histogram_filter_matches_zero_padded_pixel_calculation(self):
+        kernel, center = self.soft["get_gaussian_kernel"](1.5, 2)
+        random = np.random.default_rng(7)
+        for shape in ((1, 1), (1, 5), (8, 11), (73, 81)):
+            image = random.integers(0, 8, shape).astype(np.float32) / 7
+            padded = np.pad(image, center)
+            for low, high in ((0.9, 1.0), (0.25, 0.75)):
+                expected = np.zeros_like(image)
+                for row, col in np.ndindex(shape):
+                    values = padded[row : row + 5, col : col + 5].ravel()
+                    order = np.argsort(values)
+                    edges = np.r_[0, np.cumsum(kernel.ravel()[order])]
+                    left, right = low * edges[-1], high * edges[-1]
+                    if right - left < 1:
+                        mid = (left + right) / 2
+                        left, right = max(0, mid - 0.5), min(edges[-1], mid + 0.5)
+                    weights = np.maximum(0, np.minimum(edges[1:], right) - np.maximum(edges[:-1], left))
+                    expected[row, col] = np.sum(values[order] * weights) / weights.sum()
+                with self.subTest(shape=shape, low=low):
+                    actual = self.soft["weighted_histogram_filter"](image, kernel, center, low, high)
+                    self.assertEqual(actual.dtype, image.dtype)
+                    np.testing.assert_array_equal(actual, expected)
+
+    def test_histogram_filter_zero_weights_and_empty_mask(self):
+        for shape in ((2, 4), (0, 8)):
+            image = np.ones(shape, dtype=np.float32)
+            result = self.soft["weighted_histogram_filter"](image, np.zeros((3, 3)), 1)
+            np.testing.assert_array_equal(result, np.zeros_like(image))
+
+    def test_decoded_batch_reuses_one_mask_for_both_overlays(self):
+        images = [Image.new("RGBA", (64, 64), color) for color in ("red", "blue")]
+        settings = self.soft["SoftInpaintingSettings"](*SETTINGS[1:])
+        masks = self.soft["apply_masks"](settings, torch.zeros(1, 4, 8, 8), images, 64, 64, None)
+        self.assertEqual(len(masks), 2)
+        self.assertIs(masks[0], masks[1])
+        self.assertEqual([image.getpixel((0, 0)) for image in images], [(255, 0, 0, 255), (0, 0, 255, 255)])
+
+    def test_decoded_full_resolution_crop_uses_the_original_canvas(self):
+        sizes = [(168, 104), (168, 104), (200, 120)]
+        images = [Image.new("RGBA", size, "blue") for size in sizes]
+        settings = self.soft["SoftInpaintingSettings"](*SETTINGS[1:])
+        masks = self.soft["apply_masks"](settings, torch.ones(1, 4, 8, 8), images, 64, 64, (80, 32, 32, 48))
+        self.assertEqual([mask.size for mask in masks], sizes)
+        self.assertIs(masks[0], masks[1])
+        for image in images:
+            self.assertEqual(image.getpixel((96, 48))[3], 0)
+            self.assertEqual(image.getpixel((79, 48)), (0, 0, 255, 255))
 
     def test_empty_mask_fallback_does_not_composite_the_previous_job(self):
         self.run_job(self.job("red", 255))
