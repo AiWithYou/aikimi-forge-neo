@@ -8,7 +8,9 @@ on:
       - "extensions-builtin/aikimi-ui/**"
       - "modules/aikimi_status.py"
       - "modules/aikimi_security/**"
+      - "modules/sd_models.py"
       - "modules/shared_options.py"
+      - "javascript/progressbar.js"
       - "style.css"
       - "tools/build_aikimi_motion_asset.py"
       - "tools/requirements-aikimi-assets.txt"
@@ -25,7 +27,9 @@ on:
       - "extensions-builtin/aikimi-ui/**"
       - "modules/aikimi_status.py"
       - "modules/aikimi_security/**"
+      - "modules/sd_models.py"
       - "modules/shared_options.py"
+      - "javascript/progressbar.js"
       - "style.css"
       - "tools/build_aikimi_motion_asset.py"
       - "tools/requirements-aikimi-assets.txt"
@@ -66,15 +70,11 @@ jobs:
           CHROME_BIN="$(command -v google-chrome || command -v chromium || true)"
           test -n "$CHROME_BIN"
           echo "CHROME_BIN=$CHROME_BIN" >> "$GITHUB_ENV"
-      - name: Build the APNG fixture and test Chromium preferences
+      - name: Verify the bundled images, status UI and Chromium preferences
         run: >-
           python -m unittest -v
+          tools.tests.test_aikimi_status
           tools.tests.test_aikimi_motion_builder
           tools.tests.test_aikimi_chromium
           tools.tests.test_aikimi_tabs
           tools.tests.test_aikimi_tabs_chromium
-      - name: Verify the deployed pet and preserved source images
-        run: >-
-          python -m unittest -v
-          tools.tests.test_aikimi_status.AikimiStatusTests.test_manifest_covers_states_and_references_local_assets
-          tools.tests.test_aikimi_status.AikimiStatusTests.test_legacy_character_sources_remain_available
