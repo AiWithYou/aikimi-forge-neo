@@ -3,6 +3,8 @@ name: CPU unit tests
 on:
   pull_request:
     paths:
+      - "webui.sh"
+      - "tools/tests/test_bash_launcher.py"
       - "modules_forge/minimax_h3_image_ui.py"
       - "tools/tests/test_aikimi_tabs_chromium.py"
       - "tools/tests/test_gradio_chromium_smoke.py"
@@ -64,6 +66,8 @@ on:
   push:
     branches: [neo]
     paths:
+      - "webui.sh"
+      - "tools/tests/test_bash_launcher.py"
       - "modules_forge/minimax_h3_image_ui.py"
       - "tools/tests/test_aikimi_tabs_chromium.py"
       - "tools/tests/test_gradio_chromium_smoke.py"
