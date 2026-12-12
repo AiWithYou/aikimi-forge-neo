@@ -71,6 +71,8 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(any(getattr(item, "elem_id", None) == "ming-image-modes" for item in blocks.blocks.values()))
 
     def test_mobile_template_and_edit_mode(self):
+        import gradio as gr
+
         from tools.tests.chromium_helpers import cdp_page, find_chromium, reserve_local_port
 
         chromium = find_chromium()
@@ -78,6 +80,10 @@ class ContractTests(unittest.TestCase):
             self.skipTest("Chrome or Chromium is not installed")
         blocks, _, _ = self.build_screen()
         self.addCleanup(blocks.close)
+        # Wait for a Gradio round trip before exercising the first button.
+        with blocks:
+            ready = gr.HTML(visible="hidden", elem_id="ming-test-ready")
+            blocks.load(lambda: "ready", outputs=ready, api_visibility="private", queue=False)
         css = "\n".join(
             Path(p).read_text(encoding="utf-8")
             for p in (
@@ -93,6 +99,7 @@ class ContractTests(unittest.TestCase):
             page.send(
                 "Emulation.setDeviceMetricsOverride", dict(width=390, height=900, deviceScaleFactor=1, mobile=False)
             )
+            self.assertTrue(page.wait_for("#ming-test-ready", "element.textContent.trim() === 'ready'"))
             self.assertTrue(page.wait_for("#ming-image-prompt textarea", "element.getBoundingClientRect().width > 0"))
             self.assertTrue(page.evaluate("document.querySelector('#ming-image-prompt').getBoundingClientRect().top < 350"))
             self.assertTrue(page.evaluate("!document.querySelector('#ming-image-negative-prompt').getClientRects().length"))

@@ -6,7 +6,7 @@ if exist webui.settings.bat (
 
 if not defined PYTHON (set PYTHON=python)
 if defined GIT (set "GIT_PYTHON_GIT_EXECUTABLE=%GIT%")
-if not defined VENV_DIR (set "VENV_DIR=%~dp0%venv")
+if not defined VENV_DIR (set "VENV_DIR=%~dp0venv")
 
 set SD_WEBUI_RESTART=tmp/restart
 set ERROR_REPORTING=FALSE
@@ -18,15 +18,15 @@ if "%SKIP_VENV%"=="1" goto :launch
 if exist "%VENV_DIR%\Scripts\Python.exe" goto :activate_venv
 
 echo Creating venv in directory "%VENV_DIR%" using %PYTHON%
-%PYTHON% -m venv "%VENV_DIR%" >tmp/stdout.txt 2>tmp/stderr.txt
-if %ERRORLEVEL% == 0 goto :upgrade_pip
-echo Unable to create venv in directory "%VENV_DIR%"
-goto :show_stdout_stderr
+%PYTHON% -m venv "%VENV_DIR%"
+set "LAUNCH_STATUS=%ERRORLEVEL%"
+if not "%LAUNCH_STATUS%"=="0" (
+    echo Unable to create venv in directory "%VENV_DIR%"
+    goto :finish
+)
 
-:upgrade_pip
 "%VENV_DIR%\Scripts\Python.exe" -m pip install --upgrade pip
-if %ERRORLEVEL% == 0 goto :activate_venv
-echo Warning: Failed to upgrade PIP version
+if errorlevel 1 echo Warning: Failed to upgrade PIP version
 
 :activate_venv
 set PYTHON="%VENV_DIR%\Scripts\Python.exe"
@@ -35,30 +35,9 @@ echo venv %PYTHON%
 
 :launch
 %PYTHON% launch.py %*
+set "LAUNCH_STATUS=%ERRORLEVEL%"
 if EXIST tmp/restart goto :launch
+
+:finish
 pause
-exit /b
-
-:show_stdout_stderr
-
-echo.
-echo exit code: %errorlevel%
-
-for /f %%i in ("tmp\stdout.txt") do set size=%%~zi
-if %size% equ 0 goto :show_stderr
-echo.
-echo stdout:
-type tmp\stdout.txt
-
-:show_stderr
-for /f %%i in ("tmp\stderr.txt") do set size=%%~zi
-if %size% equ 0 goto :show_stderr
-echo.
-echo stderr:
-type tmp\stderr.txt
-
-:endofscript
-
-echo.
-echo Launch Unsuccessful! Exiting...
-pause
+exit /b %LAUNCH_STATUS%

@@ -473,6 +473,7 @@ class CiWorkflowBoundaryTests(unittest.TestCase):
         tracked_twice = (
             "backend/**",
             "launch.py",
+            "webui.bat",
             "modules_forge/**",
             "modules/call_queue.py",
             "modules_forge/forge_canvas/**",

@@ -14,43 +14,53 @@ from modules import launch_utils
 
 @unittest.skipUnless(os.name == "nt", "Windows batch launcher")
 class WindowsLauncherTests(unittest.TestCase):
-    def run_launcher(self, *, existing=True, skip="", directory="test venv"):
+    def run_launcher(self, *, existing=True, skip="", directory="test venv", python_exit=0):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             shutil.copyfile(Path(launch_utils.script_path) / "webui.bat", root / "webui.bat")
             # Record probes and reject any attempt to use the system-wide uv.
             (root / "uv.cmd").write_text("@echo uv>>commands.txt\n@exit /b 1\n", encoding="ascii")
-            (root / "python.cmd").write_text("@echo %MODE% %*>>commands.txt\n@exit /b 0\n", encoding="ascii")
+            (root / "python.cmd").write_text(f"@echo %MODE% %*>>commands.txt\n@exit /b {python_exit}\n", encoding="ascii")
             env = dict(os.environ, PYTHON="call python.cmd", MODE="system", SKIP_VENV=skip, VENV_DIR=directory)
             if existing:
-                scripts = root / directory / "Scripts"
+                scripts = root / (directory or "venv") / "Scripts"
                 scripts.mkdir(parents=True)
                 (scripts / "Python.exe").touch()
                 (scripts / "activate.bat").write_text('@set "PYTHON=call python.cmd"\n@set MODE=venv\n', encoding="ascii")
-            else:
+            elif not python_exit:
                 env.update(PYTHON=f'"{sys.executable}"', PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
                 (root / "launch.py").write_text(
                     'import sys, pathlib\n'
-                    'assert pathlib.Path(sys.prefix) == pathlib.Path("test venv").resolve()\n'
+                    'assert pathlib.Path("test venv").samefile(sys.prefix), sys.prefix\n'
                     'pathlib.Path("commands.txt").write_text("venv " + " ".join(sys.argv))\n',
                     encoding="ascii",
                 )
-            subprocess.run(  # noqa: S603 - Run the checked-in batch file in an isolated directory.
+            result = subprocess.run(  # noqa: S603 - Run the checked-in batch file in an isolated directory.
                 [os.environ["COMSPEC"], "/d", "/c", "webui.bat --exit"],
                 cwd=root,
                 env=env,
                 input=b"\n",
                 capture_output=True,
-                timeout=90,
+                timeout=5 if python_exit else 90,
                 check=False,
             )
+            self.assertEqual(result.returncode, python_exit, result.stdout + result.stderr)
+            self.assertFalse((root / "tmp/stdout.txt").exists())
+            self.assertFalse((root / "tmp/stderr.txt").exists())
             return (root / "commands.txt").read_text("ascii").splitlines()
 
     def test_existing_venv_needs_no_system_python_or_uv_probe(self):
         self.assertEqual(self.run_launcher(), ["venv launch.py --exit"])
+        self.assertEqual(self.run_launcher(directory=""), ["venv launch.py --exit"])
 
     def test_first_launch_creates_a_venv_in_the_selected_directory(self):
         self.assertEqual(self.run_launcher(existing=False), ["venv launch.py --exit"])
+
+    def test_silent_venv_failure_stops_before_launch(self):
+        self.assertEqual(self.run_launcher(existing=False, python_exit=7), ['system -m venv "test venv"'])
+
+    def test_application_exit_code_survives_the_pause(self):
+        self.assertEqual(self.run_launcher(python_exit=9), ["venv launch.py --exit"])
 
     def test_skip_modes_use_the_selected_python(self):
         self.assertEqual(self.run_launcher(skip="1"), ["system launch.py --exit"])
