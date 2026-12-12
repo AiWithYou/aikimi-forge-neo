@@ -60,6 +60,7 @@ component constructorと通常のcallbackが返す`visible=False`は、lazyな�
 | --- | --- | --- |
 | GET | `/gallery` | `studio`、`media`、`query`、`favorites`、`order` で絞り込み、`offset` と `limit`（1〜100）でページを取得 |
 | GET | `/gallery/media` | 一覧で取得した `id` の画像・動画・音声を取得 |
+| GET | `/gallery/thumbnail` | 画像の `id` を指定して長辺最大384 px の WebP を取得。透過は維持し、埋め込み情報は除外。入力は4,000万画素まで |
 | POST | `/gallery/favorite`、`/gallery/quarantine` | 相対 ID でお気に入りの登録・解除、作品の隔離 |
 | GET / POST | `/prompt-library` | テンプレートの一覧・保存。同じ ID の保存で更新 |
 | DELETE | `/prompt-library/{entry_id}` | 指定したテンプレートを削除 |

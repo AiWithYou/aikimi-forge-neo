@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -119,6 +119,14 @@ def register_workspace_routes(app):
                 background=BackgroundTask(stream.close),
             )
 
+    def thumbnail(id: str):
+        with _checked():
+            return Response(
+                gallery.thumbnail(id),
+                media_type="image/webp",
+                headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+            )
+
     def favorite(action: MediaAction):
         with _checked():
             gallery.favorite(action.id, action.enabled)
@@ -159,6 +167,7 @@ def register_workspace_routes(app):
     for suffix, method, handler in (
         ("gallery", "GET", browse),
         ("gallery/media", "GET", preview),
+        ("gallery/thumbnail", "GET", thumbnail),
         ("gallery/favorite", "POST", favorite),
         ("gallery/quarantine", "POST", quarantine),
         ("prompt-library", "GET", entries),

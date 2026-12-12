@@ -30,11 +30,25 @@ test("MOSS transfer overwrites and clears both bound fields", () => {
     }
 });
 
+test("Ming receives the negative prompt while CFG hides its control", () => {
+    const positive = {getClientRects: () => [1], dispatchEvent() {}};
+    const negative = {getClientRects: () => [], dispatchEvent() {}};
+    const document = {addEventListener() {},
+        querySelectorAll: selector => selector === "#ming-image-prompt textarea" ? [positive] : [],
+        querySelector: selector => selector === "#ming-image-negative-prompt textarea" ? negative : null};
+    const context = {window: {AikimiTabs: {getActiveFeature: () => "ming_image", getActiveContainer: () => document}},
+        document, Event, onUiUpdate() {}, onUiLoaded() {}};
+    runInNewContext(readFileSync("extensions-builtin/aikimi-ui/javascript/aikimi_workspace.js", "utf8"), context);
+    context.window.AikimiWorkspace.insert("sky", "rain");
+    assert.equal(positive.value, "sky");
+    assert.equal(negative.value, "rain");
+});
+
 for (const suffix of ["/", "/subpath", "/subpath/", "/subpath?view=styles", "/subpath/?view=styles"]) {
     test("gallery request from " + suffix, () => {
         const location = new URL("https://example.invalid" + suffix);
         let requested;
-        const root = {dataset: {}, append() {}};
+        const root = {dataset: {}, classList: {add() {}}, append() {}};
         const document = {addEventListener() {}, createElement: () => ({append() {}, add() {}, addEventListener() {}}),
             getElementById: id => id === "aikimi-gallery-workspace" ? root : null};
         const context = {window: {location, AikimiTabs: {getActiveFeature: () => "gallery"}}, document,

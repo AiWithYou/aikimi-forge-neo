@@ -25,8 +25,15 @@ class ImageWorkspaceLayoutChromiumTests(unittest.TestCase):
             self.skipTest("Chrome or Chromium is not installed")
         with cdp_page(chromium, url) as page:
             self.assertTrue(page.wait_for("#aikimi-tab-moss-image", "!element.disabled", timeout_ms=45_000))
-            page.evaluate("document.querySelector('#aikimi-tab-moss-image').click()")
-            self.assertTrue(page.wait_for("#moss-image-settings", "element.getBoundingClientRect().width > 0"))
+            # Tabs mount before the initial Gradio layout and fonts settle.
+            page.evaluate(
+                """document.fonts.ready.then(() => new Promise(resolve => requestIdleCallback(() => {
+                    document.querySelector('#aikimi-tab-moss-image').click();
+                    resolve(true);
+                })))""",
+                timeout=60,
+            )
+            self.assertTrue(page.wait_for("#moss-image-settings", "element.getBoundingClientRect().width > 0", 45_000))
             self.assert_controls_fit(page)
 
     def assert_controls_fit(self, page):
@@ -36,6 +43,7 @@ class ImageWorkspaceLayoutChromiumTests(unittest.TestCase):
                     "Emulation.setDeviceMetricsOverride",
                     {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False},
                 )
+                self.assertEqual(page.evaluate("window.innerWidth"), width)
                 failures = page.evaluate("""new Promise(resolve => requestAnimationFrame(() => {
                     const column=document.querySelector('#moss-image-settings').getBoundingClientRect();
                     resolve([...document.querySelectorAll('#moss-image-settings .block.auto-margin')]

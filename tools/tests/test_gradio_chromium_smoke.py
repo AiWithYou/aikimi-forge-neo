@@ -1089,7 +1089,8 @@ class GradioFullUiChromiumTests(unittest.TestCase):
             prompt.value = "{day|day}";
             const click = label => [...dialog.querySelectorAll("button")].find(el => el.textContent === label).click();
             click("展開");
-            await find("#aikimi-prompt-library textarea", el => el.value === "day");
+            await find("#aikimi-expanded-prompt", el => el.textContent === "day");
+            if (prompt.value !== "{day|day}") throw Error("Expansion replaced the template");
             click("スタジオへ挿入");
             const inserted = await find("#txt2img_prompt textarea", el => el.value === "day");
             return {prompt: inserted.value, closed: !dialog.open, drawers: document.querySelectorAll("#aikimi-library-open").length};
@@ -1119,14 +1120,16 @@ class GradioFullUiChromiumTests(unittest.TestCase):
         missing = sorted(required - element_ids)
         self.assertFalse(missing, f"Missing current UI elements: {missing}")
 
-        retired_prefixes = ("sn-", "sensenova-u15-", "nanosaur2-", "ming-")
-        retired_ids = {"sensenova_u15_studio", "nanosaur2_studio", "ming_image_studio"}
-        retired_labels = {"SenseNova U1.5", "Nanosaur2", "Ming Image", "Ming Image Design"}
+        retired_prefixes = ("sn-", "sensenova-u15-", "nanosaur2-")
+        retired_ids = {"sensenova_u15_studio", "nanosaur2_studio"}
+        retired_labels = {"SenseNova U1.5", "Nanosaur2", "Ming Image Design"}
         retired = set()
         for component in components:
             props = component.get("props", {})
             elem_id = props.get("elem_id")
-            if isinstance(elem_id, str) and elem_id.startswith(retired_prefixes):
+            if isinstance(elem_id, str) and (
+                elem_id.startswith(retired_prefixes) or (elem_id.startswith("ming-") and not elem_id.startswith("ming-image-"))
+            ):
                 retired.add(elem_id)
             if component.get("type") == "tabitem":
                 for value in (props.get("id"), props.get("label")):
@@ -1148,6 +1151,17 @@ class GradioFullUiChromiumTests(unittest.TestCase):
                 yield from walk(child, (*ancestors, identifier))
 
         layout = list(walk(config["layout"]))
+        ming_tabs = [c for c in components if c["type"] == "tabitem" and c["props"].get("id") == "ming_image_studio"]
+        self.assertEqual(len(ming_tabs), 1, "Expected one ming_image_studio tab")
+        self.assertEqual(ming_tabs[0]["props"].get("label"), "Ming Image")
+        for name, visible in (("ming-image-prompt", True), ("ming-image-negative-prompt", "hidden")):
+            controls = [
+                by_id[identifier] for identifier, ancestors in layout
+                if ming_tabs[0]["id"] in ancestors and by_id.get(identifier, {}).get("props", {}).get("elem_id") == name
+            ]
+            self.assertEqual(len(controls), 1, f"Expected one {name} in Ming Image")
+            self.assertEqual(controls[0]["props"].get("visible"), visible, name)
+
         parent_tabs = [c for c in components if c.get("type") == "tabitem"
                        and c.get("props", {}).get("id") == "minimax_h3_image_studio"
                        and c.get("props", {}).get("label") == "H3 Image"]
@@ -1219,7 +1233,7 @@ class GradioFullUiConfigContractTests(unittest.TestCase):
                 component(4, "image", elem_id="h3-image-result", visible=True),
                 component(5, "file", elem_id="txt2img_prompt_image", visible=False),
                 component(6, "group", elem_id="h3-keyframes", visible="hidden"),
-                component(7, "group", visible="hidden"),
+                component(7, "textbox", elem_id="ming-image-negative-prompt", visible="hidden"),
                 component(8, "group", visible=False),
                 component(9, "group", visible=False),
                 component(10, "group", visible=False),
@@ -1232,6 +1246,8 @@ class GradioFullUiConfigContractTests(unittest.TestCase):
                 component(106, "group", visible=False),
                 component(107, "image", label="編集する画像 · Picture 1", visible=True),
                 component(108, "file", label="参照画像 · Picture 2〜8", file_count="multiple", visible=True),
+                component(109, "tabitem", id="ming_image_studio", label="Ming Image", visible=True),
+                component(110, "textbox", elem_id="ming-image-prompt", visible=True),
             ],
             "layout": {"id": 0, "children": [
                 {"id": 100, "children": [
@@ -1244,6 +1260,7 @@ class GradioFullUiConfigContractTests(unittest.TestCase):
                             {"id": 104},
                         ]},
                     ]},
+                    {"id": 109, "children": [{"id": 110}, {"id": 7}]},
                 ]},
             ]},
         }
@@ -1271,12 +1288,22 @@ class GradioFullUiConfigContractTests(unittest.TestCase):
                 config["components"].append({"id": 1000, "type": "button", "props": {"elem_id": identifier}})
                 with self.assertRaisesRegex(AssertionError, identifier):
                     self.check(config)
-        for identifier in ("sensenova_u15_studio", "nanosaur2_studio", "ming_image_studio"):
+        for identifier in ("sensenova_u15_studio", "nanosaur2_studio"):
             with self.subTest(tab=identifier):
                 config = self.current_config()
                 config["components"].append({"id": 1000, "type": "tabitem", "props": {"id": identifier}})
                 with self.assertRaisesRegex(AssertionError, identifier):
                     self.check(config)
+
+    def test_ming_studio_must_be_unique_and_contain_its_prompts(self):
+        config = self.current_config()
+        config["components"].append({"id": 1001, "type": "tabitem", "props": {"id": "ming_image_studio"}})
+        with self.assertRaisesRegex(AssertionError, "ming_image_studio"):
+            self.check(config)
+        config = self.current_config()
+        config["layout"]["children"][0]["children"][-1]["children"].pop()
+        with self.assertRaisesRegex(AssertionError, "ming-image-negative-prompt"):
+            self.check(config)
 
     def test_p_h3_must_belong_to_h3_image_tab(self):
         config = self.current_config()

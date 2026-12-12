@@ -792,6 +792,7 @@ setTimeout(() => uiLoadedCallbacks.forEach((callback) => callback()), 0);
         nativeContainsAikimiButtons: currentNativeButtons()
             .some((button) => button.id?.startsWith("aikimi-tab-")),
         nativeStudioButtonsHidden: {{
+            gallery: getComputedStyle(fixtureNativeButton("tab_aikimi_gallery")).display === "none",
             minimax: getComputedStyle(fixtureNativeButton("tab_minimax_h3_studio")).display === "none",
             qwen: getComputedStyle(fixtureNativeButton("tab_qwen_image21_studio")).display === "none",
             clef: getComputedStyle(fixtureNativeButton("tab_clef_studio")).display === "none"
@@ -894,7 +895,7 @@ class AikimiTabsChromiumTests(unittest.TestCase):
         self.assertFalse(result["nativeContainsAikimiButtons"])
         self.assertEqual(
             result["nativeStudioButtonsHidden"],
-            {"minimax": True, "qwen": True, "clef": True},
+            {"minimax": True, "qwen": True, "clef": True, "gallery": True},
         )
         self.assertEqual(
             result["clefResult"],

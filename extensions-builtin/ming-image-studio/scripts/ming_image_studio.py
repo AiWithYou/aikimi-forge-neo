@@ -34,9 +34,24 @@ TEMPLATES = {
 
 
 def readiness(profile):
-    if core.manifest()["profiles"][profile]["status"] != "published":
+    spec = core.manifest()["profiles"][profile]
+    if spec["status"] != "published":
         return "HQモデルの公開待ちです。Comfy-Org 標準を選択できます。"
-    return "準備完了" if core.model_ready(request={"profile": profile}) else "モデルの準備が必要です。"
+    size = sum(item["size"] for item in spec["files"]) / 1e9
+    status = "導入済み" if core.weights_installed(core.MODEL_ROOT, {"profile": profile}) else "要準備"
+    return f"{size:.1f} GB · {status}"
+
+
+def refresh_checkpoints(dit, text):
+    def refresh(role, current):
+        choices = checkpoints.inventory(core.MODEL_ROOT, role)
+        return gr.update(choices=choices, value=current if any(v == current for _, v in choices) else "official")
+
+    return refresh("dit", dit), refresh("text", text)
+
+
+def swap_dimensions(width, height):
+    return height, width
 
 
 def prepare(profile):
@@ -109,34 +124,43 @@ def cancel_job(job):
 
 def on_ui_tabs():
     with gr.Blocks(analytics_enabled=False) as blocks:
-        with gr.Column() as models:
-            profile = gr.Dropdown(PROFILES, value=core.PROFILES[0], label="モデルプロファイル")
-            dit = gr.Dropdown(checkpoints.inventory(core.MODEL_ROOT, "dit"), value="official", label="DiT")
+        with gr.Row(elem_id="ming-image-profile") as models:
+            profile = gr.Dropdown(PROFILES, value=core.PROFILES[0], label="モデルプロファイル", scale=2, min_width=240)
+            ready = gr.Markdown(readiness(core.PROFILES[0]), min_width=150)
+            setup = gr.Button("モデルを準備", scale=0, min_width=120)
+        with gr.Row(elem_id="ming-image-checkpoints") as checkpoints_row:
+            dit = gr.Dropdown(checkpoints.inventory(core.MODEL_ROOT, "dit"), value="official", label="DiT", min_width=190)
             text = gr.Dropdown(
-                checkpoints.inventory(core.MODEL_ROOT, "text"), value="official", label="テキストエンコーダー"
+                checkpoints.inventory(core.MODEL_ROOT, "text"), value="official", label="テキストエンコーダー", min_width=190
             )
-            refresh = gr.Button("モデル一覧を更新")
-            setup = gr.Button("モデルを準備")
-            ready = gr.Markdown(readiness(core.PROFILES[0]))
+            refresh = gr.Button("モデル一覧を更新", scale=0, min_width=144)
         prompt = gr.Textbox(label="プロンプト", lines=4, elem_id="ming-image-prompt")
         negative = gr.Textbox(
-            label="負のプロンプト（CFG > 1）", interactive=False, elem_id="ming-image-negative-prompt"
+            label="負のプロンプト（CFG > 1）", visible="hidden", interactive=True, elem_id="ming-image-negative-prompt"
         )
         with gr.Column() as settings:
-            transparent = gr.Checkbox(label="透過背景 (RGBA)")
-            with gr.Row():
-                width = gr.Number(value=2048, precision=0, label="幅")
-                height = gr.Number(value=2048, precision=0, label="高さ")
-            with gr.Row():
+            transparent = gr.Checkbox(label="透過背景 (RGBA)", elem_id="ming-image-transparent")
+            with gr.Row(elem_id="ming-image-size"):
+                width = gr.Number(value=2048, precision=0, label="幅", min_width=80, elem_id="ming-image-width")
+                height = gr.Number(value=2048, precision=0, label="高さ", min_width=80, elem_id="ming-image-height")
+                swap = gr.Button("幅と高さを入れ替え", size="sm", scale=0, min_width=136)
+                swap.click(swap_dimensions, [width, height], [width, height], **PRIVATE)
+            with gr.Row(elem_id="ming-image-presets"):
                 for w, h in PRESETS:
-                    gr.Button(f"{w}×{h}", size="sm").click(partial(tuple, (w, h)), outputs=[width, height], **PRIVATE)
+                    gr.Button(f"{w}×{h}", size="sm", min_width=88).click(partial(tuple, (w, h)), outputs=[width, height], **PRIVATE)
             with gr.Row():
-                for label, template in TEMPLATES.items():
-                    gr.Button(label, size="sm").click(partial(str, template), outputs=prompt, **PRIVATE)
-            steps = gr.Slider(1, 100, value=12, step=1, precision=0, label="Steps")
-            cfg = gr.Slider(1, 20, value=1, step=0.1, label="CFG")
-            shift = gr.Number(value=1.15, label="Max shift")
-            seed = gr.Number(value=-1, precision=0, label="Seed")
+                steps = gr.Slider(1, 100, value=12, step=1, precision=0, label="Steps", min_width=180)
+                cfg = gr.Slider(1, 20, value=1, step=0.1, label="CFG", min_width=180)
+            with gr.Row():
+                seed = gr.Number(value=-1, precision=0, label="Seed", min_width=140)
+                shift = gr.Number(value=1.15, label="Max shift", min_width=120)
+        with gr.Row(elem_id="ming-image-templates") as templates:
+            for label, template in TEMPLATES.items():
+                button = gr.Button(label, size="sm", min_width=112)
+                if label == "透過アセット":
+                    button.click(partial(tuple, (template, True)), outputs=[prompt, transparent], **PRIVATE)
+                else:
+                    button.click(partial(str, template), outputs=prompt, **PRIVATE)
         images = gr.Gallery(
             type="pil",
             elem_id="ming-image-references-gallery",
@@ -167,6 +191,7 @@ def on_ui_tabs():
             settings=[settings],
             references=[images],
             outputs=[output],
+            panels={"テンプレート": [templates], "モデル詳細": [checkpoints_row]},
         )
         job = gr.State(None)
         timer = gr.Timer(0.5, active=False)
@@ -202,15 +227,8 @@ def on_ui_tabs():
         send.click(send_result, image, [images, workspace.mode, workspace.tabs, workspace.references], **PRIVATE)
         profile.change(readiness, profile, ready, **PRIVATE)
         setup.click(prepare, profile, ready, api_visibility="private")
-        refresh.click(
-            lambda: tuple(
-                gr.update(choices=checkpoints.inventory(core.MODEL_ROOT, role), value="official")
-                for role in ("dit", "text")
-            ),
-            outputs=[dit, text],
-            **PRIVATE,
-        )
-        cfg.change(lambda value: gr.update(interactive=value > 1), cfg, negative, **PRIVATE)
+        refresh.click(refresh_checkpoints, [dit, text], [dit, text], **PRIVATE)
+        cfg.change(lambda value: gr.update(visible=True if value > 1 else "hidden"), cfg, negative, **PRIVATE)
     return [(blocks, "Ming Image", "ming_image_studio")]
 
 

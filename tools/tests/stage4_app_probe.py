@@ -203,6 +203,7 @@ class ApplicationTests(unittest.TestCase):
 
     def test_gallery_library_and_moss_chromium(self):
         import gradio as gr
+        from PIL import Image
 
         from modules.api.api import Api
         from tools.tests.chromium_helpers import cdp_page, find_chromium, reserve_local_port
@@ -214,12 +215,12 @@ class ApplicationTests(unittest.TestCase):
             self.skipTest("Chromium unavailable")
         folder = self.root / "outputs/moss-image/job"
         folder.mkdir(parents=True)
-        (folder / "output.png").touch()
+        Image.new("RGB", (640, 480)).save(folder / "output.png")
         (folder / "output.json").write_text(json.dumps({"prompt": "sunrise", "negative_prompt": "rain"}))
         for name in ("p_h3_images", "official_h3_images"):
             images = self.root / "outputs/minimax_h3" / name
             images.mkdir(parents=True)
-            (images / "image.png").touch()
+            Image.new("RGB", (480, 640)).save(images / "image.png")
             (images / "parameters.json").write_text(json.dumps({"prompt": name}))
         h3 = load("extensions-builtin/minimax-h3-studio/scripts/minimax_h3_image_studio.py").on_ui_tabs()[0][0]
         self.addCleanup(h3.close)
@@ -245,22 +246,51 @@ class ApplicationTests(unittest.TestCase):
                 + Path("extensions-builtin/aikimi-ui/javascript/aikimi_workspace.js").read_text("utf8")
             )
             self.assertTrue(page.wait_for(".aikimi-gallery-results", "element.children.length===3"))
+            self.assertTrue(page.evaluate("""[...document.querySelectorAll('.aikimi-gallery-results img')]
+                .every(img => img.src.includes('/gallery/thumbnail?'))"""))
             page.evaluate(
-                "[...document.querySelectorAll('.aikimi-gallery-results button')].find(b=>b.textContent==='output.png').click()"
+                """window.openTile = name => [...document.querySelectorAll('.aikimi-gallery-results button')]
+                    .find(b=>b.title===name).click();openTile('output.png')"""
             )
+            self.assertTrue(page.wait_for(".aikimi-gallery-detail[open] img", "element.naturalWidth===640"))
+            page.evaluate("""window.step = key => document.querySelector('.aikimi-gallery-detail')
+                .dispatchEvent(new KeyboardEvent('keydown', {key}));
+                const first = document.querySelector('.aikimi-gallery-results button').title === 'output.png';
+                step(first ? 'ArrowRight' : 'ArrowLeft')""")
+            self.assertTrue(page.wait_for(".aikimi-gallery-detail img", "element.naturalWidth===480"))
+            page.evaluate("step(first ? 'ArrowLeft' : 'ArrowRight')")
+            self.assertTrue(page.wait_for(".aikimi-gallery-detail img", "element.naturalWidth===640"))
             page.evaluate("""window.clickText = name => [...document.querySelectorAll('button')].find(e=>e.textContent===name).click();
-                clickText('プロンプト集へ保存')""")
+                clickText('☆ お気に入り')""")
+            self.assertTrue(page.wait_for(".aikimi-gallery-detail[open]", "element.textContent.includes('★ 解除')"))
+            self.assertTrue(page.evaluate("""document.querySelector('.aikimi-gallery-results [aria-current=true]')
+                .title==='output.png'"""))
+            page.evaluate("clickText('プロンプト集へ保存')")
             self.assertTrue(
-                page.wait_for("#aikimi-gallery-workspace output", "element.textContent.includes('保存しました')")
+                page.wait_for(".aikimi-gallery-detail output", "element.textContent.includes('保存しました')")
             )
             page.evaluate("clickText('MOSS Image へ送る')")
             self.assertTrue(page.wait_for("#moss-image-prompt textarea", "element.value==='sunrise'"))
+            self.assertTrue(page.wait_for(".aikimi-gallery-detail", "!element.open"))
             self.assertTrue(page.wait_for("#moss-image-negative-prompt textarea", "element.value==='rain'"))
             page.evaluate("document.querySelector('#aikimi-library-open').click()")
             self.assertTrue(
                 page.wait_for("#aikimi-prompt-library select", "[...element.options].some(o=>o.text==='output.png')")
             )
             page.evaluate("""const d=document.querySelector('#aikimi-prompt-library');const s=d.querySelector('select');
+                s.value='landscape';s.onchange();clickText('展開')""")
+            self.assertTrue(page.wait_for("#aikimi-expanded-prompt", "!element.hidden && element.textContent.includes('の海')"))
+            self.assertEqual(page.evaluate("d.querySelector('textarea').value"), "{朝|夕暮れ}の海")
+            page.evaluate("clickText('保存')")
+            self.assertTrue(page.wait_for("#aikimi-prompt-library output", "element.textContent.includes('保存しました')"))
+            page.evaluate("s.value='landscape';s.onchange()")
+            self.assertEqual(page.evaluate("d.querySelector('textarea').value"), "{朝|夕暮れ}の海")
+            page.evaluate("clickText('引き直す')")
+            self.assertTrue(page.wait_for("#aikimi-expanded-prompt", "!element.hidden && element.textContent.includes('の海')"))
+            page.evaluate("""const seed=d.querySelector('input[type=number]');seed.value='0';
+                seed.dispatchEvent(new Event('input'))""")
+            self.assertTrue(page.evaluate("document.querySelector('#aikimi-expanded-prompt').hidden"))
+            page.evaluate("""
                 s.value=[...s.options].find(o=>o.text==='output.png').value;s.onchange();
                 d.querySelectorAll('textarea')[1].value='';clickText('スタジオへ挿入')""")
             self.assertTrue(page.wait_for("#moss-image-negative-prompt textarea", "element.value===''"))
@@ -276,7 +306,7 @@ class ApplicationTests(unittest.TestCase):
                     query.value='{name}'; query.onchange()}}""")
                 self.assertTrue(page.wait_for(".aikimi-gallery-results", "element.children.length===1"))
                 self.assertTrue(page.wait_for(".aikimi-gallery-detail", "!element.children.length"))
-                page.evaluate("h3Writes.length=0; clickText('image.png'); clickText('H3 Image へ送る')")
+                page.evaluate("h3Writes.length=0; openTile('image.png'); clickText('H3 Image へ送る')")
                 self.assertTrue(page.wait_for("#" + field + " textarea", f"element.getClientRects().length && element.value==='{name}'"))
                 self.assertEqual(page.evaluate("h3Writes"), [field])
             page.evaluate("get_uiTabButton(document.querySelector('#h3-image-tabs'), 'official_h3_image').click()")

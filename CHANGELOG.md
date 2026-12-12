@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- ギャラリーの一覧を縮小画像に切り替えました。作品を開くと原寸データと生成条件を確認でき、左右キーで同じページの作品を順に見られます。
+- プロンプト集では選択肢を残したまま展開結果を確認し、Seed を変えて選び直せます。
+- Ming Image の上部にモデルの容量と導入状態をまとめました。幅と高さの入れ替えに対応し、モデル詳細とテンプレートは必要なときに開けます。
 - Ming Image 0.2 Studio で画像生成、最大8枚の参照編集、透過 PNG の保存に対応しました。
 - Ming Image 0.2 の量子化モデルを [Hugging Face](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant) で公開しました。VRAM 24 GB 以上は `vram24g_hq`、16 GB は `vram16g_hq` を使います。BF16 原本との比較画像と評価値は[使い方](docs/ming-image.md#原本との比較)にあります。
 

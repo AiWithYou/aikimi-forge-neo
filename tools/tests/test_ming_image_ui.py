@@ -25,6 +25,28 @@ class ContractTests(unittest.TestCase):
     def build_screen(self):
         return self.load_module().on_ui_tabs()[0]
 
+    def test_displaying_profiles_does_not_start_a_runtime_or_hash_weights(self):
+        from unittest.mock import patch
+
+        ui = self.load_module()
+        with (
+            patch.object(ui.core, "runtime_ready", side_effect=AssertionError("runtime probe during UI creation")),
+            patch.object(ui.core.local_assets, "file_identity", side_effect=AssertionError("read model weights")),
+        ):
+            self.assertIn("26.7 GB", ui.readiness("vram24g_hq"))
+            self.assertIn("18.2 GB", ui.readiness("vram16g_hq"))
+
+    def test_refresh_keeps_existing_checkpoints_only(self):
+        from unittest.mock import patch
+
+        ui = self.load_module()
+        official = ("標準モデル", "official")
+        custom = "local.safetensors"
+        with patch.object(ui.checkpoints, "inventory", side_effect=[(official, (custom, custom)), (official,)]):
+            dit, text = ui.refresh_checkpoints(custom, "deleted.safetensors")
+        self.assertEqual(dit["value"], custom)
+        self.assertEqual(text["value"], "official")
+
     def test_shared_job_status(self):
         from unittest.mock import patch
 
@@ -72,10 +94,20 @@ class ContractTests(unittest.TestCase):
                 "Emulation.setDeviceMetricsOverride", dict(width=390, height=900, deviceScaleFactor=1, mobile=False)
             )
             self.assertTrue(page.wait_for("#ming-image-prompt textarea", "element.getBoundingClientRect().width > 0"))
-            page.evaluate(
-                "[...document.querySelectorAll('#ming-image-settings button')].find(b=>b.textContent.trim()==='Figma 風 JSON').click()"
-            )
+            self.assertTrue(page.evaluate("document.querySelector('#ming-image-prompt').getBoundingClientRect().top < 350"))
+            self.assertTrue(page.evaluate("!document.querySelector('#ming-image-negative-prompt').getClientRects().length"))
+            page.evaluate("""window.choose = name => [...document.querySelectorAll('#ming-image-image-ui button')]
+                .find(b=>b.textContent.trim()===name).click();choose('テンプレート')""")
+            self.assertTrue(page.wait_for("#ming-image-templates", "element.getClientRects().length"))
+            page.evaluate("choose('Figma 風 JSON')")
             self.assertTrue(page.wait_for("#ming-image-prompt textarea", "element.value.includes('FRAME')"))
+            page.evaluate("choose('透過アセット')")
+            self.assertTrue(page.wait_for("#ming-image-transparent input", "element.checked"))
+            page.evaluate("choose('2560×1440')")
+            self.assertTrue(page.wait_for("#ming-image-width input", "element.value==='2560'"))
+            page.evaluate("choose('幅と高さを入れ替え')")
+            self.assertTrue(page.wait_for("#ming-image-width input", "element.value==='1440'"))
+            self.assertTrue(page.wait_for("#ming-image-height input", "element.value==='2560'"))
             page.evaluate("document.querySelector('#ming-image-img2img-button').click()")
             self.assertTrue(
                 page.wait_for("#ming-image-references-gallery", "element.getBoundingClientRect().height > 0")

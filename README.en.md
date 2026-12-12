@@ -10,10 +10,10 @@ English · [日本語](README.md)
 
 [Setup](#setup) · [Features](#features) · [Local LoRAs](#using-local-loras) · [Updating](#updating) · [Troubleshooting](#troubleshooting)
 
-## Highlights in v7.0.0
+## Features on the neo branch
 
-- **Find a work and reuse its settings.** Search images, video and audio in Gallery, inspect generation settings and save a prompt to the library. Expand choices such as `{dawn|dusk}` with a seed and insert the result into the active Studio. Favorites and saved prompts live under `config_states/aikimi_workspace/` in the data directory.
-- **Check your setup and GPU.** Choose entries 1–11 in the setup hub and run `aikimi-setup.bat -Status` to check installation status. **Settings → Diagnostics** shows model counts and disk usage. Open Chibi Aikimi’s details to see which Studio owns the GPU and release idle models.
+- **Find a work and reuse its settings.** Search images, video and audio in [Gallery](docs/image-workspace.md). Use the arrow keys to compare works and their settings. In the prompt library (Alt+P), preview choices such as `{dawn|dusk}` and insert the result without changing the template. Favorites and saved prompts live under `config_states/aikimi_workspace/` in the data directory.
+- **Check your setup and GPU.** Choose entries 1–12 in the setup hub and run `aikimi-setup.bat -Status` to check installation status. **Settings → Diagnostics** shows model counts and disk usage. Open Chibi Aikimi’s details to see which Studio owns the GPU and release idle models.
 - **Choose a workspace.** Use SDXL, Anima 3.8B or Krea2 in the shared Forge interface. Nine dedicated Studios cover image generation and editing (H3 Image with P-H3 Image or MiniMax-H3-Image, MOSS Image, Ming Image, Qwen Image 2.1 and FLUX 3), video (MiniMax H3), speech (Irodori TTS), music (YuE2 Music) and evaluation (Clef).
 - **Control generation and finishing.** Features from Forge Neo (`6d5aa3bc`) include transparent Anima output with a four-channel RGBA VAE, layout transfer from JSON Builder to MOSS Image, and step-wise LoRA strength. SolAttn, DeGrid, Spectrum, model-specific SLG, new X/Y/Z plot axes and the preset options `--disable-preset` and `--sort-preset` are also available. [Controls and supported configurations](docs/upstream-sync.md)
 
@@ -85,7 +85,10 @@ The [BF16 original](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design) ta
 | **16 GB** | `vram16g_hq` | 8/16-bit, 6.50 GB | MoE 3/4-bit, 11.45 GB | BF16, 0.26 GB | **about 18.2 GB** | `aikimi-ming-image-setup.bat --profile vram16g_hq` |
 | Reference: original | BF16 | 16-bit, 12.3 GB | 16-bit, about 40 GB | BF16, 0.25 GB | about 52.9 GB | — |
 
-Bit widths vary per layer; sensitive layers such as embeddings and the final layer stay in BF16. From left: BF16 original, `vram24g_hq`, `vram16g_hq` (512×512, 12 steps, same seed).
+<details>
+<summary>Sample images and metrics compared with the BF16 original</summary>
+
+Bit widths vary per layer. Sensitive layers such as embeddings and the final layer stay in BF16. From left: BF16 original, `vram24g_hq`, `vram16g_hq` (512×512, 12 steps, same seed).
 
 [![Ming Image 0.2 original vs quantized models (cover design)](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant/resolve/main/comparisons/final_vs_original_0.png)](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant)
 
@@ -96,7 +99,9 @@ Bit widths vary per layer; sensitive layers such as embeddings and the final lay
 | Transparent sticker | 29.49 dB / 0.963 | 21.10 dB / 0.867 |
 | Reference-image edit | 36.61 dB / 0.988 | 29.89 dB / 0.960 |
 
-Higher values are closer to the original. `vram24g_hq` keeps composition, color, and text placement nearly identical in all four examples; `vram16g_hq` shows differences in fine texture. These four examples do not guarantee quality for every prompt. More images and metrics are on the [model card](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant).
+Higher values are closer to the original. `vram24g_hq` keeps composition, color, and text placement nearly identical in all four examples; `vram16g_hq` shows differences in fine texture. More images and metrics are on the [model card](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant).
+
+</details>
 
 The initial download and runtime setup or conversion can take time. Qwen defaults to the standard Q4_K_M model.
 

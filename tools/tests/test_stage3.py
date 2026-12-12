@@ -30,6 +30,64 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(file.exists())
         self.assertEqual(gallery.list_items()["total"], 0)
 
+    def test_thumbnail_is_bounded_transparent_and_follows_the_current_file(self):
+        import io
+        from unittest.mock import patch
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from modules.aikimi_workspace_api import register_workspace_routes
+
+        key = "outputs/ming-image/job/output.png"
+        path = self.root / key
+        path.parent.mkdir(parents=True)
+        info = PngImagePlugin.PngInfo()
+        info.add_text("parameters", "private prompt")
+        Image.new("RGBA", (1536, 1024), (80, 40, 20, 120)).save(path, pnginfo=info)
+        app = FastAPI()
+        with patch("modules.paths_internal.data_path", str(self.root)):
+            register_workspace_routes(app)
+        base = "/aikimi/api/v1/gallery"
+        with TestClient(app) as client:
+            def thumbnail():
+                return client.get(base + "/thumbnail", params={"id": key})
+
+            original = path.read_bytes()
+            response = thumbnail()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["content-type"], "image/webp")
+            self.assertNotIn(b"private prompt", response.content)
+            with Image.open(io.BytesIO(response.content)) as image:
+                self.assertEqual(image.size, (384, 256))
+                self.assertEqual(image.getpixel((0, 0))[3], 120)
+            self.assertEqual(client.get(base + "/media", params={"id": key}).content, original)
+            with patch("PIL.Image.open", side_effect=AssertionError("decoded twice")):
+                self.assertEqual(thumbnail().content, response.content)
+            Image.new("RGB", (20, 60)).save(path)
+            with Image.open(io.BytesIO(thumbnail().content)) as image:
+                self.assertEqual(image.size, (20, 60))
+            path.write_bytes(b"not an image")
+            self.assertEqual(thumbnail().status_code, 400)
+            path.unlink()
+            self.assertEqual(thumbnail().status_code, 400)
+            audio = "outputs/song.wav"
+            (self.root / audio).write_bytes(original)
+            self.assertEqual(client.get(base + "/thumbnail", params={"id": audio}).status_code, 400)
+
+    def test_thumbnail_limits_pixels_before_decoding(self):
+        from unittest.mock import patch
+
+        from modules_forge.aikimi_gallery import Gallery
+
+        path = self.root / "output/large.png"
+        path.parent.mkdir()
+        Image.new("RGB", (65, 65)).save(path)
+        with patch("modules_forge.aikimi_gallery.MAX_THUMBNAIL_PIXELS", 4096), patch.object(
+            Image.Image, "thumbnail", side_effect=AssertionError("image is too large")
+        ), self.assertRaises(ValueError):
+            Gallery(self.root).thumbnail("output/large.png")
+
     def test_gallery_rejects_job_inputs_and_intermediates(self):
         import wave
 
@@ -84,6 +142,7 @@ class WorkspaceTests(unittest.TestCase):
                 key = path.relative_to(self.root).as_posix()
                 original = path.read_bytes()
                 self.assertEqual(client.get(base + "/media", params={"id": key}).status_code, 400)
+                self.assertEqual(client.get(base + "/thumbnail", params={"id": key}).status_code, 400)
                 self.assertEqual(client.post(base + "/favorite", json={"id": key, "enabled": True}).status_code, 400)
                 self.assertEqual(client.post(base + "/quarantine", json={"id": key}).status_code, 400)
                 self.assertEqual(path.read_bytes(), original)

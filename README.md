@@ -10,10 +10,10 @@
 
 [セットアップ方法](#セットアップ方法) · [主な機能](#主な機能) · [LoRAの使い方](#手動でダウンロードしたloraを使う) · [更新方法](#更新方法) · [困ったとき](#トラブルシューティング)
 
-## v7.0.0 のハイライト
+## neo ブランチの主な機能
 
-- **作品を探して条件を再利用する**　統合ギャラリーで画像・動画・音声を検索し、生成条件を確認できます。プロンプトをプロンプト集に保存し、`{朝|夕暮れ}` のような選択肢を指定した Seed で展開して、開いている Studio に挿入できます。お気に入りとプロンプト集の保存先はデータディレクトリの `config_states/aikimi_workspace/` です。
-- **導入状態と GPU を確認する**　セットアップハブの1〜11番から使いたいモデルを選べます。`aikimi-setup.bat -Status` は導入状態、**Settings → Diagnostics** はモデル件数と容量を表示します。ちびあいきみの詳細では GPU を使用中の Studio を確認し、待機中のモデルを解放できます。
+- **作品を探して条件を再利用する**　[ギャラリー](docs/image-workspace.md#ギャラリーで作品を見返す)で画像・動画・音声を検索し、左右キーで作品と生成条件を見比べられます。プロンプト集（Alt+P）では `{朝|夕暮れ}` のような選択肢を残したまま、展開結果を確認して Studio に挿入できます。お気に入りとプロンプト集の保存先はデータディレクトリの `config_states/aikimi_workspace/` です。
+- **導入状態と GPU を確認する**　セットアップハブの1〜12番から使いたいモデルを選べます。`aikimi-setup.bat -Status` は導入状態、**Settings → Diagnostics** はモデル件数と容量を表示します。ちびあいきみの詳細では GPU を使用中の Studio を確認し、待機中のモデルを解放できます。
 - **用途に合う画面を選ぶ**　Forge 共通画面は SDXL、Anima 3.8B、Krea2 に対応します。専用 Studio は画像用の H3 Image（P-H3 Image／MiniMax-H3-Image）、MOSS Image、Ming Image、Qwen Image 2.1、FLUX 3 と、動画用の MiniMax H3、読み上げ用の Irodori TTS、作曲用の YuE2 Music、評価・仕分け用の Clef の9種類です。
 - **生成と仕上げを調整する**　本家 Forge Neo（`6d5aa3bc`）から、Anima の4チャンネル RGBA VAE による透過画像生成、JSON Builder から MOSS Image への転送、LoRA 強度のステップ別制御を取り込みました。SolAttn、DeGrid、Spectrum、対応モデル限定の SLG、X/Y/Z plot の追加軸、プリセットの表示・並べ替え（`--disable-preset`／`--sort-preset`）も使えます。[各機能の操作と対応条件](docs/upstream-sync.md)
 
@@ -89,6 +89,9 @@ Aikimi Forge Neo の **Ming Image** タブで、Ming Image 0.2 Design による�
 | **16 GB** | `vram16g_hq` | 8/16 bit・6.50 GB | MoE 3/4 bit・11.45 GB | BF16・0.26 GB | **約 18.2 GB** | `aikimi-ming-image-setup.bat --profile vram16g_hq` |
 | 参考：原本 | BF16 | 16 bit・12.3 GB | 16 bit・約 40 GB | BF16・0.25 GB | 約 52.9 GB | — |
 
+<details>
+<summary>BF16 原本との比較画像と評価値</summary>
+
 ビット数は層ごとに使い分けた量子化の幅です。埋め込みや最終層など影響の大きい層は BF16 のまま残しています。下の画像は左から BF16 原本、`vram24g_hq`、`vram16g_hq` です（512×512、12ステップ、同一 seed）。
 
 [![Ming Image 0.2 の原本と量子化モデルの比較（表紙デザイン）](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant/resolve/main/comparisons/final_vs_original_0.png)](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant)
@@ -100,7 +103,9 @@ Aikimi Forge Neo の **Ming Image** タブで、Ming Image 0.2 Design による�
 | 透過ステッカー | 29.49 dB / 0.963 | 21.10 dB / 0.867 |
 | 参照画像による編集 | 36.61 dB / 0.988 | 29.89 dB / 0.960 |
 
-数値が高いほど原本に近い結果です。`vram24g_hq` は4例とも構図・色・文字配置が原本とほぼ一致し、`vram16g_hq` は細部の質感に差が出ます。4例での比較のため、すべてのプロンプトでの画質は保証しません。[全比較画像と詳細](docs/ming-image.md#原本との比較)
+数値が高いほど原本に近い結果です。`vram24g_hq` は4例とも構図・色・文字配置が原本とほぼ一致し、`vram16g_hq` は細部の質感に差が出ます。[全比較画像と詳細](docs/ming-image.md#原本との比較)
+
+</details>
 
 初回はモデルと必要な実行環境のダウンロード・変換に時間がかかります。Qwenの既定モデルは通常版Q4_K_Mです。
 

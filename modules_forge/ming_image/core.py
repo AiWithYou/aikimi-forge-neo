@@ -293,20 +293,17 @@ def runtime_ready(root=MODEL_ROOT, *, explain=False) -> bool:
         return False
 
 
-def model_ready(root: Path = MODEL_ROOT, request=None, *, explain=False) -> bool:
+def weights_installed(root, request, *, verify=False, explain=False) -> bool:
+    """Check installation records for display. Generation also verifies the file digests."""
     try:
-        from . import checkpoints
-
         root = safe_model_root(root)
-        if request is not None:
-            checkpoints.bind(root, request)
-        if not runtime_ready(root, explain=explain):
-            return False
-        receipt = json.loads((root / RECEIPT).read_text(encoding="utf-8"))
+        receipt = json.loads(safe_model_root(root / RECEIPT).read_text(encoding="utf-8"))
         if (
-            receipt.get("schema_version") != 2
+            not isinstance(receipt, dict)
+            or receipt.get("schema_version") != 2
             or receipt.get("model_id") != MODEL_ID
             or receipt.get("model_revision") != MODEL_REVISION
+            or not isinstance(receipt.get("files"), dict)
         ):
             return False
         specifications = model_specs(request)
@@ -323,10 +320,25 @@ def model_ready(root: Path = MODEL_ROOT, request=None, *, explain=False) -> bool
                 return False
             if stat.st_size != spec["size"]:
                 return False
-            digest = local_assets.file_identity(path)["sha256"]
-            if digest != spec["sha256"]:
+            if verify and local_assets.file_identity(path)["sha256"] != spec["sha256"]:
                 return False
         return True
+    except MingImageError:
+        if explain:
+            raise
+        return False
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return False
+
+
+def model_ready(root: Path = MODEL_ROOT, request=None, *, explain=False) -> bool:
+    from . import checkpoints
+
+    try:
+        root = safe_model_root(root)
+        if request is not None:
+            checkpoints.bind(root, request)
+        return runtime_ready(root, explain=explain) and weights_installed(root, request, verify=True, explain=explain)
     except MingImageError:
         if explain:
             raise

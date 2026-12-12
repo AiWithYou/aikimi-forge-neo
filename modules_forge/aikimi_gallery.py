@@ -1,13 +1,17 @@
 """Browse managed media without exposing server file names outside the output roots."""
 
 import heapq
+import io
 import json
 import os
 import re
+import threading
 import uuid
 import zlib
 from functools import lru_cache
 from pathlib import Path
+
+from PIL import Image, ImageOps
 
 from modules.aikimi_security.redaction import redact_text
 from modules_forge.p_h3_image import H3_IMAGE_OUTPUTS, OFFICIAL_H3_OUTPUT, P_H3_OUTPUT
@@ -21,6 +25,8 @@ from modules_forge.workspace_store import (
 )
 
 MAX_SCAN_ENTRIES = 8192
+MAX_THUMBNAIL_PIXELS = 40_000_000
+_THUMBNAIL_SLOTS = threading.BoundedSemaphore(2)
 
 MEDIA = {
     suffix: kind
@@ -216,6 +222,24 @@ def _sidecar_fields(path, identity):
     return fields
 
 
+@lru_cache(maxsize=96)
+def _thumbnail(path, identity):
+    # Limit concurrent decodes even when a client requests an entire page at once.
+    with _THUMBNAIL_SLOTS, open_regular(path) as stream:
+        try:
+            with Image.open(stream, formats=("PNG", "JPEG", "WEBP")) as source:
+                if source.width * source.height > MAX_THUMBNAIL_PIXELS:
+                    raise ValueError("縮小画像の画素数上限を超えています。")
+                source.thumbnail((384, 384), Image.Resampling.LANCZOS)
+                image = ImageOps.exif_transpose(source).convert("RGBA")
+                image.info.clear()
+                buffer = io.BytesIO()
+                image.save(buffer, "WEBP", quality=82, method=2)
+                return buffer.getvalue()
+        except (Image.DecompressionBombError, SyntaxError, OverflowError) as error:
+            raise ValueError("画像を読み込めません。") from error
+
+
 class Gallery:
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -225,6 +249,13 @@ class Gallery:
         if not _is_gallery_result(path.relative_to(self.root)) or not path.is_file():
             raise ValueError("作品が見つかりません。")
         return path
+
+    def thumbnail(self, identifier):
+        path = self.media_path(identifier)
+        if MEDIA[path.suffix.lower()] != "image":
+            raise ValueError("画像を選択してください。")
+        info = path.stat()
+        return _thumbnail(path, (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino))
 
     @property
     def favorites_path(self):

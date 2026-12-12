@@ -4,7 +4,7 @@ Ming Image タブでデザイン画像を生成・編集します。プロンプ
 
 ## 使うモデル
 
-**VRAM 24 GB 以上なら `vram24g_hq`、16 GB なら `vram16g_hq` を使います。** Ming Image タブの **モデルプロファイル** では「24GB 高画質 (Aikimi HQ)」「16GB 省メモリ高画質 (Aikimi HQ)」と表示されます。 どちらも [inclusionAI の BF16 原本](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design)（80 GB 級 GPU 向け）を Aikimi が量子化し、[Aikimi/Ming-Image-0.2-Design-HQ-Quant](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant) で公開したモデルです。Studio とセットアップの既定は `vram24g_hq` です。
+**VRAM 24 GB 以上なら `vram24g_hq`、16 GB なら `vram16g_hq` を使います。** Ming Image タブの **モデルプロファイル** では「24GB 高画質 (Aikimi HQ)」「16GB 省メモリ高画質 (Aikimi HQ)」と表示されます。どちらも [inclusionAI の BF16 原本](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design)（80 GB 級 GPU 向け）を Aikimi が量子化し、[Aikimi/Ming-Image-0.2-Design-HQ-Quant](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant) で公開したモデルです。Studio とセットアップの既定は `vram24g_hq` です。
 
 ```powershell
 aikimi-ming-image-setup.bat --profile vram24g_hq   # 24 GB 以上（約 26.7 GB）
@@ -33,19 +33,23 @@ aikimi-ming-image-setup.bat --profile vram16g_hq   # 16 GB（約 18.2 GB）
 ![表紙デザインの比較（左から BF16 原本、vram24g_hq、vram16g_hq）](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant/resolve/main/comparisons/final_vs_original_0.png)
 ![人物写真の比較（左から BF16 原本、vram24g_hq、vram16g_hq）](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant/resolve/main/comparisons/final_vs_original_1.png)
 
-`vram24g_hq` は構図・色・文字配置が原本とほぼ一致します。ただし人物写真では右肩に原本にないギターの一部が写りました。`vram16g_hq` も構図と見出しは保ちますが、細部の質感に差が出ます。透過ステッカーのアルファ誤差（MAE）は 24 GB 版 0.0060、16 GB 版 0.0198 でした。4 例での比較であり、すべてのプロンプトでの画質を保証するものではありません。残りの比較画像と同じビット数の標準量子化との比較は [モデルカード](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant) にあります。
+`vram24g_hq` は構図・色・文字配置が原本とほぼ一致します。ただし人物写真では右肩に原本にないギターの一部が写りました。`vram16g_hq` も構図と見出しは保ちますが、細部の質感に差が出ます。透過ステッカーのアルファ誤差（MAE）は 24 GB 版 0.0060、16 GB 版 0.0198 でした。残りの比較画像と同じビット数の標準量子化との比較は [モデルカード](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant) にあります。
 
-## 生成条件
+## 生成と編集
+
+1. 上部の **モデルプロファイル** で容量と導入状態を確認します。未導入なら **モデルを準備** を押します。表示する容量はモデル一式の合計です。生成前に実行環境とファイルのハッシュを検証します。
+2. プロンプトを入力するか、**テンプレート** を開いて作例を選びます。**透過アセット** を選ぶと透過背景もオンになります。
+3. サイズを選び、必要に応じて **幅と高さを入れ替え** で縦横を切り替え、**生成** を押します。初めて試すときは 1024×1024 を推奨します。
 
 標準は 2048×2048、12 steps、CFG 1.0 です。画面と REST API の CFG 指定範囲は 1.0〜20.0 です。横長には 2560×1440、2432×1824、縦長には 1664×2496、試作には 1024×1024 を選べます。幅と高さは 512〜3072 の16の倍数です。Euler と simple スケジューラーを使い、ModelSamplingFlux の max shift（既定 1.15）と base shift（0.5）を解像度に合わせて適用します。負のプロンプトは CFG が 1 を超える場合に使います。
 
-編集では参照画像を使用順に最大8枚指定します。透過背景をオンにすると、デコードされたアルファを PNG に保存します。独自の Ming 用 safetensors は `models/Ming-Image/checkpoints/` に配置します。
+編集では参照画像を使用順に最大8枚指定します。透過背景をオンにすると、デコードされたアルファを PNG に保存します。独自の Ming 用 safetensors は `models/Ming-Image/checkpoints/` に配置し、**モデル詳細 → モデル一覧を更新** で DiT とテキストエンコーダーを選びます。一覧を更新しても、ファイルが残っている選択は維持されます。
 
 モデルは MIT ライセンスです。[公式モデルカード](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design) · [Aikimi HQ 量子化版](https://huggingface.co/Aikimi/Ming-Image-0.2-Design-HQ-Quant) · [Comfy-Org 配布モデル](https://huggingface.co/Comfy-Org/Ming-Image)
 
 ## モデルの容量と互換性
 
-重みとは別に、専用の Python 環境とダウンロード用の空き容量も必要です。準備後はまず 1024×1024 で生成してください。解像度と参照枚数を増やすと、実行時に必要なメモリーが増えます。BF16 の 80 GiB GPU 構成については [inclusionAI/Ming-Image-0.2-Design の公式モデルカード](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design) を参照してください。
+重みとは別に、専用の Python 環境とダウンロード用の空き容量も必要です。解像度と参照枚数を増やすと、実行時に必要なメモリーが増えます。BF16 の 80 GiB GPU 構成については [inclusionAI/Ming-Image-0.2-Design の公式モデルカード](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design) を参照してください。
 
 旧 Studio と同じ PC では、専用 Python 3.13 と ComfyUI を別のサブフォルダーに導入します。セットアップ前の容量確認は `aikimi-ming-image-setup.bat --profile vram24g_hq --dry-run`、環境のみの準備は `--runtime-only` です。
 

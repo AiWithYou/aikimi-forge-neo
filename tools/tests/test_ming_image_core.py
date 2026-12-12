@@ -6,6 +6,29 @@ from modules_forge.ming_image.core import validate_request
 
 
 class CoreTests(unittest.TestCase):
+    def test_installation_hint_does_not_replace_generation_checks(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from modules_forge.ming_image import core
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            weight = root / "weight"
+            weight.write_bytes(b"abc")
+            spec = {"path": "weight", "size": 3, "sha256": "0" * 64}
+            record = dict(size=3, mtime_ns=weight.stat().st_mtime_ns, sha256=spec["sha256"])
+            receipt = dict(schema_version=2, model_id=core.MODEL_ID, model_revision=core.MODEL_REVISION, files={"weight": record})
+            with patch.object(core, "model_specs", return_value=[spec]), patch.object(core, "runtime_ready", return_value=True):
+                self.assertFalse(core.weights_installed(root, {}))
+                (root / core.RECEIPT).write_text(json.dumps(receipt))
+                self.assertTrue(core.weights_installed(root, {}))
+                self.assertFalse(core.model_ready(root, {}))
+                weight.write_bytes(b"longer")
+                self.assertFalse(core.weights_installed(root, {}))
+
     def test_defaults(self):
         r = validate_request({"prompt": "layout"})
         self.assertEqual((r["steps"], r["shift"], r["cfg"]), (12, 1.15, 1))
