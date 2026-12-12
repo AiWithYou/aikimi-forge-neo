@@ -8,9 +8,7 @@ on:
       - "extensions-builtin/aikimi-ui/**"
       - "modules/aikimi_status.py"
       - "modules/aikimi_security/**"
-      - "modules/sd_models.py"
       - "modules/shared_options.py"
-      - "javascript/progressbar.js"
       - "style.css"
       - "tools/build_aikimi_motion_asset.py"
       - "tools/requirements-aikimi-assets.txt"
@@ -27,9 +25,7 @@ on:
       - "extensions-builtin/aikimi-ui/**"
       - "modules/aikimi_status.py"
       - "modules/aikimi_security/**"
-      - "modules/sd_models.py"
       - "modules/shared_options.py"
-      - "javascript/progressbar.js"
       - "style.css"
       - "tools/build_aikimi_motion_asset.py"
       - "tools/requirements-aikimi-assets.txt"
@@ -73,7 +69,7 @@ jobs:
       - name: Verify the bundled images, status UI and Chromium preferences
         run: >-
           python -m unittest -v
-          tools.tests.test_aikimi_status
+          tools.tests.test_aikimi_status.AikimiAssetTests
           tools.tests.test_aikimi_motion_builder
           tools.tests.test_aikimi_chromium
           tools.tests.test_aikimi_tabs

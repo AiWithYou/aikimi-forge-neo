@@ -452,9 +452,8 @@ class CiWorkflowBoundaryTests(unittest.TestCase):
     def test_asset_job_tracks_its_dependency_light_import_closure(self):
         workflow = self.workflow("aikimi-assets.yml")
 
-        self.assertRegex(workflow, r"(?m)^ +tools\.tests\.test_aikimi_status$")
-        self.assertEqual(workflow.count('"modules/sd_models.py"'), 2)
-        self.assertEqual(workflow.count('"javascript/progressbar.js"'), 2)
+        status_tests = [target for target in workflow.split() if target.startswith("tools.tests.test_aikimi_status")]
+        self.assertEqual(status_tests, ["tools.tests.test_aikimi_status.AikimiAssetTests"])
         self.assertEqual(workflow.count('"modules/aikimi_status.py"'), 2)
         self.assertEqual(workflow.count('"modules/aikimi_security/**"'), 2)
         self.assertEqual(workflow.count('"tools/tests/chromium_helpers.py"'), 2)

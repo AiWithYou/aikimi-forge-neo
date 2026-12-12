@@ -26,7 +26,7 @@ EXPECTED_STATES = {
 }
 
 
-class AikimiStatusTests(unittest.TestCase):
+class AikimiAssetTests(unittest.TestCase):
     def test_manifest_covers_states_and_references_local_assets(self):
         manifest = json.loads((ASSET_ROOT / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["version"], 4)
@@ -51,6 +51,8 @@ class AikimiStatusTests(unittest.TestCase):
             self.assertEqual(favicon.mode, "RGBA")
             self.assertEqual(favicon.getchannel("A").getextrema(), (0, 255))
 
+
+class AikimiStatusTests(unittest.TestCase):
     def test_model_snapshot_uses_shallow_loader_state(self):
         model_data = SimpleNamespace(
             sd_model=SimpleNamespace(
