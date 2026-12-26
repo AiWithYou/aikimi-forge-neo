@@ -11,7 +11,12 @@ import gradio as gr
 
 from modules.aikimi_security.redaction import sanitized_subprocess_environment
 from modules_forge.minimax_h3_bridge import H3BridgeError, model_file_status, runtime_setup_session
-from modules_forge.minimax_h3_runtime import configured_model_root, installed_runtime_root, managed_runtime_root
+from modules_forge.minimax_h3_runtime import (
+    candidate_runtime_root,
+    configured_model_root,
+    installed_runtime_root,
+    managed_runtime_root,
+)
 
 
 def initial_shared_models(repository_root: Path) -> str:
@@ -24,11 +29,11 @@ def initial_setup_state(repository_root: Path) -> tuple[str, str]:
     try:
         shared = initial_shared_models(repository_root)
         installed = installed_runtime_root(repository_root)
-        if installed and all(model_file_status(installed).values()):
+        if installed == candidate_runtime_root(repository_root) and all(model_file_status(installed).values()):
             return shared, "準備済み"
         if shared:
             return shared, "共有モデルを使ってH3の実行環境を準備します。"
-        return "", "初回は標準モデル約59.1 GiBを取得します。既存モデルを共有する場合はダウンロード不要です。"
+        return "", "初回はHybrid W4A8など7ファイル（33.80 GB）を取得します。既存モデルを共有する場合はダウンロード不要です。"
     except (ValueError, H3BridgeError) as error:
         return "", str(error)
 
@@ -46,7 +51,7 @@ def setup_updates(shared_models: str, repository_root: Path):
             )
             yield from _setup_process(shared_models, root, runtime)
             installed = installed_runtime_root(root)
-            if installed is None:
+            if installed != candidate_runtime_root(root):
                 raise H3BridgeError("H3の導入完了を確認できません。")
     except (H3BridgeError, ValueError, OSError) as error:
         yield str(runtime), str(error), gr.update(interactive=True), gr.update(interactive=True)

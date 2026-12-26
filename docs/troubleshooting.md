@@ -114,7 +114,8 @@ runtime cardで次を確認してください。
 - ComfyUI directory
 - core revision
 - Comfy Kitchen version
-- 5つのH3 model
+- 動画用の標準7ファイル（[モデル構成と導入方法](../extensions-builtin/minimax-h3-studio/README.md#初回セットアップ)）
+- 固定版の Accelerator と同梱の条件再利用ノード
 - process identity
 - RAMとOS commit余力
 

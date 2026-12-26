@@ -24,10 +24,10 @@ FLUX 3・MOSS Image・H3の専用環境では、固定版uvをバージョン別
 |---|---|---|
 | Krea2 | `download_krea2_int8_convrot_models.bat` | INT8・エンコーダー・VAE |
 | Anima 3.8B v1.1 | `download_anima38_v11_int8_convrot_models.bat` | BF16取得・INT8変換・エンコーダー・VAE |
-| MiniMax H3 | `download_minimax_h3_models.bat` | 標準INT8モデル・エンコーダー・映像／音声VAE |
+| MiniMax H3 | `download_minimax_h3_models.bat` | Hybrid W4A8・Vision 対応 W4A8 g16・入力／出力／音声 VAE・Turbo LoRA 2種（計7ファイル、33.80 GB） |
 | [MOSS-Image-SFT](moss-image.md) | `aikimi-moss-image-setup.bat` | 標準はINT8本体・INT8テキスト・FP32 VAE、約14.1GB。W4A8テキスト／BF16は個別選択 |
 
-Animaの変換には通常起動で準備済みのNeo環境とNVIDIA GPU、H3のダウンロードにはPython 3.12以上が必要です。H3の保存先は`models/MiniMax-H3`です。H3の実行環境はH3 Studio画面から準備でき、取得済みモデルは再利用します。
+Animaの変換には通常起動で準備済みのNeo環境とNVIDIA GPU、H3のダウンロードにはPython 3.12以上が必要です。旧版を含め、Neo の H3 専用環境が動作中の場合は終了してからセットアップしてください。公式 INT8 本体は [H3 Studio の導入手順](../extensions-builtin/minimax-h3-studio/README.md#初回セットアップ)から任意で追加できます。H3の保存先は`models/MiniMax-H3`です。H3の実行環境はH3 Studio画面から準備でき、取得済みモデルは再利用します。
 
 P-H3 Imageは起動後に `H3 Image → P-H3 Image → 準備を開く` から環境とモデルを準備します。H3動画と実行環境を共有しますが、P-H3だけであれば動画用モデルは不要です。[必要なファイルと利用条件](../extensions-builtin/minimax-h3-studio/P_H3_IMAGE_GUIDE.md)を確認してください。
 

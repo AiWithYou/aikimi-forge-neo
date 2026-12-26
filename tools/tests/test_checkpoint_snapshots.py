@@ -74,6 +74,7 @@ class CheckpointSnapshots(unittest.TestCase):
                 "ensure_ready": SimpleNamespace(ready_for_fl2va=True, ready_for_ref2va=True, ram_free_gib=32, commit_free_gib=32, node_schemas={}, runtime_profile="fast"),
                 "prepare_media": {},
                 "build_workflow": {},
+                "execution_workflow": {},
                 "ComfyH3Client": client,
                 "_is_cancelled_job": False,
             }.items():

@@ -38,6 +38,33 @@ class ModelSetupLauncherTests(unittest.TestCase):
                 result = self.run_ps(f"& './aikimi-setup.ps1' -Model {model} -DryRun -NoPause")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_h3_plan_describes_hybrid_weights(self):
+        result = self.run_ps("& './aikimi-setup.ps1' -Model h3 -DryRun -NoPause")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Hybrid W4A8", result.stdout)
+        self.assertIn("33.80 GB", result.stdout)
+        self.assertNotIn("標準INT8モデル", result.stdout)
+
+    def test_h3_setup_refuses_running_versioned_runtime_only_inside_neo(self):
+        result = self.run_ps(r"""
+. './aikimi-setup.ps1'
+$root = (Get-Location).Path
+function Get-CimInstance { [pscustomobject]@{ ExecutablePath=$script:exe } }
+$script:exe = Join-Path $root 'repositories\minimax-h3-other\.venv\Scripts\python.exe'
+Assert-SetupIdle $root
+$script:exe = Join-Path (Split-Path $root -Parent) 'repositories\minimax-h3-9d14e332\.venv\Scripts\python.exe'
+Assert-SetupIdle $root
+foreach ($name in @('minimax-h3-9d14e332','minimax-h3-989d93d0','minimax-h3')) {
+    $script:exe = Join-Path $root "repositories\$name\.venv\Scripts\python.exe"
+    try { Assert-SetupIdle $root }
+    catch { if ($_.Exception.Message -match '起動中') { Write-Output "blocked $name"; continue }; throw }
+    throw "Active runtime accepted: $name"
+}
+Write-Output 'Checked'
+""")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("blocked "), 3)
+
     def test_h3_download_batch_returns_from_python_cmd_launcher(self):
         with tempfile.TemporaryDirectory(prefix="python launcher ") as directory:
             launcher = Path(directory) / "python.cmd"

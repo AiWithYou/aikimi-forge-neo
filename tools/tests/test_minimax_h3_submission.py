@@ -47,6 +47,7 @@ class SubmissionTests(unittest.TestCase):
             patch.object(bridge, "prepare_media", return_value={"images": ["forge_h3/" + self.media.name]})
         )
         self.enterContext(patch.object(bridge, "build_workflow", return_value={"fixture": {}}))
+        self.enterContext(patch.object(bridge, "execution_workflow", side_effect=lambda _, graph, *_args: graph))
         self.enterContext(patch.object(bridge, "extract_history_video", return_value=self.root / "source.mp4"))
         self.enterContext(patch.object(bridge, "mirror_result", return_value=self.root / "result.mp4"))
         self.enterContext(patch.object(bridge, "_loopback_server_process", return_value=psutil.Process()))
@@ -158,6 +159,7 @@ b._validate_request_runtime_constraints = lambda *a: None
 b._loopback_server_process = lambda *a: psutil.Process(server_pid)
 b.prepare_media = lambda *a: {'images': ['forge_h3/123456789abc_reference.png']}
 b.build_workflow = lambda *a, **k: {'fixture': {}}
+b.execution_workflow = lambda _, graph, *args: graph
 g = b.run_generation(b.H3Request(mode=b.MODE_TEXT, prompt='test'), root / 'runtime', url, root / 'logs', root / 'outputs')
 next(g); next(g); next(g)
 os._exit(0)

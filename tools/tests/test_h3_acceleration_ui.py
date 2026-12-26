@@ -25,7 +25,7 @@ def load_ui(directory: str):
     package = ModuleType("modules")
     package.__path__ = [str(ROOT / "modules")]
     callbacks = ModuleType("modules.script_callbacks")
-    callbacks.on_ui_tabs = lambda *args, **kwargs: None
+    callbacks.on_ui_tabs = callbacks.on_app_started = lambda *args, **kwargs: None
     paths = ModuleType("modules.paths")
     paths.script_path = paths.data_path = directory
     package.script_callbacks = callbacks
@@ -87,7 +87,7 @@ class H3AccelerationUITests(unittest.TestCase):
         self.assertTrue(all(fn.inputs[-1].elem_id == "h3-duration" for fn in summaries))
 
     def test_choices_default_to_standard_and_are_initially_locked(self):
-        for name, value in (("h3-model-variant", "base"), ("h3-video-vae", "fp16"), ("h3-decode-mode", "standard"), ("h3-attention-mode", "dense"), ("h3-clip-cache", "off")):
+        for name, value in (("h3-model-variant", "hybrid_w4"), ("h3-video-vae", "lite_sol"), ("h3-decode-mode", "standard"), ("h3-attention-mode", "dense"), ("h3-clip-cache", "off")):
             control = self.by_id[name]
             self.assertEqual(control.value, value)
             self.assertFalse(control.interactive)
@@ -97,6 +97,29 @@ class H3AccelerationUITests(unittest.TestCase):
             result = initial.fn("", "http://127.0.0.1:8188", "fast", "16:9")
         self.assertEqual(len(result), 27 + CONTROL_COUNT)
         self.assertTrue(all(value["interactive"] for value in result[21:]))
+
+    def test_video_controls_reach_generation_handoff_and_restore(self):
+        controls = [self.by_id[name] for name in ("h3-video-preset", "h3-include-audio", "h3-reuse-conditioning")]
+        self.assertEqual([item.value for item in controls], ["auto", True, True])
+        for name in ("_generate_ui", "_open_current_workflow_ui"):
+            _, callback = self.callback(name)
+            self.assertEqual(callback.inputs[6:9], controls)
+        _, restore = self.callback("_restore_history_for_ui")
+        self.assertEqual(restore.outputs[-7:-4], controls)
+        request = self.ui.H3Request(mode="text", prompt="video", preset="quality", include_audio=False, reuse_conditioning=False)
+        with patch.object(self.ui, "_history_state", return_value=([], "", [])), patch.object(self.ui, "load_history_request", return_value=request):
+            updates = restore.fn("id", "", self.ui._initial_mode_slots(), "16:9", "preview", 3, 8, "simple", 1, 3)
+        self.assertEqual([u["value"] for u in updates[-7:-4]], ["quality", False, False])
+        self.assertEqual(self.ui._video_preset_updates("standard_20step"), (20, "simple"))
+        self.assertEqual(self.ui._video_preset_updates("auto"), (8, "simple"))
+
+    def test_long_video_switch_sets_working_steps_and_is_separate_from_clip_cache(self):
+        _, long_switch = self.callback("_long_video_updates")
+        self.assertEqual(long_switch.inputs[0].elem_id, "h3-hybrid-enabled")
+        self.assertEqual([item.elem_id for item in long_switch.outputs], ["h3-video-preset", "h3-steps"])
+        self.assertEqual(long_switch.fn(True, 8), ("standard_20step", 20))
+        self.assertEqual(long_switch.fn(True, 28), ("standard_20step", 28))
+        self.assertTrue(all("value" not in update for update in long_switch.fn(False, 20)))
 
     def test_turbo_buttons_preserve_all_other_acceleration_axes(self):
         for name, steps in (("_turbo_four_updates", 4), ("_turbo_eight_updates", 8)):
@@ -121,16 +144,16 @@ class H3AccelerationUITests(unittest.TestCase):
         self.assertEqual(result[0], self.ui.gr.update())
         self.assertEqual(result[1:3], (4, "simple"))
 
-    def test_standard_reset_clears_every_acceleration_and_restores_twenty_steps(self):
+    def test_standard_reset_clears_every_acceleration_and_restores_eight_steps(self):
         index, fn = self.callback("_reset_acceleration_updates")
         result = asyncio.run(self.demo.process_api(index, ["9:16", "preview", 5.0, "match", "", ""]))
         data = result["data"]
         self.assertEqual(tuple(data[:CONTROL_COUNT]), H3Acceleration().values())
-        self.assertEqual(data[CONTROL_COUNT:CONTROL_COUNT + 2], [20, "simple"])
+        self.assertEqual(data[CONTROL_COUNT:CONTROL_COUNT + 2], [8, "simple"])
         self.assertEqual(len(fn.outputs), CONTROL_COUNT + 4)
 
     def test_runtime_and_generation_consume_the_same_controls(self):
-        for name, count in (("_generate_ui", 23 + CONTROL_COUNT), ("_connect_runtime_updates", 4 + CONTROL_COUNT), ("_restart_runtime_updates", 4 + CONTROL_COUNT), ("_rescan_runtime_updates", 4 + CONTROL_COUNT)):
+        for name, count in (("_generate_ui", 26 + CONTROL_COUNT), ("_connect_runtime_updates", 4 + CONTROL_COUNT), ("_restart_runtime_updates", 4 + CONTROL_COUNT), ("_rescan_runtime_updates", 4 + CONTROL_COUNT)):
             _, fn = self.callback(name)
             self.assertEqual(len(fn.inputs), count)
             controls = fn.inputs[-CONTROL_COUNT:] if name == "_generate_ui" else fn.inputs[-CONTROL_COUNT-1:-1]

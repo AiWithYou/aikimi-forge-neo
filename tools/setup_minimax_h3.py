@@ -9,7 +9,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import zipfile
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,12 +22,15 @@ from modules.aikimi_security.redaction import (  # noqa: E402 -- CLIのimportル
     sanitized_subprocess_environment,
 )
 from modules_forge.minimax_h3_runtime import (  # noqa: E402
+    ACCELERATOR_PACK,
     candidate_runtime_root,
     configured_model_root,
     installed_runtime_root,
     local_directory,
     managed_runtime_root,
     model_config,
+    require_accelerator,
+    require_managed_revision,
     setup_fingerprint,
     setup_lock,
 )
@@ -39,18 +44,23 @@ def manifest() -> dict:
     return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
-def model_profile() -> ProfileSpec:
+def model_profile(model_profile: str = "hybrid_w4") -> ProfileSpec:
     data = manifest()
+    entries = data["models"]
+    if model_profile == "official_int8":
+        entries = data["official_int8"] + [m for m in entries if not m["path"].startswith("diffusion_models/")]
+    elif model_profile != "hybrid_w4":
+        raise ValueError("H3 のモデルプロファイルが不正です。")
     artifacts = tuple(
         ArtifactSpec(
             artifact_id=entry["path"],
             relative_path=entry["path"],
-            url=f"https://huggingface.co/{data['model_repository']}/resolve/{data['model_revision']}/{entry['path']}",
+            url=f"https://huggingface.co/{entry['repository']}/resolve/{entry['revision']}/{entry['source']}",
             size=entry["size"],
             sha256=entry["sha256"],
             license_url=data["model_license"],
         )
-        for entry in data["models"]
+        for entry in entries
     )
     return ProfileSpec("h3", "MiniMax H3", artifacts, (data["model_license"],), sum(x.size for x in artifacts))
 
@@ -96,8 +106,8 @@ def plan(repository_root: Path = ROOT, shared_models: Path | None = None, *, pro
     }
 
 
-def verify_models(models: Path, *, shared: bool) -> dict:
-    profile = model_profile()
+def verify_models(models: Path, *, shared: bool, profile: ProfileSpec | None = None) -> dict:
+    profile = profile or model_profile()
     installer = Installer(models, {"h3": profile})
     if shared:
         result = installer.verify(["h3"])
@@ -262,8 +272,8 @@ class RuntimeInstaller:
                     "assert Path(sys.prefix).resolve() == Path(sys.argv[2]).resolve(); "
                     "assert sys.version_info[:3] == (3,12,13); "
                     "assert torch.__version__ == '2.13.0+cu130'; "
-                    "assert m.version('comfy-aimdo') == '0.6.0'; "
-                    "assert m.version('comfy-kitchen') == '0.2.41'; "
+                    "assert m.version('comfy-aimdo') == '0.6.2'; "
+                    "assert m.version('comfy-kitchen') == '0.2.45'; "
                     "assert torch.cuda.is_available(), 'CUDA GPUを利用できません。GPUドライバーを確認してください。'; "
                     "print('H3 Python / CUDA OK')"
                 ),
@@ -287,15 +297,37 @@ class RuntimeInstaller:
         )
         return python
 
+    def install_accelerator(self) -> None:
+        require_managed_revision(self.runtime)
+        custom = self.runtime / "custom_nodes"
+        pack = custom / ACCELERATOR_PACK
+        if custom.resolve() != custom or pack.resolve() != pack:
+            raise SetupError("Accelerator の導入先にリンクは使用できません。")
+        if not pack.exists():
+            custom.mkdir(exist_ok=True)
+            source = self.data["accelerator"]
+            with tempfile.TemporaryDirectory(dir=self.base) as stage:
+                checkout = Path(stage) / ACCELERATOR_PACK
+                self.run(["git", "init", "--quiet", checkout])
+                self.run(["git", "fetch", "--depth=1", "--no-tags", source["repository"], source["revision"]], cwd=checkout)
+                self.run(["git", "checkout", "--detach", source["revision"]], cwd=checkout)
+                checkout.rename(pack)
+        require_accelerator(self.runtime)
+
+    def install_video_nodes(self) -> None:
+        from modules_forge.minimax_h3_conditioning import install_conditioning
+
+        self.install_accelerator()
+        install_conditioning(self.runtime)
+
     def install_nodes(self) -> None:
         from modules_forge.minimax_h3_negpip import install_bundled_negpip
         from modules_forge.minimax_h3_negpip_cache import install as install_cache
-        from tools.install_minimax_h3_clipcache import install as install_clipcache
         from tools.install_minimax_h3_hybrid import install as install_hybrid
 
+        self.install_video_nodes()
         install_bundled_negpip(self.runtime)
         install_cache(self.runtime)
-        install_clipcache(self.runtime)
         install_hybrid(self.runtime)
 
     def begin_update(self) -> Path:
@@ -328,6 +360,7 @@ class RuntimeInstaller:
                 emit("共有モデルを検証しています。モデルのコピーや再取得は行いません。")
                 verify(models, shared=True)
             if installed_runtime_root(self.root) == self.runtime:
+                self.install_video_nodes()
                 if not shared and not runtime_only:
                     verify(models, shared=False)
                 from modules_forge.minimax_h3_runtime import model_root
@@ -374,18 +407,21 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--share-models", type=Path, help="既存モデルのフォルダー。読み取り専用で共有する")
     mode.add_argument("--models-only", action="store_true", help="標準モデルだけを取得し、実行環境は変更しない")
+    parser.add_argument("--model-profile", choices=("hybrid_w4", "official_int8"), default="hybrid_w4")
     parser.add_argument("--dry-run", action="store_true", help="保存・通信せず導入計画を表示する")
     args = parser.parse_args()
     try:
+        profile = partial(model_profile, args.model_profile)
+        verify = verify_models if args.model_profile == "hybrid_w4" else partial(verify_models, profile=profile())
         if args.dry_run:
-            emit(json.dumps(plan(shared_models=args.share_models), ensure_ascii=False, indent=2))
+            emit(json.dumps(plan(shared_models=args.share_models, profile=profile()), ensure_ascii=False, indent=2))
         elif args.models_only:
-            configuration = plan()
-            emit("標準H3モデルを準備しています。")
-            verify_models(Path(configuration["models"]), shared=configuration["shared"])
-            emit("標準H3モデルの準備ができました。")
+            configuration = plan(profile=profile())
+            emit("選択したH3モデルを準備しています。")
+            verify(Path(configuration["models"]), shared=configuration["shared"])
+            emit("選択したH3モデルの準備ができました。")
         else:
-            RuntimeInstaller().install(args.share_models)
+            RuntimeInstaller().install(args.share_models, profile=profile, verify=verify)
     except (SetupError, ValueError, OSError) as error:
         emit(f"セットアップを完了できませんでした: {error}")
         return 1

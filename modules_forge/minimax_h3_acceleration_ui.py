@@ -26,8 +26,6 @@ def acceleration_note(*values) -> str:
     if option.video_vae in {"light_int8", "light_fp32", "lynnreal"}:
         notes.append("軽量VAEは細部や色が変わることがあります。標準VAEDecodeを使用し、同じSeedでFP16と比較してください。")
     if option.decode_mode == "fp16_accumulation":
-        notes.append("更新版の標準VAEDecodeを使用します。VAEの最適化・タイル境界修正・オフロード時の修正を含む専用ComfyUIが必要です。旧環境へは黙って戻しません。")
-    if option.decode_mode == "fp16_accumulation":
         notes.append("--fast fp16_accumulationだけを明示的に許可します。VAE限定ではなくランタイム共通の精度設定です。切替後は再起動し、同じSeedで比較してください。")
     if option.decode_mode == "fast":
         notes.append("Fast VAEはタイルを一括処理します。切替後はruntimeを再起動してください。")
@@ -43,10 +41,10 @@ def acceleration_note(*values) -> str:
             notes.append("NegPiPの重み・適用時間も専用キャッシュへ保存します。通常用とは分離し、NegPiP設定の変更時は再計算します。")
         if option.clip_cache == "refresh":
             notes.append("再計算モードを選択中です。生成するたびに条件を計算し直して保存します。再利用する場合は自動へ戻してください。")
-    if option.compiler_mode == "off":
-        notes.append("共通実行環境ではComfy Compilerを無効にします。初期化時間やVRAM使用量が変わる可能性があります。")
+    if option.model_variant == "official_int8":
+        notes.append("公式 INT8 本体は用途ごとに FL2VA または Ref2VA を使います。")
     if not notes:
-        notes.append("標準構成：従来モデル＋FP16 VAE＋通常デコード＋Kitchen dense。高速化による追加の近似は無効です。")
+        notes.append("標準では Hybrid W4A8、入力用 Lite、出力用 Sol、Kitchen dense を使います。")
     return (
         '<div class="h3-settings-summary" role="status" aria-live="polite" '
         f'data-tone="{"warn" if len(notes) > 1 or option != H3Acceleration() else "ready"}">'
@@ -68,17 +66,19 @@ def _control_state(*values):
 def create_acceleration_controls(duration):
     defaults = H3Acceleration()
     with gr.Accordion("高速化 · 任意設定 / 画質・メモリとの比較", open=False, elem_id="h3-acceleration"):
-        gr.Markdown("生成・デコードの高速化とCLIP条件の再利用を選べます。まず1つずつ同じSeedで比較してください。標準設定は自動変更しません。")
+        gr.Markdown("標準本体では入力に合わせて FL Turbo または Ref Turbo を1種類だけ適用します。")
         model = gr.Dropdown(
-            choices=[("標準 · モード別公式INT8モデル", "base"), ("W4A8 · メモリ節約", "w4a8"), ("MATLOWAI Fused Turbo · 派生モデル", "fused_turbo")],
+            choices=[("Hybrid W4A8 · 標準", "hybrid_w4"), ("公式 INT8 · モード別", "official_int8"),
+                     ("W4A8 · モード別", "w4a8"), ("MATLOWAI Fused Turbo · 派生モデル", "fused_turbo")],
             value=defaults.model_variant, label="1. 標準本体の種類", interactive=False,
-            info="用途別に追加本体を選んだ場合はそちらが優先されます。W4A8標準本体は専用BATで導入できます。", elem_id="h3-model-variant",
+            info="用途別に追加本体を選んだ場合はそちらが優先されます。別の本体を選ぶ場合は対応する重みを用意してください。", elem_id="h3-model-variant",
         )
         with gr.Row():
-            turbo4 = gr.Button("Turbo + 4 Stepsを適用", interactive=False, elem_id="h3-turbo-4")
-            turbo8 = gr.Button("Turbo + 8 Stepsを適用", interactive=False, elem_id="h3-turbo-8")
+            turbo4 = gr.Button("MATLOWAI + 4 Steps", interactive=False, elem_id="h3-turbo-4")
+            turbo8 = gr.Button("MATLOWAI + 8 Steps", interactive=False, elem_id="h3-turbo-8")
         vae = gr.Dropdown(
-            choices=[("FP16 · 標準", "fp16"), ("INT8 ConvRot · 量子化VAE", "int8"),
+            choices=[("Lite INT8 入力 / Sol INT8 出力 · 標準", "lite_sol"),
+                     ("FP16", "fp16"), ("INT8 ConvRot · 量子化VAE", "int8"),
                      ("LightVAE Lite · INT8", "light_int8"), ("LightVAE Lite · FP32", "light_fp32"),
                      ("LynnReal Light VAE · INT8", "lynnreal")],
             value=defaults.video_vae, label="2. Video VAE", interactive=False,
@@ -94,7 +94,7 @@ def create_acceleration_controls(duration):
         attention = gr.Dropdown(
             choices=[("Kitchen dense · 標準", "dense"), ("Sol-Attn · 適応しきい値 / 近似", "sol"), ("SLA top-k · 近似", "sla")],
             value=defaults.attention, label="4. Attention", interactive=False,
-            info="公式BlockSparseAttention（2026-09-06追加）とcomfy-kitchen 0.2.33以上が必要です。",
+            info="Sol-Attn と SLA は「Turbo オフ・20ステップ」で使用できます。",
             elem_id="h3-attention-mode",
         )
         tau = gr.Slider(0, 4, value=defaults.sparse_tau, step=0.05, label="Sol-Attn tau · 大きいほど疎", visible=False, interactive=False, elem_id="h3-sparse-tau")
@@ -111,7 +111,7 @@ def create_acceleration_controls(duration):
         )
         compiler_mode.do_not_save_to_config = True
         note = gr.HTML(acceleration_note(*defaults.values()), elem_id="h3-acceleration-note")
-        reset = gr.Button("標準構成（高速化・キャッシュ・NegPiPオフ）+ 20 Stepsに戻す", interactive=False, elem_id="h3-acceleration-reset")
+        reset = gr.Button("標準構成・8 Steps に戻す", interactive=False, elem_id="h3-acceleration-reset")
         gr.Markdown(
             "必要な重み・拡張は選択先のComfyUIへ別途導入します。この画面は自動ダウンロードしません。\n\n"
             "[INT8 VAE](https://huggingface.co/Kijai/MiniMax-H3-experimental) · "

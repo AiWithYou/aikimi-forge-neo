@@ -6,17 +6,60 @@ import ctypes
 import hashlib
 import json
 import os
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-RUNTIME_DIRECTORY = Path("repositories/minimax-h3-989d93d0/ComfyUI")
-PREVIOUS_RUNTIME_DIRECTORY = Path("repositories/minimax-h3-4ac1c173/ComfyUI")
-PREVIOUS_FINGERPRINT = "db550eba9baa9b4a4faa2b937ad85f8584c96032cc37240b00c72bc200d8b396"
+RUNTIME_DIRECTORY = Path("repositories/minimax-h3-9d14e332/ComfyUI")
+PREVIOUS_RUNTIME_DIRECTORY = Path("repositories/minimax-h3-989d93d0/ComfyUI")
+PREVIOUS_FINGERPRINT = "f9926c03b2b35badcaf61318be90247f58f6594b117377039cd6416d0f2678ec"
+ACCELERATOR_PACK = "ComfyUI-MiniMaxH3-Accelerator"
+CONDITION_PACK = "Aikimi-H3-Conditioning"
 LEGACY_RUNTIME_DIRECTORY = Path("repositories/minimax-h3/ComfyUI")
 LEGACY_FINGERPRINT = "22fc8c18d7bdf71018964277b246539b99f0861e0d115c7d6bcad9f75b420941"
 MODEL_DIRECTORIES = ("diffusion_models", "text_encoders", "vae", "loras", "model_patches")
 SERVER_URL = "http://127.0.0.1:8189"
+
+
+def runtime_manifest() -> dict:
+    return json.loads((REPOSITORY_ROOT / "tools/minimax_h3_runtime_manifest.json").read_text(encoding="utf-8"))
+
+
+def _git_output(directory: Path, *args: str) -> str:
+    try:
+        result = subprocess.run(  # noqa: S603 -- Fixed arguments and local managed path.
+            ["git", "--no-optional-locks", *args], cwd=directory, capture_output=True, text=True,  # noqa: S607
+            encoding="utf-8", errors="replace", timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError("H3 の Git 情報を確認できません。") from error
+    if result.returncode:
+        raise ValueError("H3 の Git 情報を確認できません。")
+    return result.stdout.strip()
+
+
+def require_managed_revision(runtime_root: Path) -> None:
+    root = Path(runtime_root).resolve()
+    if root == candidate_runtime_root() and (
+        _git_output(root, "rev-parse", "HEAD") != runtime_manifest()["comfy_revision"]
+        or _git_output(root, "status", "--porcelain", "--untracked-files=no")
+    ):
+        raise ValueError("管理対象の ComfyUI が固定版と異なります。変更を退避し、再セットアップしてください。")
+
+
+def require_accelerator(runtime_root: Path) -> None:
+    """Admit only a clean checkout of the pinned node pack, including untracked files."""
+    root = Path(runtime_root).resolve()
+    pack = root / "custom_nodes" / ACCELERATOR_PACK
+    if (pack.resolve() != pack or not (pack / ".git").is_dir()
+            or (pack / ".git").resolve() != pack / ".git"
+            or not (pack / "__init__.py").is_file()):
+        raise ValueError("MiniMax H3 Accelerator の固定版がありません。H3 のセットアップを実行してください。")
+    if (_git_output(pack, "rev-parse", "HEAD") != runtime_manifest()["accelerator"]["revision"]
+            or _git_output(pack, "status", "--porcelain", "--untracked-files=all")):
+        raise ValueError("MiniMax H3 Accelerator が固定版と異なります。変更を退避し、再セットアップしてください。")
 
 
 def candidate_runtime_root(repository_root: Path = REPOSITORY_ROOT) -> Path:

@@ -1,12 +1,25 @@
 # MiniMax H3 Studio
 
+テキスト、開始画像、開始と終了の2枚、複数の参照画像から MP4 を作れます。まずは既定の **864×480・73フレーム（24 fps で約3.04秒）** で動きと構図を確認してください。「音声を含める」をオフにすると音声トラックのない動画になります。
+
+| 入力 | モード | 自動設定 | 適用する LoRA |
+| --- | --- | --- | --- |
+| テキストのみ | `t2v` | fast | FL Turbo |
+| 開始画像 | `i2v` | fast | FL Turbo |
+| 開始画像と終了画像 | `flf2v` | quality | FL Turbo |
+| 参照画像 | `ref2v` | fast | Ref Turbo |
+
+`fast` は Balanced で一部の評価を省きます。`quality` は Reference Cache Only で8ステップすべてを評価します。両方とも Turbo は1種類、強度は1です。繰り返し試すときは「条件を再利用」をオンにしておくと、同じプロンプトと画像のエンコードを省けます。[高速化と使用条件](../../docs/minimax-h3-acceleration.md)
+
+## 本体の選択
+
 追加本体から「標準モデル」へ戻すと、Neoが追加した探索先を外して実行環境を再起動します。外部起動のComfyUIは自動停止せず、取り除く起動引数を案内します。生成開始時に本体の内容を固定して確認し、待機中・実行中に同じファイルが上書きされた場合は生成をエラーにします。
 
 画面先頭の「FL2VA本体」「Ref2VA本体」で用途ごとにH3互換本体を選べます。FL2VAはテキスト・キーフレーム・Orbit、Ref2VAは参照素材に使用します。両用途に対応する本体は、両方の欄で同じファイルを指定できます。対応用途は利用者が配布元の説明を確認して指定します。ファイル名やヘッダーから用途・Turboを推測しません。保存した選択はH3 Imageの実験モードとも共有し、画面を再読込すると反映します。
 
-追加本体は`models/MiniMax-H3/checkpoints/`またはその下位フォルダーへ置き、「一覧を更新」で読み直します。テンソル構造と保存形式を確認してH3本体でないものを候補から除外しますが、構造検査は重みの品質や選択用途への適性を保証しません。FP16・BF16・FP32、INT8 Tensorwise、W4A8に対応し、未対応の量子化形式は受け入れません。実行する用途の本体のみを固定・検証し、もう片方の標準モデルが未導入でも使用できます。標準モデルは従来の保存先を使用し、VAE・テキストエンコーダー・LoRAも既存の共有フォルダーを使用します。Turboの少ないStepsは、本体の保存形式と独立した明示設定です。
+追加本体は`models/MiniMax-H3/checkpoints/`またはその下位フォルダーへ置き、「一覧を更新」で読み直します。テンソル構造と保存形式を確認してH3本体でないものを候補から除外しますが、構造検査は重みの品質や選択用途への適性を保証しません。FP16・BF16・FP32、INT8 Tensorwise、W4A8に対応し、未対応の量子化形式は受け入れません。実行する用途の本体のみを固定・検証し、もう片方の標準モデルが未導入でも使用できます。追加本体や Turbo を組み込み済みの本体を選んだ場合、標準の Turbo LoRA を自動で追加しません。
 
-全50ブロックの主要な線形層の有無と形状、量子化設定のある層の形式・scale・グループ設定を確認します。通常精度の重みにINT8の設定を付けたものや、scaleの欠落、同じ層に旧・新の量子化設定が重複したものは受け付けません。W4A8のscaleやcodebookは、固定された専用環境のローダーに対応するデータ型・形状が必要です。追加のW4A8本体にはComfy Kitchen 0.2.41以降が必要です。古い外部環境では専用環境を準備してから使用してください。
+全50ブロックの主要な線形層の有無と形状、量子化設定のある層の形式・scale・グループ設定を確認します。通常精度の重みにINT8の設定を付けたものや、scaleの欠落、同じ層に旧・新の量子化設定が重複したものは受け付けません。W4A8のscaleやcodebookは、固定された専用環境のローダーに対応するデータ型・形状が必要です。管理対象の実行環境は Comfy Kitchen 0.2.45 を使います。古い外部環境では専用環境を準備してから使用してください。
 
 写真一枚から被写体の周りを一周する動画を作る場合は、**360°周回（写真1枚）**を選びます。[Orbit LoRAの導入・推奨設定](../../docs/minimax-h3-orbit-lora.md)を参照してください。追加重みは約148 MiBで、通常のH3モデルを再利用します。W4A8本体にOrbitを適用する場合、対象層のcodebookがあれば有限の16要素で昇順または同値であることを確認します。対象外の層にはこの条件を求めません。
 
@@ -16,9 +29,9 @@
 
 **v3.0.0の寸法指定：** 解像度プリセットに加えて幅・高さを直接入力でき、縦横入替も使えます。各辺256〜2048 px・32の倍数です。手入力中は比率プリセットを無効にし、解像度プリセットを選ぶと通常の比率指定へ戻ります。実際の寸法は負荷表示・生成履歴・ComfyUIへの書き出しにも引き継ぎます。大きい寸法や長い動画ではRAM／VRAM負荷が増えるため、既存の生成前チェックが引き続き適用されます。
 
-Aikimi Forge Neo内で映像＋音声、または無音の周回動画を生成する専用GUIです。H3用のComfyUI・Python・モデルは、H3 Studioからまとめて準備できます。完成したMP4と生成条件は`outputs/minimax_h3`へ保存します。
+H3用のComfyUI・Python・モデルは、H3 Studioからまとめて準備できます。完成したMP4と生成条件は`outputs/minimax_h3`へ保存します。
 
-モデルと生成物には[MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)の利用条件が適用されます。EU・英国・韓国・米国は適用地域から除外され、これらの地域でのモデルや生成物の利用・配布・表示などは、この契約では許諾されません。商用利用や配布にも条件があります。[主な条件](P_H3_IMAGE_GUIDE.md#はじめに)とライセンス原文を確認してください。
+モデルと生成物には[MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)の利用条件が適用されます。EU・英国・韓国・米国は適用地域から除外され、これらの地域でのモデルや生成物の利用・配布・表示などは、この契約では許諾されません。[Sol-H3-VAE](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE/blob/6a8a33fc61e092281f32bf28cde236760e2caaa4/README.md) はコードが Apache 2.0、重みには MiniMax H3 の条件が適用されます。商用利用や配布にも条件があります。[主な条件](P_H3_IMAGE_GUIDE.md#はじめに)とライセンス原文を確認してください。
 
 **画像生成・参照画像編集は`H3 Image`タブを使います。** [MiniMax-H3-Image](OFFICIAL_IMAGE_GUIDE.md)、[P-H3 Image](P_H3_IMAGE_GUIDE.md)を選べます。MiniMax-H3-ImageとP-H3にはそれぞれ専用のモデルが必要です。
 
@@ -30,11 +43,11 @@ Aikimi Forge Neo内で映像＋音声、または無音の周回動画を生成�
 
 動画の接続・生成などは、操作時点の管理対象環境を参照します。画面を開いたままP-H3画面やCLIから共通環境を準備した場合も、次の操作で切り替わります。共有モデルフォルダーと選択したチェックポイントは、それぞれの設定に従います。
 
-Windows・NVIDIA CUDA対応GPU・Git・インターネット接続が必要です。実行環境に15 GiB以上、新規モデルに約59.1 GiBの空き容量を用意してください。ComfyUIを事前に導入する必要はありません。
+Windows・NVIDIA CUDA対応GPU・Git・インターネット接続が必要です。実行環境に15 GiB以上、新規モデルに33.80 GB（約31.5 GiB）の空き容量を用意してください。ComfyUIを事前に導入する必要はありません。
 
-実行環境は`repositories/minimax-h3-989d93d0/ComfyUI`、専用Pythonはその親フォルダーの`python`と`.venv`、新規モデルは`models/MiniMax-H3`に保存します。既存のH3環境は残し、新環境の準備と確認が完了すると切り替わります。共有モデルはサイズとSHA-256を検証して参照し、移動・複製・修復しません。既存のComfyUI本体やPythonには依存せず、`forge_neo_model_paths.yaml`もH3の実行環境選択には使用しません。
+実行環境は`repositories/minimax-h3-9d14e332/ComfyUI`、専用Pythonはその親フォルダーの`python`と`.venv`、新規モデルは`models/MiniMax-H3`に保存します。既存のH3環境は残し、新環境の準備と確認が完了すると切り替わります。旧版の環境だけがある場合は、動画用のセットアップを実行してください。共有モデルはサイズとSHA-256を検証して参照し、移動・複製・修復しません。既存のComfyUI本体やPythonには依存せず、`forge_neo_model_paths.yaml`もH3の実行環境選択には使用しません。
 
-導入する版は[manifest](../../tools/minimax_h3_runtime_manifest.json)と[依存ライブラリのlock](../../tools/requirements-minimax-h3.lock)で固定しています。標準のFL2VA・Ref2VA、Qwen3-VL encoder、映像・音声VAEの5ファイルを準備します。Turbo・INT8 VAE・Fun ControlNetなどの任意モデルは別途配置してください。途中で失敗した場合は同じ操作で再開できます。
+導入する版は[manifest](../../tools/minimax_h3_runtime_manifest.json)と[依存ライブラリのlock](../../tools/requirements-minimax-h3.lock)で固定しています。標準の `hybrid_w4` は FL2VA・Ref2VA 兼用の Hybrid W4A8 本体、Vision 対応 Qwen3-VL 32B W4A8 g16、入力用 LightVAE Lite INT8、出力用 Sol INT8、音声 VAE、FL Turbo と Ref Turbo の7ファイルです。既存ファイルはサイズと SHA-256 が一致すれば再利用します。公式のモード別 INT8 本体を使う場合は `python tools/setup_minimax_h3.py --model-profile official_int8` で準備し、高速化設定で選んでください。Fun ControlNet や Orbit の重みは別途導入します。途中で失敗した場合は同じ操作で再開できます。
 
 H3は`127.0.0.1:8189`を使用します。起動中のH3に対するセットアップは、生成・保存とキューが空で、このNeoが起動したプロセスの場合だけ停止して進めます。CLIを使う場合はH3を停止してから`python tools/setup_minimax_h3.py`を実行してください。共有には`--share-models <モデルフォルダー>`、保存や通信をしない計画確認には`--dry-run`を指定します。
 
@@ -45,13 +58,38 @@ H3は`127.0.0.1:8189`を使用します。起動中のH3に対するセットア
 1. `H3 Studio`タブを開くと、画面が先に表示されます。backend・モデル・RAMの確認は、表示を妨げずタブ内で非同期に進みます。
 2. `テキスト`、`キーフレーム`、`参照素材`、`360°周回（写真1枚）`から、目的に合うモードを選択してください。
 3. 映像のショット、カメラ、台詞、効果音、音楽を一つのプロンプトへまとめてください。
-4. Aspect、Quality、Durationを指定します。DurationはH3の`17k+5` frame gridへ自動的に揃う仕組みです。
-5. `映像＋音声を生成`、周回モードでは`周回動画を生成（無音）`を押してください。backendが停止中でも設定済みのローカルruntimeを自動起動するため、事前起動は不要です。
+4. 比率、解像度、長さ（3〜15秒）を指定します。フレーム数は `17k+5` に切り上げます。5秒なら124フレーム、15秒なら362フレームです。
+5. `動画を生成`、周回モードでは`周回動画を生成（無音）`を押してください。backendが停止中でも設定済みのローカルruntimeを自動起動するため、事前起動は不要です。
 6. 完成したMP4は`outputs/minimax_h3`に保存され、`最近の生成`から再表示できます。`設定を復元`で生成条件を戻せます。周回モードの強さも復元しますが、誤った素材の再利用を防ぐため、入力写真や参照素材は再指定してください。
 
 入力中のプロンプトは300msの待ち時間を置いてブラウザー内だけに自動保存し、同じ端末で画面を再読み込みしたときに復元します。外部サービスやbackendへは生成を実行するまで送信しません。空欄に戻すと保存した下書きも削除されます。
 
-通常モードの生成設定は、まず `動作確認`、通常は `標準`、完成版だけ `高品質` を選ぶと迷いません。3つともH3の公式20 Stepsを維持し、解像度だけで速度と品質を切り替えます。周回モードでは768×768・3秒（73 frames）・28 Steps・強さ1.0から始め、「推奨値に戻す」でこの条件へ戻せます。設定カードの「相対負荷」は `標準 / 5秒 / 20 Steps` を1.00倍とした比較値で、所要時間の予測ではありません。
+通常モードでは「自動」を選ぶと開始・終了画像の有無と用途でプリセットを決めます。周回モードでは768×768・3秒（73フレーム）・28ステップ・強さ1.0から始め、「推奨値に戻す」でこの条件へ戻せます。周回は常に無音です。
+
+## 動画REST API
+
+Forge の API を有効にし、認証設定がある場合は全リクエストに Basic 認証を付けます。画像は PNG・JPEG・WebP の Base64 文字列か `data:image/png;base64,...` などの data URI で送ります。URL やファイルパスは使えません。画像は1枚8 MiB・1,600万画素まで、合計24 MiBまでです。動画と音声を参照に使う場合は Studio で指定してください。
+
+| 操作 | パス |
+| --- | --- |
+| 準備状態、導入済みプロファイル、入力制限 | `GET /sdapi/v1/h3-video/capabilities` |
+| ジョブを開始 | `POST /sdapi/v1/h3-video/jobs` |
+| 状態・進捗・結果を取得 | `GET /sdapi/v1/h3-video/jobs/{id}` |
+| MP4 をダウンロード | `GET /sdapi/v1/h3-video/jobs/{id}/video` |
+| 停止を要求 | `POST /sdapi/v1/h3-video/jobs/{id}/cancel` |
+
+テキストから生成する最小のリクエストです。
+
+```json
+{"mode":"t2v","prompt":"A paper boat drifts across a quiet pond.","seed":42}
+```
+
+- `i2v` は `start_image`、`flf2v` は `start_image` と `end_image` が必要です。`ref2v` は `reference_images` に1〜9枚を順番に指定します。プロンプトにタグがない場合は `auto_tag_references=true`（既定）で先頭に `<Picture 1> <Picture 2>` のように追加します。タグを自分で書く場合は全画像に対応させます。
+- `preset` は `auto`（既定）、`fast`、`quality`。`model_profile` は `hybrid_w4`（既定）または `official_int8`。`width` と `height` は各256〜2048の32の倍数。`frames` は73〜362の `17k+5`、24 fps 固定です。既定は864×480・73フレーム。`seed` は既定の −1 で自動決定します。
+- `include_audio` と `reuse_conditioning` の既定は `true` です。無音 MP4 が必要なら `include_audio` を `false` にします。
+- 開始時の `id` で状態を照会します。`status` が `complete` になったら `metadata.video_url` から取得できます。進捗は `stage` と `current / total`、結果は寸法、フレーム数、fps、確定した seed とプリセット、プロファイル、音声の有無、条件再利用の成否、所要秒数、ファイル名を返します。`error` は失敗、`cancelled` は停止完了です。
+- VRAM は GiB 単位です。`peak_vram_gib` は PyTorch が予約したメモリの最大値です。`device_peak_vram_gib` は生成状況の確認時に NVIDIA ドライバー（NVML）から取得した GPU 全体の最大使用量で、他のアプリや DynamicVRAM も含みます。Windows で NVIDIA GPU が1台のときに計測します。取得できない値は `null` です。
+- API から同時に受け付けるのは1件です。処理中の追加要求は HTTP 409、入力不備は 422、未登録の ID、未完成・削除・差し替え済みの MP4 は 404 です。未準備のモデルは HTTP 503 です。状態照会と MP4 取得はサーバー起動中の直近64件が対象です。MP4 にはプロンプトや実行グラフを埋め込みません。
 
 ## ComfyUIで続きを編集
 
@@ -84,14 +122,14 @@ VAEの「標準」は更新したCoreの処理を使います。「更新版 ＋
 
 ## 長尺生成
 
-「長尺生成」を開いて有効にすると、長さの指定が1区間あたりの秒数になります。区間数と重なりから合計秒数を表示し、共通プロンプトに各行の区間指示を追加して連続生成します。区間指示が空欄なら共通プロンプトだけを使います。
+「長尺生成」を有効にすると Turbo がオフになり、20ステップ未満の設定は20ステップに切り替わります。長さの指定は1区間あたりの秒数です。区間数と重なりから合計秒数を表示し、共通プロンプトに各行の区間指示を追加して連続生成します。区間指示が空欄なら共通プロンプトだけを使います。
 
-- 標準モデルの設定例：1区間10秒、3区間、重なり39フレーム、20 Steps、切替16。出力は651フレーム・27.125秒です。
+- Turbo をオフにした長尺の設定例は、1区間10秒、3区間、重なり39フレーム、20 Steps、切替16。出力は651フレーム・27.125秒です。
 - 切替をStepsと同じ値にすると、最後の全体仕上げを行わない順次生成との比較ができます。
 - 開始画像は最初の区間だけ、終了画像は各区間の共通ガイドに使います。参照画像は全区間で共有します。
 - 有効・無効を切り替えた後、起動済みのbackendには「選択設定で再起動」を適用してください。区間設定は動画のJSONと履歴復元に含まれます。
 
-導入先のComfyUIに、`python tools/install_minimax_h3_hybrid.py --runtime-root <ComfyUIフォルダー>`で[HybridWindows](https://github.com/Jalen-Brunson/ComfyUI-HybridWindows)の固定版を配置します。標準KSampler Advancedの2段階Euler経路を使い、MMH3Toolsは不要です。モデルやPDD LoRAは自動取得せず、標準モデルでは従来の20 Stepsを維持します。NegPiP、CLIPキャッシュ、Sparse Attention、Fun ControlNet、参照動画・音声との併用は生成前に拒否します。
+導入先のComfyUIに、`python tools/install_minimax_h3_hybrid.py --runtime-root <ComfyUIフォルダー>`で[HybridWindows](https://github.com/Jalen-Brunson/ComfyUI-HybridWindows)の固定版を配置します。標準KSampler Advancedの2段階Euler経路を使い、MMH3Toolsは不要です。モデルやPDD LoRAは自動取得せず、長尺では通常の8ステップ Turbo を使いません。NegPiP、CLIPキャッシュ、Sparse Attention、Fun ControlNet、参照動画・音声との併用は生成前に拒否します。
 
 長尺生成の処理時間や画質は、GPU、メモリ、区間数と設定により変わります。
 
@@ -104,7 +142,7 @@ H3 Studioの専用runtimeは、生成品質とは独立した3つの起動profil
 - `RAM保持（64GB以上）`: DynamicVRAMを無効にし、classic node cacheを使用。Pinned Memory・Async Offloadは無効です。CLIP条件キャッシュは「自動」にしてください
 - OS用VRAM 2 GiBを予約。高速・省RAMではDynamicVRAMのheadroomも2 GiBに設定し、RAM保持では追加headroomを設定しません
 - USB SSDでは不利になる `--fast-disk` を使用しない
-- H3のUNetだけに `ModelAttentionBackend = comfy kitchen attention` を適用
+- 既定は密な Attention を使用。Sol VAE は Sol-Attn とは独立した映像デコーダーです
 - 必要なH3用custom nodesだけを読み込み、preview・cloud API nodesは無効化
 
 profileを変えただけでは接続中のprocessを書き換えません。キューが空の状態で `選択設定で再起動` を押すと、このForgeセッションが起動したbackendだけを安全に再起動します。外部ランチャーで起動したprocessは自動停止しません。生成前には選択profileと実際の引数を値・競合指定まで検査し、一致しなければ明示的に停止します。
@@ -115,7 +153,7 @@ profileを変えただけでは接続中のprocessを書き換えません。キ
 
 Comfy Kitchen INT8 attentionはH3ワークフロー内だけに限定しているため、同じComfyUIにある他モデルのattentionは変更しません。Kitchenが利用できない環境では標準attentionへ黙って切り替えず、生成前に更新方法を表示して停止します。生成JSONには、選択したattentionと起動profileに加え、ComfyUI revisionおよびComfyUI/Kitchen versionを記録します。
 
-この構成には、公式coreのH3 video VAE chunked I/OとQ/K/V peak-memory修正も含まれます。起動前にローカルGit revisionが最低commit `62b3c94bd45154f6486c7abf1b9efcacee96ea69` を含むことを検査し、版番号だけではready扱いしません。標準構成は公式のINT8 ConvRot DiTとNVFP4-AWQ text encoderを使います。用途別に互換本体を選ぶこともできます。互換性未検証のthird-party INT4/GGUF、generic FP8、Torch Compileは自動適用しません。
+専用環境は [ComfyUI 9d14e332](https://github.com/Comfy-Org/ComfyUI/tree/9d14e3326bcb3e7ada2afbd12ec6d19cd92c9935) と [MiniMax H3 Accelerator 9ced63c0](https://github.com/skolastick/ComfyUI-MiniMaxH3-Accelerator/tree/9ced63c0434fd7acb5f5c2f359185148824c9907) を使用します。別の版のパックや変更されたファイルを検出した場合は送信を停止します。
 
 参照素材では `<Picture 1>`、`<Video 1>`、`<Audio 1>` のように画面へ表示されたタグをプロンプトへ記述します。未使用・未知・表記違いのタグは生成前にエラーとして案内します。参照動画は2〜15秒・24fpsへ揃えてください。音声だけの参照は H3 の入力条件を満たさないため、画像または動画も追加してください。
 

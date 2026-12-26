@@ -1,13 +1,17 @@
 # MiniMax H3：CLIP条件のキャッシュ
 
+標準の[動画条件の再利用](minimax-h3-acceleration.md)はメモリ内で動作し、専用環境に含まれます。ここでは別途ディスクに残すオプションを説明します。
+
 H3 Studioの「高速化 → 5. CLIP条件キャッシュ」で、同じプロンプト・参照画像から作った条件を再利用できます。SeedやStepsを変えて試すときに、Qwen3-VLの読み込みと再計算を省くための機能です。初期設定はオフです。
 
 ## 導入
 
+CLIPCached は任意の拡張です。標準セットアップでは取得しません。配布元で固定版を取得できない場合は、標準の「条件を再利用」を使ってください。
+
 Forgeの仮想環境から、H3で使用するComfyUIのフォルダーを指定してください。
 
 ```powershell
-.\venv\Scripts\python.exe -X utf8 tools\install_minimax_h3_clipcache.py --runtime-root "H:\path\to\ComfyUI"
+.\venv\Scripts\python.exe -X utf8 tools\install_minimax_h3_clipcache.py --runtime-root "repositories/minimax-h3-9d14e332/ComfyUI"
 ```
 
 導入するのは[Mu5hr00moO/ComfyUI-MiniMaxH3-CLIPCached](https://github.com/Mu5hr00moO/ComfyUI-MiniMaxH3-CLIPCached/tree/80ef7eb3b01565ff4190b519ce0db2f42b5e14e2)の固定版です。各ファイルをマニフェストのGit blobハッシュと照合し、MIT Licenseも配置します。既存ファイルが固定版と違う場合は上書きせず停止するため、独自に編集した内容を先に確認してください。
@@ -18,7 +22,7 @@ Forgeの仮想環境から、H3で使用するComfyUIのフォルダーを指定
 
 | 選択 | 動作 |
 | --- | --- |
-| オフ | 従来のCLIPLoaderとH3 conditioningノードで処理。キャッシュを使わない。 |
+| オフ | 従来のCLIPLoaderとH3 conditioningノードで処理。ディスク版は使わない。 |
 | 自動 | 保存済みの同じ条件を読み込む。未保存の条件はエンコードして新しく保存。 |
 | 再計算して更新 | 毎回エンコードを実行し、その条件のキャッシュを更新。再利用に戻すときは自動を選ぶ。 |
 

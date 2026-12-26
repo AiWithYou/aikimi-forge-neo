@@ -58,7 +58,7 @@ cd aikimi-forge-neo
 |---:|---|---|---|
 | 1 | Krea2 | 画像生成・4K/8K処理。上部 **Krea2** から使用 | — |
 | 2 | [Anima 3.8B v1.1](extensions-builtin/anima-3-8b/README.md) | 画像生成。上部 **Anima** から使用 | — |
-| 3 | [MiniMax H3](extensions-builtin/minimax-h3-studio/README.md) | 音声付き動画と写真一枚からの無音360°周回。**H3 Studio** を使用 | — |
+| 3 | [MiniMax H3](extensions-builtin/minimax-h3-studio/README.md) | **H3 Studio** と [動画API](extensions-builtin/minimax-h3-studio/README.md#動画rest-api) でテキスト・画像・始終点・参照画像から動画を生成。音声は任意。写真1枚からの360°周回にも対応 | **H3 Studio → 実行環境とモデル → 環境とモデルを準備**（Hybrid W4A8・33.80 GB） |
 | 4 | [MiniMax-H3-Image](extensions-builtin/minimax-h3-studio/OFFICIAL_IMAGE_GUIDE.md) | 約16 MPの直接生成と最大16枚の入力を使う画像編集 | **H3 Image → MiniMax-H3-Image → 環境とモデルを準備** |
 | 5 | [P-H3 Image](extensions-builtin/minimax-h3-studio/P_H3_IMAGE_GUIDE.md) | 画像生成・最大8枚の画像を使う編集。**H3 Image** を使用 | 起動後に **P-H3 Image → 準備を開く** |
 | 6 | [Qwen Image 2.1](extensions-builtin/qwen-image21-studio/README.md) | 画像生成・編集・透過PNG・拡張。専用画面を使用 | [`aikimi-qwen-image21-setup.bat`](aikimi-qwen-image21-setup.bat) |
@@ -132,7 +132,7 @@ BATで準備したモデルの追加や中断後の再開は、WebUIを終了し
 
 - Krea2: [download_krea2_int8_convrot_models.bat](download_krea2_int8_convrot_models.bat)
 - Anima: [download_anima38_v11_int8_convrot_models.bat](download_anima38_v11_int8_convrot_models.bat)（要GPU）
-- MiniMax H3: [download_minimax_h3_models.bat](download_minimax_h3_models.bat) ／ [W4A8追加版](download_minimax_h3_w4a8_models.bat)
+- MiniMax H3: [download_minimax_h3_models.bat](download_minimax_h3_models.bat) ／ [モード別W4A8（任意）](download_minimax_h3_w4a8_models.bat)
 
 Animaの個別取得・変換には準備済みのNeo環境とNVIDIA GPUが必要です。H3の個別BATは専用実行環境を導入しません。
 

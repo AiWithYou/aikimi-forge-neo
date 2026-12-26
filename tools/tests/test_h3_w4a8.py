@@ -19,7 +19,7 @@ class H3W4A8Tests(unittest.TestCase):
             request = self.bridge.H3Request(
                 mode=mode,
                 prompt="<Picture 1> test" if mode == "references" else "test",
-                acceleration=option,
+                acceleration=option, steps=20,
                 first_frame="image.png" if mode == "keyframes" else None,
                 reference_images=("image.png",) if mode == "references" else (),
             )
@@ -52,10 +52,11 @@ class H3W4A8Tests(unittest.TestCase):
         self.assertTrue(readiness.ready_for_fl2va)
         self.assertFalse(readiness.ready_for_ref2va)
 
-    def test_w4a8_requires_verified_kitchen_version_without_changing_standard_gate(self):
+    def test_both_w4a8_profiles_require_a_compatible_kitchen_version(self):
         readiness = h3_tests.H3AccelerationTests.ready(self, H3Acceleration())
         readiness.package_versions["comfy-kitchen"] = "0.2.30"
-        self.bridge.validate_readiness(readiness)
+        with self.assertRaisesRegex(self.bridge.H3BridgeError, "W4A8"):
+            self.bridge.validate_readiness(readiness)
         readiness = replace(readiness, acceleration=H3Acceleration(model_variant="w4a8"))
         with self.assertRaisesRegex(self.bridge.H3BridgeError, "W4A8"):
             self.bridge.validate_readiness(readiness)

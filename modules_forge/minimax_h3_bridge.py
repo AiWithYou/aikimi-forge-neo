@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import copy
 import ctypes
 import functools
 import hashlib
@@ -40,23 +41,29 @@ from modules_forge.minimax_h3_clipcache import CLIP_CACHE_PACK, CLIP_CACHE_REVIS
 from modules_forge.minimax_h3_handoff_store import PACK as HANDOFF_PACK
 from modules_forge.minimax_h3_negpip import NEGPIP_NODE, NEGPIP_PACK, custom_node_whitelist, install_bundled_negpip
 from modules_forge.minimax_h3_runtime import (
+    ACCELERATOR_PACK,
+    CONDITION_PACK,
     SERVER_URL,
     installed_runtime_root,
     managed_runtime_root,
     model_root,
+    require_accelerator,
+    require_managed_revision,
     setup_lock,
 )
 
 H3_FPS = 24
-H3_MIN_SECONDS = 5.0
+H3_MIN_SECONDS = 3.0
 H3_MAX_SECONDS = 15.0
 H3_SERVER_URL = SERVER_URL
-H3_FL_MODEL = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
-H3_REF_MODEL = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
-H3_TEXT_ENCODER = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
-H3_VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
+H3_FL_MODEL = H3_REF_MODEL = "minimax_h3_hybrid_fl2va_ref2va_b25-49_w4a8_mixed.safetensors"
+H3_TEXT_ENCODER = "qwen3vl_32b_minimax_h3_w4a8_g16.safetensors"
+H3_VIDEO_VAE = "minimax_h3_lightvae_lite_vae_int8_convrot.safetensors"
+H3_DECODE_VAE = "minimax_h3_sol_vae_int8_convrot.safetensors"
+FL_TURBO = "minimax_h3_fl2v_turbo_8step_v1.2_768p_pruned_avg_rank_24_bf16.safetensors"
+REF_TURBO = "minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors"
 H3_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
-H3_MINIMUM_COMFY_COMMIT = "62b3c94bd45154f6486c7abf1b9efcacee96ea69"
+H3_MINIMUM_COMFY_COMMIT = "9d14e3326bcb3e7ada2afbd12ec6d19cd92c9935"
 LIGHT_VAE_COMMIT = "1d9cec9e8cab32f26360254031c967d25e3fbc6b"
 
 
@@ -131,6 +138,12 @@ REQUIRED_NODE_TYPES = {
     "LoadAudio",
     "LoadImage",
     "LoadVideo",
+    "LoraLoaderModelOnly",
+    "MiniMaxH3SigmaShift",
+    "MiniMaxH3Accelerator",
+    "AikimiH3Prompt",
+    "AikimiH3Conditioning",
+    "AikimiH3VideoStats",
     "MiniMaxH3ImageToVideo",
     "MiniMaxH3ReferenceToVideo",
     "ModelAttentionBackend",
@@ -148,6 +161,9 @@ MODEL_FILES = {
     "Ref2VA": ("diffusion_models", H3_REF_MODEL),
     "Qwen3-VL 32B": ("text_encoders", H3_TEXT_ENCODER),
     "Video VAE": ("vae", H3_VIDEO_VAE),
+    "Video Decoder VAE": ("vae", H3_DECODE_VAE),
+    "FL Turbo": ("loras", FL_TURBO),
+    "Ref Turbo": ("loras", REF_TURBO),
     "Audio VAE": ("vae", H3_AUDIO_VAE),
 }
 
@@ -259,7 +275,7 @@ class H3Request:
     aspect: str = "16:9"
     quality: str = "preview"
     duration_seconds: float = H3_MIN_SECONDS
-    steps: int = 20
+    steps: int = 8
     seed: int = -1
     scheduler: str = "simple"
     ref_image_size: str = "match"
@@ -272,6 +288,36 @@ class H3Request:
     control: fun_control.H3FunControl = field(default_factory=fun_control.H3FunControl)
     control_video: str | None = None
     orbit_strength: float = 1.0
+    preset: str = "auto"
+    include_audio: bool = True
+    reuse_conditioning: bool = True
+
+    @property
+    def video_mode(self) -> str:
+        if self.mode == MODE_REFERENCES:
+            return "ref2v"
+        if self.mode == MODE_KEYFRAMES:
+            return "flf2v" if self.first_frame and self.last_frame else "i2v"
+        return "orbit" if self.mode == MODE_ORBIT else "t2v"
+
+    @property
+    def turbo_enabled(self) -> bool:
+        return (self.acceleration.uses_video_profile and self.mode != MODE_ORBIT
+                and not self.acceleration.hybrid.enabled and self.preset != "standard_20step"
+                and self.steps == 8 and self.scheduler == "simple")
+
+    @property
+    def resolved_preset(self) -> str:
+        if self.preset != "auto":
+            return self.preset
+        return "quality" if self.video_mode == "flf2v" else "fast"
+
+    @property
+    def cache_enabled(self) -> bool:
+        return (self.reuse_conditioning and self.mode != MODE_ORBIT
+                and not self.acceleration.hybrid.enabled and not self.acceleration.negpip.enabled
+                and self.acceleration.clip_cache == "off" and not self.reference_videos
+                and not self.reference_audios)
 
     @property
     def dimensions(self) -> tuple[int, int]:
@@ -288,7 +334,7 @@ class H3Request:
 
     @property
     def has_audio(self) -> bool:
-        return self.mode != MODE_ORBIT
+        return self.include_audio and self.mode != MODE_ORBIT
 
     @property
     def resolved_seed(self) -> int:
@@ -323,9 +369,7 @@ class RuntimeReadiness:
     node_schemas: dict[str, Any] = field(default_factory=dict)
 
     def _ready_for_model(self, model: str) -> bool:
-        required = (model, "Qwen3-VL 32B", "Video VAE", "Audio VAE")
-        if self.acceleration.video_vae in {"light_int8", "light_fp32"}:
-            required += ("Video Encoder VAE", "Video Decoder VAE")
+        required = self.acceleration.required_files(model)
         return (
             self.connected
             and not self.missing_nodes
@@ -438,6 +482,12 @@ def validate_request(request: H3Request, *, require_media: bool = True) -> None:
         request.control.validate()
     except ValueError as exc:
         raise H3BridgeError(str(exc)) from exc
+    if request.preset not in ("auto", "fast", "quality", "standard_20step"):
+        raise H3BridgeError("動画プリセットが不正です。")
+    if type(request.include_audio) is not bool or type(request.reuse_conditioning) is not bool:
+        raise H3BridgeError("音声と条件再利用の設定が不正です。")
+    if request.turbo_enabled and request.acceleration.attention != "dense":
+        raise H3BridgeError("Reference Cache と Sol-Attn / SLA は併用できません。Attention を dense に戻してください。")
     if request.mode not in MODES:
         raise H3BridgeError("生成モードを選択してください。")
     if request.mode == MODE_ORBIT:
@@ -576,15 +626,18 @@ def server_model_file_status(nodes: dict[str, Any], acceleration: H3Acceleration
         "UNETLoader": "unet_name",
         "CLIPLoader": "clip_name",
         "VAELoader": "vae_name",
+        "LoraLoaderModelOnly": "lora_name",
     }
     choices: dict[str, set[str]] = {}
     for node_name, input_name in loader_inputs.items():
         try:
-            values = nodes[node_name]["input"]["required"][input_name][0]
+            spec = nodes[node_name]["input"]["required"][input_name]
+            values = spec[1].get("options", []) if spec[0] == "COMBO" else spec[0]
         except (KeyError, IndexError, TypeError):
             values = []
         choices[node_name] = {str(value) for value in values if isinstance(value, str)}
-    loaders = {"diffusion_models": "UNETLoader", "text_encoders": "CLIPLoader", "vae": "VAELoader"}
+    loaders = {"diffusion_models": "UNETLoader", "text_encoders": "CLIPLoader", "vae": "VAELoader",
+               "loras": "LoraLoaderModelOnly"}
     return {
         name: filename in choices[loaders[directory]]
         for name, (directory, filename) in (acceleration or H3Acceleration()).model_files(MODEL_FILES).items()
@@ -650,7 +703,7 @@ def _runtime_arguments_are_allowed(arguments: Sequence[str]) -> bool:
     except ValueError:
         return False
     whitelist = custom_node_whitelist(arguments)
-    if whitelist is None or set(whitelist) - {HANDOFF_PACK, FAST_VAE_PACK, NEGPIP_PACK, CLIP_CACHE_PACK, negpip_cache.PACK, hybrid.PACK, orbit_assets.PACK}:
+    if whitelist is None or set(whitelist) - {HANDOFF_PACK, ACCELERATOR_PACK, CONDITION_PACK, FAST_VAE_PACK, NEGPIP_PACK, CLIP_CACHE_PACK, negpip_cache.PACK, hybrid.PACK, orbit_assets.PACK}:
         return False
     index = 0
     saw_main = False
@@ -1094,6 +1147,14 @@ def inspect_readiness(
                 "別のComfyUIがこのportを使用中です。"
                 f" 選択: {selected_root} / 接続中: {connected_root}"
             )
+        try:
+            require_managed_revision(selected_root)
+            require_accelerator(selected_root)
+            from modules_forge.minimax_h3_conditioning import install_conditioning
+
+            install_conditioning(selected_root, verify_only=True)
+        except (OSError, ValueError) as exc:
+            raise H3BridgeError(str(exc)) from exc
         system = stats.get("system") or {}
         devices = stats.get("devices") or []
         version = str(system.get("comfyui_version") or "")
@@ -1348,6 +1409,11 @@ def _start_runtime_locked(
             try:
                 if orbit_runtime:
                     orbit_assets.install_node(runtime_root)
+                from modules_forge.minimax_h3_conditioning import install_conditioning
+
+                require_managed_revision(runtime_root)
+                require_accelerator(runtime_root)
+                install_conditioning(runtime_root)
                 workflow_handoff.install_bundle(runtime_root)
             except (OSError, ValueError) as exc:
                 raise H3BridgeError(str(exc)) from exc
@@ -1657,6 +1723,8 @@ def validate_readiness(
             f" ComfyUIを {required_core_commit(acceleration)[:12]} 以降へ更新してください（現在 {revision}）。"
         )
     kitchen = readiness.package_versions.get("comfy-kitchen", "")
+    if acceleration.uses_video_profile and kitchen != "0.2.45":
+        raise H3BridgeError("H3 動画の W4A8 構成には comfy-kitchen 0.2.45 の専用環境が必要です。")
     if not readiness.ck_attention_available or _version_tuple(kitchen) < (0, 2, 30):
         raise H3BridgeError(
             "Comfy Kitchen INT8 attentionを利用できません。"
@@ -1707,9 +1775,7 @@ def validate_readiness(
     except ValueError as exc:
         raise H3BridgeError(str(exc)) from exc
     if not (readiness.ready_for_fl2va or readiness.ready_for_ref2va):
-        required = ("FL2VA", "Ref2VA", "Qwen3-VL 32B", "Video VAE", "Audio VAE")
-        if acceleration.video_vae in {"light_int8", "light_fp32"}:
-            required += ("Video Encoder VAE", "Video Decoder VAE")
+        required = dict.fromkeys(acceleration.required_files("FL2VA") + acceleration.required_files("Ref2VA"))
         selected = acceleration.model_files(MODEL_FILES)
         missing_local = [f"{name}: models/{selected[name][0]}/{selected[name][1]}" for name in required if not readiness.model_files.get(name)]
         missing_server = [f"{name}: {selected[name][1]}" for name in required if not readiness.server_model_files.get(name)]
@@ -2258,7 +2324,25 @@ def build_workflow(request: H3Request, prepared_media: dict[str, Any], seed: int
         del workflow["4"], workflow["12"]
         del workflow["13"]["inputs"]["audio"]
     request.acceleration.apply_workflow(workflow, MODEL_FILES, request.mode)
+    if not request.has_audio:
+        workflow.pop("12", None)
+        workflow["13"]["inputs"].pop("audio", None)
+        if request.mode != MODE_REFERENCES:
+            workflow.pop("4", None)
+    if request.turbo_enabled:
+        ref = request.mode == MODE_REFERENCES
+        workflow["50"] = _node("LoraLoaderModelOnly", model=["1", 0],
+                               lora_name=REF_TURBO if ref else FL_TURBO, strength_model=1.0)
+        workflow["51"] = _node("MiniMaxH3SigmaShift", model=["50", 0], shift_video=12.0, shift_audio=3.0)
+        workflow["15"]["inputs"]["model"] = ["51", 0]
+        workflow["7"]["inputs"]["sampler_name"] = "euler" if ref else "res_multistep"
     fun_control.apply_workflow(workflow, request.control, prepared_media.get("control_video"))
+    if request.turbo_enabled:
+        workflow["52"] = _node(
+            "MiniMaxH3Accelerator", model=workflow["9"]["inputs"]["model"],
+            preset="Balanced" if request.resolved_preset == "fast" else "Reference Cache Only",
+        )
+        workflow["8"]["inputs"]["model"] = workflow["9"]["inputs"]["model"] = ["52", 0]
     if request.acceleration.hybrid.enabled:
         hybrid.apply_workflow(
             workflow,
@@ -2269,6 +2353,46 @@ def build_workflow(request: H3Request, prepared_media: dict[str, Any], seed: int
             seed,
         )
     return workflow
+
+
+def execution_workflow(request, workflow, prepared, runtime_root, submission_id=None):
+    """Keep the editable handoff graph independent of job-specific caching and telemetry."""
+    from modules_forge.minimax_h3_conditioning import workflow_key
+
+    if (request.acceleration.hybrid.enabled or request.mode == MODE_ORBIT
+            or request.acceleration.clip_cache != "off" or request.acceleration.negpip.enabled
+            or not request.acceleration.uses_video_profile):
+        return workflow
+    graph = copy.deepcopy(workflow)
+    files = request.acceleration.model_files(MODEL_FILES)
+
+    def check_cancel():
+        if _is_cancelled_job(submission_id):
+            raise H3GenerationCancelled("生成を停止しました。")
+
+    key = workflow_key(request, runtime_root, prepared, files, check_cancel=check_cancel if submission_id else None)
+    width, height = request.dimensions
+    graph["55"] = _node("AikimiH3Prompt", prompt=graph["5"]["inputs"]["prompt"])
+    graph["5"]["inputs"]["prompt"] = ["55", 0]
+    graph["53"] = _node(
+        "AikimiH3Conditioning", key=key, width=width, height=height, length=request.frame_count,
+        positive=["5", 0], latent=["5", 1],
+    )
+    graph["9"]["inputs"]["conditioning"] = ["53", 0]
+    graph["10"]["inputs"]["latent_image"] = ["53", 1]
+    graph["54"] = _node("AikimiH3VideoStats", video=["13", 0])
+    graph["14"]["inputs"]["video"] = ["54", 0]
+    return graph
+
+
+def execution_stats(history, prompt_id):
+    outputs = history.get(prompt_id, {}).get("outputs", {})
+    hit = outputs.get("53", {}).get("conditioning_cache_hit", [])
+    peak = outputs.get("54", {}).get("peak_vram_gib", [])
+    return {
+        "conditioning_cache_hit": bool(hit and hit[0] is True),
+        "peak_vram_gib": peak[0] if peak and isinstance(peak[0], (float, int)) else None,
+    }
 
 
 def extract_history_video(history: dict[str, Any], prompt_id: str, runtime_root: Path) -> Path:
@@ -2366,6 +2490,26 @@ def _validate_video_result(path: Path, request: H3Request) -> dict[str, Any]:
     }
 
 
+def _remux_video(source: Path, target: Path, *, include_audio: bool) -> None:
+    """Keep compressed packets and timestamps, omitting workflow metadata and unrequested tracks."""
+    import av
+
+    try:
+        with av.open(str(source)) as incoming, av.open(str(target), "w", format="mp4") as outgoing:
+            streams = list(incoming.streams.video)
+            if include_audio:
+                streams.extend(incoming.streams.audio)
+            if len(incoming.streams.video) != 1 or len(streams) != 1 + int(include_audio):
+                raise H3BridgeError("必要な映像・音声トラックを確認できません。")
+            copies = {stream.index: outgoing.add_stream_from_template(stream) for stream in streams}
+            for packet in incoming.demux(*streams):
+                if packet.size:
+                    packet.stream = copies[packet.stream.index]
+                    outgoing.mux(packet)
+    except (av.FFmpegError, ValueError, OSError) as exc:
+        raise H3BridgeError("MP4 の映像・音声を保存できません。") from exc
+
+
 def mirror_result(
     source: Path,
     output_directory: Path,
@@ -2375,6 +2519,8 @@ def mirror_result(
     readiness: RuntimeReadiness,
     *, checkpoint_snapshot: dict | None = None, orbit_snapshot: dict | None = None, orbit_identity: dict | None = None,
     orbit_model_snapshot: dict | None = None,
+    conditioning_cache_hit: bool = False, peak_vram_gib: float | None = None,
+    public_video: bool = False,
 ) -> Path:
     from modules_forge.studio_checkpoints import result_identity, verify_snapshot
     checkpoint_identity = result_identity(request.acceleration.checkpoint, checkpoint_snapshot)
@@ -2399,6 +2545,13 @@ def mirror_result(
         "quality": request.quality,
         "dimensions": list(request.dimensions),
         "requested_seconds": request.duration_seconds,
+        "preset": request.preset,
+        "resolved_preset": request.resolved_preset if request.turbo_enabled else None,
+        "video_mode": request.video_mode,
+        "include_audio": request.has_audio,
+        "reuse_conditioning": request.reuse_conditioning,
+        "conditioning_cache_hit": conditioning_cache_hit,
+        "peak_vram_gib": peak_vram_gib,
         "frames": request.frame_count,
         "effective_seconds": request.effective_seconds,
         "hybrid_revision": hybrid.REVISION if request.acceleration.hybrid.enabled else None,
@@ -2428,7 +2581,10 @@ def mirror_result(
         "source_file": source.name,
     }
     try:
-        shutil.copy2(source, staged_video)
+        if public_video or (not request.has_audio and request.mode != MODE_ORBIT):
+            _remux_video(source, staged_video, include_audio=request.has_audio)
+        else:
+            shutil.copy2(source, staged_video)
         metadata["output_validation"] = _validate_video_result(staged_video, request)
         with staged_video.open("rb") as stream:
             metadata["output_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -2580,6 +2736,10 @@ def run_generation(
     output_directory: Path,
     runtime_profile: str = RUNTIME_PROFILE_FAST,
     poll_seconds: float | None = None,
+    *,
+    ownership: GPUOwnership | None = None,
+    submission_id: str | None = None,
+    capture_handoff: bool = True,
 ) -> Iterator[dict[str, Any]]:
     from modules_forge.studio_checkpoints import h3_variant, snapshot_checkpoint, verify_snapshot
     checkpoint_snapshot = snapshot_checkpoint(request.acceleration.checkpoint)
@@ -2593,9 +2753,9 @@ def run_generation(
         orbit_model_snapshot = checkpoint_snapshot or snapshot_checkpoint(selected)
         h3_variant(selected, lora_targets=orbit_snapshot["targets"])
         verify_snapshot(orbit_model_snapshot)
-    ownership = GPUOwnership()
+    ownership = ownership or GPUOwnership()
     ownership.engine = "h3"
-    waiting_id = str(uuid.uuid4())
+    waiting_id = _validated_prompt_id(submission_id) if submission_id is not None else str(uuid.uuid4())
     try:
         while not ownership.acquire():
             if _is_cancelled_job(waiting_id):
@@ -2607,13 +2767,18 @@ def run_generation(
         orbit_assets.verify(orbit_snapshot)
         release_forge_vram()
         snapshot_options = {"orbit_model_snapshot": orbit_model_snapshot} if orbit_model_snapshot is not None else {}
-        yield from _run_generation(request, runtime_root, server_url, log_directory, output_directory, runtime_profile, poll_seconds, ownership, waiting_id, checkpoint_snapshot, orbit_snapshot, **snapshot_options)
+        yield from _run_generation(request, runtime_root, server_url, log_directory, output_directory, runtime_profile, poll_seconds, ownership, waiting_id, checkpoint_snapshot, orbit_snapshot, capture_handoff=capture_handoff, **snapshot_options)
     finally:
-        with _ACTIVE_GENERATION_LOCK:
-            retained = ownership in _GPU_OWNERSHIPS.values()
-        if not retained:
-            _clear_cancelled_job(waiting_id)
-            ownership.release()
+        release_generation_ownership(ownership, waiting_id)
+
+
+def release_generation_ownership(ownership: GPUOwnership, prompt_id: str) -> None:
+    """A submitted prompt keeps its GPU lease until terminal status or deferred cleanup."""
+    with _ACTIVE_GENERATION_LOCK:
+        retained = ownership in _GPU_OWNERSHIPS.values()
+    if not retained:
+        _clear_cancelled_job(prompt_id)
+        ownership.release()
 
 
 def _release_retained_runtime(server_url):
@@ -2659,6 +2824,7 @@ def _run_generation(
     checkpoint_snapshot: dict | None = None,
     orbit_snapshot: dict | None = None,
     orbit_model_snapshot: dict | None = None,
+    capture_handoff: bool = True,
 ) -> Iterator[dict[str, Any]]:
     from modules_forge.studio_checkpoints import result_identity, verify_snapshot
     result_identity(request.acceleration.checkpoint, checkpoint_snapshot)
@@ -2709,10 +2875,13 @@ def _run_generation(
                 acceleration=request.acceleration,
             )
             _validate_request_runtime_constraints(request, readiness, runtime_profile)
-            handoff_record, handoff_warning = workflow_handoff.capture_generation(
-                request, workflow, prepared, seed, readiness, runtime_root,
-                runtime_profile, submission_id,
-            )
+            handoff_record, handoff_warning = None, ""
+            if capture_handoff:
+                handoff_record, handoff_warning = workflow_handoff.capture_generation(
+                    request, workflow, prepared, seed, readiness, runtime_root,
+                    runtime_profile, submission_id,
+                )
+            workflow = execution_workflow(request, workflow, prepared, runtime_root, submission_id)
             client = ComfyH3Client(server_url, timeout=hybrid.POLL_TIMEOUT_SECONDS if request.acceleration.hybrid.enabled else 15.0)
             if _is_cancelled_job(submission_id):
                 raise H3GenerationCancelled("生成を停止しました。")
@@ -2825,7 +2994,11 @@ def _run_generation(
                     except ValueError as exc:
                         raise H3BridgeError(str(exc)) from exc
                     snapshot_options.update(orbit_snapshot=orbit_snapshot, orbit_identity=orbit_identity)
-                target = mirror_result(source, output_directory, request, prompt_id, seed, readiness, **snapshot_options)
+                stats = execution_stats(history, prompt_id)
+                target = mirror_result(
+                    source, output_directory, request, prompt_id, seed, readiness,
+                    public_video=not capture_handoff, **stats, **snapshot_options,
+                )
                 handoff_warning = workflow_handoff.finish_generation(target, handoff_record, handoff_warning, source=source)
                 yield {
                     "stage": "complete",
@@ -2836,6 +3009,7 @@ def _run_generation(
                     "seed": seed,
                     "path": os.fspath(target),
                     "elapsed": elapsed,
+                    **stats,
                 }
                 return
             if status in {"failed", "error"}:
@@ -3069,6 +3243,9 @@ def load_history_request(
             acceleration=H3Acceleration.from_dict(metadata.get("acceleration")),
             control=fun_control.H3FunControl.from_dict(metadata.get("fun_control")),
             orbit_strength=(orbit_record or {}).get("strength", 1.0),
+            preset=metadata.get("preset", "auto"),
+            include_audio=metadata.get("include_audio", True),
+            reuse_conditioning=metadata.get("reuse_conditioning", True),
         )
     except (TypeError, ValueError, OverflowError) as exc:
         raise H3BridgeError(f"復元用の数値設定が不正です: {exc}") from exc
@@ -3201,7 +3378,7 @@ def readiness_html(
     files_ready = sum(1 for present in readiness.model_files.values() if present)
     total_files = len(readiness.model_files)
     server_files_ready = sum(1 for present in readiness.server_model_files.values() if present)
-    server_files_total = len(MODEL_FILES)
+    server_files_total = len(selected_files)
     gpu = readiness.gpu_name or "GPU 未確認"
     if readiness.vram_gib:
         gpu += f" · {readiness.vram_gib:.0f} GiB"
@@ -3240,7 +3417,7 @@ def readiness_html(
         else "他のアプリを閉じるか、動作確認設定を使ってください。"
     )
     missing_server_files = [
-        name for name in MODEL_FILES if not readiness.server_model_files.get(name)
+        name for name in selected_files if not readiness.server_model_files.get(name)
     ] if readiness.connected else []
     details = readiness.error or validation_error or (
         "不足ノード: " + ", ".join(readiness.missing_nodes)
@@ -3350,9 +3527,9 @@ def readiness_html(
 
 
 GENERATION_PRESETS: dict[str, tuple[str, float, int]] = {
-    "quick": ("draft", 5.0, 20),
-    "recommended": ("preview", 5.0, 20),
-    "final": ("native", 5.0, 20),
+    "quick": ("draft", 3.0, 8),
+    "recommended": ("preview", 3.0, 8),
+    "final": ("native", 3.0, 8),
 }
 
 
@@ -3439,7 +3616,7 @@ def settings_summary_html(
             note = "H3の32pxキャンバスと17-frameグリッドへ整列済みです。"
         return (
             f'<div class="h3-settings-summary" data-tone="{tone}" role="status" aria-live="polite">'
-            f"<strong>{width} × {height}</strong><span>{frames} frames · {effective:.2f} sec · {int(steps)} steps · 24fps {'stereo' if not orbit else '無音'} · 相対負荷 {workload:.2f}×</span>"
+            f"<strong>{width} × {height}</strong><span>{frames} frames · {effective:.2f} sec · {int(steps)} steps · 24fps{' 無音' if orbit else ''} · 相対負荷 {workload:.2f}×</span>"
             f"<small>{html.escape(note)} 相対負荷は所要時間の予測ではありません。</small></div>"
         )
     except (H3BridgeError, TypeError, ValueError, OverflowError) as exc:

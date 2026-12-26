@@ -21,7 +21,7 @@ class H3OutputContractTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.source = self.root / "source.mp4"
         self.output = self.root / "output"
-        self.request = bridge.H3Request(mode="text", prompt="A blue field", quality="draft", aspect="1:1", seed=42)
+        self.request = bridge.H3Request(mode="text", prompt="A blue field", quality="draft", aspect="1:1", seed=42, duration_seconds=5)
         self.ready = bridge.RuntimeReadiness(self.root, bridge.H3_SERVER_URL, connected=True)
 
     def publish(self):

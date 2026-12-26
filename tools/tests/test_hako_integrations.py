@@ -125,8 +125,9 @@ class NegPiPPolicyTests(unittest.TestCase):
                 self.assertEqual(graph["17"]["class_type"], NEGPIP_NODE)
                 self.assertEqual(graph["17"]["inputs"]["model"], ["15", 0])
                 self.assertEqual(graph["17"]["inputs"]["clip"], ["2", 0])
-                self.assertEqual(graph["9"]["inputs"]["model"], ["17", 0])
-                self.assertEqual(graph["8"]["inputs"]["model"], ["17", 0])
+                self.assertEqual(graph["52"]["inputs"]["model"], ["17", 0])
+                self.assertEqual(graph["9"]["inputs"]["model"], ["52", 0])
+                self.assertEqual(graph["8"]["inputs"]["model"], ["52", 0])
                 self.assertEqual(graph["5"]["inputs"]["clip"], ["17", 1])
                 self.assertEqual(graph["12"]["class_type"], "VAEDecodeAudio")
 
@@ -139,15 +140,16 @@ class NegPiPPolicyTests(unittest.TestCase):
         self.assertEqual(bridge.build_workflow(altered, {}, seed=7), expected)
         self.assertNotIn("17", expected)
         self.assertNotIn(NEGPIP_NODE, altered.acceleration.extra_nodes())
-        self.assertEqual(altered.acceleration.runtime_packs(), (HANDOFF_PACK,))
+        self.assertEqual(altered.acceleration.runtime_packs(), (HANDOFF_PACK, bridge.ACCELERATOR_PACK, bridge.CONDITION_PACK))
 
     def test_fast_vae_and_negpip_keep_independent_graph_stages(self):
         option = H3Acceleration(decode_mode="fast", negpip=H3NegPiP(enabled=True))
         request = bridge.H3Request(mode=bridge.MODE_TEXT, prompt="an apple", acceleration=option)
         graph = bridge.build_workflow(request, {}, seed=3)
         self.assertEqual(graph["11"]["class_type"], "MiniMaxH3FastVAEDecode")
-        self.assertEqual(graph["9"]["inputs"]["model"], ["17", 0])
-        self.assertEqual(option.runtime_packs(), (HANDOFF_PACK, FAST_VAE_PACK, NEGPIP_PACK))
+        self.assertEqual(graph["52"]["inputs"]["model"], ["17", 0])
+        self.assertEqual(graph["9"]["inputs"]["model"], ["52", 0])
+        self.assertEqual(option.runtime_packs(), (*H3Acceleration().runtime_packs(), FAST_VAE_PACK, NEGPIP_PACK))
 
     def test_sparse_combination_is_rejected_explicitly(self):
         for attention in ("sol", "sla"):
@@ -219,6 +221,8 @@ class NegPiPRuntimeTests(unittest.TestCase):
                 "--disable-comfy-compiler",
                 "--whitelist-custom-nodes",
                 HANDOFF_PACK,
+                bridge.ACCELERATOR_PACK,
+                bridge.CONDITION_PACK,
             ],
         )
 
@@ -613,7 +617,7 @@ class NegPiPUITests(unittest.TestCase):
                         self.assertEqual(option.negpip, chosen)
                         self.assertEqual((option.checkpoint, option.checkpoint_mode), (selected, role))
                     generation_values = [item.value for item in callbacks["_generate_ui"].inputs]
-                    generation_values[6:23] = args
+                    generation_values[9:26] = args
                     generation_values[-len(values):] = values
                     with (
                         mock.patch.object(ui, "validate_request"),

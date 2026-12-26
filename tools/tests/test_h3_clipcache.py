@@ -61,7 +61,7 @@ class ClipCachePolicyTests(unittest.TestCase):
         before = copy.deepcopy(graph)
         cache.apply_clipcache(graph, "off")
         self.assertEqual(graph, before)
-        self.assertEqual(H3Acceleration().runtime_packs(), (HANDOFF_PACK,))
+        self.assertEqual(H3Acceleration().runtime_packs(), (HANDOFF_PACK, "ComfyUI-MiniMaxH3-Accelerator", "Aikimi-H3-Conditioning"))
 
     def test_cached_keyframes_keep_all_generation_inputs(self):
         request = bridge.H3Request(
@@ -78,7 +78,7 @@ class ClipCachePolicyTests(unittest.TestCase):
         self.assertEqual(graph["5"]["inputs"]["cache_mode"], "refresh")
         self.assertIn("first_frame", graph["5"]["inputs"])
         self.assertIn("last_frame", graph["5"]["inputs"])
-        self.assertEqual(graph["8"]["inputs"]["steps"], 20)
+        self.assertEqual(graph["8"]["inputs"]["steps"], 8)
         self.assertEqual(graph["6"]["inputs"]["noise_seed"], 42)
 
     def test_reference_slots_keep_media_kind_and_order(self):
@@ -110,7 +110,7 @@ class ClipCachePolicyTests(unittest.TestCase):
         option = H3Acceleration(clip_cache="auto")
         command = bridge._runtime_command(Path("python"), 8199, acceleration=option)
         self.assertIn("--disable-all-custom-nodes", command)
-        self.assertEqual(command[command.index("--whitelist-custom-nodes") + 1 :], [HANDOFF_PACK, cache.CLIP_CACHE_PACK])
+        self.assertEqual(command[command.index("--whitelist-custom-nodes") + 1 :], [*H3Acceleration().runtime_packs(), cache.CLIP_CACHE_PACK])
         self.assertTrue(bridge._runtime_arguments_are_allowed(command[1:]))
         self.assertFalse(bridge._runtime_arguments_are_allowed(command[1:] + ["ComfyUI-Manager"]))
 

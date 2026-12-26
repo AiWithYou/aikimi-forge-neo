@@ -154,7 +154,7 @@ class H3LightVAETests(unittest.TestCase):
                 self.assertEqual(graph["11"]["inputs"]["vae"], ["18", 0])
                 self.assertTrue(graph["17"]["inputs"]["retained"])
                 option.apply_workflow(graph, MODEL_FILES, "text")
-                self.assertEqual(graph["3"]["inputs"]["vae_name"], MODEL_FILES["Video VAE"][1])
+                self.assertEqual(graph["3"]["inputs"]["vae_name"], files["Video VAE"][1])
             with self.assertRaises(ValueError):
                 H3Acceleration(video_vae=variant, decode_mode="fast").validate()
 
@@ -174,11 +174,11 @@ class H3LightVAETests(unittest.TestCase):
         moss = json.loads((ROOT / "tools/moss_image_manifest.json").read_text("utf-8"))
         h3 = json.loads((ROOT / "tools/minimax_h3_runtime_manifest.json").read_text("utf-8"))
         self.assertEqual(moss["runtime"]["comfy_revision"], "b9b290e43f1eb379946dfeb013faf9bbefa1a618")
-        self.assertEqual(h3["comfy_revision"], "989d93d0d968e704c589ce0146bb18c77f6b50cc")
+        self.assertEqual(h3["comfy_revision"], "9d14e3326bcb3e7ada2afbd12ec6d19cd92c9935")
         moss_lock = (ROOT / "tools/requirements-moss-image.lock").read_text("utf-8")
         self.assertIn("comfy-kitchen==0.2.39", moss_lock)
         h3_lock = (ROOT / "tools/requirements-minimax-h3.lock").read_text("utf-8")
-        self.assertIn("comfy-kitchen==0.2.41", h3_lock)
+        self.assertIn("comfy-kitchen==0.2.45", h3_lock)
         self.assertIn("torch==2.13.0+cu130", h3_lock)
         self.assertNotIn("\ntorchaudio==", h3_lock)
 

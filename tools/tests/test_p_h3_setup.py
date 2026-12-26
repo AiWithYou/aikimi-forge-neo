@@ -161,6 +161,8 @@ class PH3SetupTests(unittest.TestCase):
                 patch.object(setup_minimax_h3.shutil, "disk_usage") as disk,
                 patch.object(setup_minimax_h3.socket, "socket") as socket,
                 patch.object(setup_minimax_h3, "installed_runtime_root", return_value=installer.runtime),
+                patch.object(installer, "install_accelerator") as install_accelerator,
+                patch("modules_forge.minimax_h3_conditioning.install_conditioning") as install_conditioning,
                 patch.object(setup_minimax_h3, "setup_fingerprint", return_value="verified"),
                 patch.object(setup_p_h3_image, "verify_models") as verify,
             ):
@@ -168,6 +170,8 @@ class PH3SetupTests(unittest.TestCase):
                 socket.return_value.__enter__.return_value.connect_ex.return_value = 1
                 installer.install(new, profile=setup_p_h3_image.model_profile, verify=verify)
                 verify.assert_called_once_with(new, shared=True)
+                install_accelerator.assert_called_once_with()
+                install_conditioning.assert_called_once_with(installer.runtime)
             self.assertEqual(runtime.model_root(installer.runtime), new)
             self.assertTrue(json.loads((installer.base / "setup.json").read_text(encoding="utf-8"))["shared_models"])
 
@@ -219,6 +223,7 @@ class PH3SetupTests(unittest.TestCase):
         with (
             patch.object(ui, "managed_runtime_root", return_value=old),
             patch.object(ui, "installed_runtime_root", return_value=new),
+            patch.object(ui, "candidate_runtime_root", return_value=new),
             patch.object(ui, "runtime_setup_session", return_value=nullcontext()),
             patch.object(ui, "_setup_process", return_value=iter(())),
         ):

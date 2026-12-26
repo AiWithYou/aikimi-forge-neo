@@ -54,7 +54,7 @@ Open the setup hub and choose a number from the table. Model weights are downloa
 |---:|---|---|---|
 | 1 | Krea2 | Image generation and 4K/8K workflows; open **Krea2** in the top navigation | — |
 | 2 | [Anima 3.8B v1.1](extensions-builtin/anima-3-8b/README.md) | Image generation; open **Anima** in the top navigation | — |
-| 3 | [MiniMax H3](extensions-builtin/minimax-h3-studio/README.md) | Videos with audio and silent 360° orbits from one photo in **H3 Studio**; see the [Orbit guide](docs/minimax-h3-orbit-lora.md) | — |
+| 3 | [MiniMax H3](extensions-builtin/minimax-h3-studio/README.md) | Generate video with optional audio from text, a start image, a pair of keyframes or reference images in **H3 Studio** or via the [video API](extensions-builtin/minimax-h3-studio/README.md#動画rest-api). See also the [Orbit guide](docs/minimax-h3-orbit-lora.md). | Run setup in **H3 Studio → Runtime and models** (Hybrid W4A8, 33.80 GB) |
 | 4 | [MiniMax-H3-Image](extensions-builtin/minimax-h3-studio/OFFICIAL_IMAGE_GUIDE.md) | Native generation at about 16 MP and editing with up to 16 input images | **H3 Image → MiniMax-H3-Image → 環境とモデルを準備** |
 | 5 | [P-H3 Image](extensions-builtin/minimax-h3-studio/P_H3_IMAGE_GUIDE.md) | Image generation and editing with up to eight images in **H3 Image** | After launch, open **P-H3 Image → 準備を開く** |
 | 6 | [Qwen Image 2.1](extensions-builtin/qwen-image21-studio/README.md) | Image generation, editing, transparent PNG, and outpainting | [`aikimi-qwen-image21-setup.bat`](aikimi-qwen-image21-setup.bat) |
@@ -130,7 +130,7 @@ If the runtime is already installed, these BAT files download model weights sepa
 
 - Krea2: [download_krea2_int8_convrot_models.bat](download_krea2_int8_convrot_models.bat)
 - Anima: [download_anima38_v11_int8_convrot_models.bat](download_anima38_v11_int8_convrot_models.bat) (requires a GPU)
-- MiniMax H3: [download_minimax_h3_models.bat](download_minimax_h3_models.bat) / [additional W4A8 models](download_minimax_h3_w4a8_models.bat)
+- MiniMax H3: [download_minimax_h3_models.bat](download_minimax_h3_models.bat) / [optional mode-specific W4A8 models](download_minimax_h3_w4a8_models.bat)
 
 Anima's individual download and conversion require a prepared Neo runtime and an NVIDIA GPU. The individual H3 BAT files do not install their dedicated runtimes.
 

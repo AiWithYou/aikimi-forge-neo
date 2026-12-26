@@ -23,6 +23,7 @@ def load_studio_module():
     modules_package = ModuleType("modules")
     callbacks_module = ModuleType("modules.script_callbacks")
     callbacks_module.on_ui_tabs = mock.Mock()
+    callbacks_module.on_app_started = mock.Mock()
     paths_module = ModuleType("modules.paths")
     paths_module.data_path = str(REPOSITORY_ROOT)
     paths_module.script_path = str(REPOSITORY_ROOT)
@@ -105,7 +106,7 @@ class MiniMaxH3StudioCallbackTests(unittest.TestCase):
             self.assertEqual(history.call_args.args[0], current)
             ui._open_current_workflow(str(old), "http://127.0.0.1:8189", "fast")
             self.assertEqual(export.call_args.args[1], current)
-            ui._open_current_workflow_ui(str(old), "http://127.0.0.1:8189", "fast", None, 1.0, 5.0)
+            ui._open_current_workflow_ui(str(old), "http://127.0.0.1:8189", "fast", None, 1.0, 5.0, "auto", True, True)
             self.assertEqual(export.call_args.args[1], current)
             ui._open_history_workflow("selected", str(old), "http://127.0.0.1:8189")
             self.assertEqual(export_history.call_args.args[2], current)
@@ -191,7 +192,7 @@ class MiniMaxH3StudioCallbackTests(unittest.TestCase):
         self.assertFalse(results[2][6]["interactive"])
         self.assertFalse(results[-1][5]["interactive"])
         self.assertTrue(results[-1][6]["interactive"])
-        self.assertEqual(results[-1][6]["value"], "映像＋音声を生成")
+        self.assertEqual(results[-1][6]["value"], "動画を生成")
         self.assertEqual(results[0][7], "")
 
     def test_generate_uses_specific_runtime_and_reconnect_button_labels(self):
@@ -611,7 +612,7 @@ class MiniMaxH3StudioCallbackTests(unittest.TestCase):
         )
         from modules_forge.minimax_h3_acceleration import H3Acceleration
         control_count = len(H3Acceleration().values())
-        self.assertEqual(len(generate["inputs"]), 23 + control_count)
+        self.assertEqual(len(generate["inputs"]), 26 + control_count)
         self.assertEqual(generate["inputs"][3:5], [component_ids["h3-orbit-photo"], component_ids["h3-orbit-strength"]])
         acceleration_inputs = generate["inputs"][-control_count:]
         self.assertEqual(acceleration_inputs[8], component_ids["h3-negpip-enabled"])
@@ -713,8 +714,8 @@ class MiniMaxH3StudioCallbackTests(unittest.TestCase):
             if any(target[0] == restore_id and target[1] == "click" for target in dependency["targets"])
         )
         self.assertEqual(len(restore["inputs"]), 10)
-        self.assertEqual(len(restore["outputs"]), 29 + control_count)
-        self.assertEqual(restore["outputs"][-control_count - 7:-7], generate["inputs"][-control_count:])
+        self.assertEqual(len(restore["outputs"]), 32 + control_count)
+        self.assertEqual(restore["outputs"][-control_count - 10:-10], generate["inputs"][-control_count:])
         self.assertFalse(restore["queue"])
 
         runtime_functions = [

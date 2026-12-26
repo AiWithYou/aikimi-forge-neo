@@ -89,11 +89,11 @@ class MiniMaxH3GeometryTests(unittest.TestCase):
     def test_duration_snaps_to_17k_plus_5_grid(self):
         self.assertEqual(snap_h3_frames(5), 124)
         self.assertEqual(snap_h3_frames(15), 362)
-        for seconds in (5, 5.5, 8, 12.5, 15):
+        for seconds in (3, 4.5, 5, 5.5, 8, 12.5, 15):
             self.assertEqual(snap_h3_frames(seconds) % 17, 5)
 
     def test_duration_rejects_untrained_ui_range(self):
-        for seconds in (4.5, 15.5, float("inf"), float("-inf"), float("nan")):
+        for seconds in (2.5, 15.5, float("inf"), float("-inf"), float("nan")):
             with self.subTest(seconds=seconds), self.assertRaises(H3BridgeError):
                 snap_h3_frames(seconds)
 
@@ -121,16 +121,17 @@ class MiniMaxH3GeometryTests(unittest.TestCase):
         self.assertIn("864 × 480", rendered)
         self.assertIn("124 frames", rendered)
         self.assertIn("5.17 sec", rendered)
-        self.assertIn("24fps stereo", rendered)
+        self.assertIn("24fps", rendered)
+        self.assertNotIn("stereo", rendered)
         self.assertIn("相対負荷 1.00×", rendered)
 
     def test_generation_presets_are_ordered_by_workload(self):
         quick = generation_preset_values("quick", "16:9")
         recommended = generation_preset_values("recommended", "16:9")
         final = generation_preset_values("final", "16:9")
-        self.assertEqual(quick[:3], ("draft", 5.0, 20))
-        self.assertEqual(recommended[:3], ("preview", 5.0, 20))
-        self.assertEqual(final[:3], ("native", 5.0, 20))
+        self.assertEqual(quick[:3], ("draft", 3.0, 8))
+        self.assertEqual(recommended[:3], ("preview", 3.0, 8))
+        self.assertEqual(final[:3], ("native", 3.0, 8))
         self.assertEqual(quick[3:5], ("simple", "match"))
         self.assertEqual(recommended[3:5], ("simple", "match"))
         self.assertEqual(final[3:5], ("simple", "match"))
@@ -281,11 +282,11 @@ class MiniMaxH3WorkflowTests(unittest.TestCase):
         self.assertEqual(workflow["5"]["class_type"], "MiniMaxH3ImageToVideo")
         self.assertEqual(
             workflow["15"]["inputs"],
-            {"model": ["1", 0], "attention": "comfy kitchen attention"},
+            {"model": ["51", 0], "attention": "comfy kitchen attention"},
         )
-        self.assertEqual(workflow["9"]["inputs"]["model"], ["15", 0])
-        self.assertEqual(workflow["8"]["inputs"]["model"], ["1", 0])
-        self.assertEqual(workflow["5"]["inputs"]["length"], 124)
+        self.assertEqual(workflow["9"]["inputs"]["model"], ["52", 0])
+        self.assertEqual(workflow["8"]["inputs"]["model"], ["52", 0])
+        self.assertEqual(workflow["5"]["inputs"]["length"], 73)
         self.assertEqual(workflow["10"]["inputs"]["latent_image"], ["5", 1])
         self.assertEqual(workflow["11"]["inputs"]["samples"], ["10", 0])
         self.assertEqual(workflow["12"]["class_type"], "VAEDecodeAudio")
@@ -387,6 +388,7 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
         self.enterContext(mock.patch.object(h3_bridge, "_GPU_OWNERSHIPS", {}))
         self.enterContext(mock.patch.object(h3_bridge, "_ACTIVE_GENERATION_IDS", set()))
         self.enterContext(mock.patch.object(h3_bridge, "release_forge_vram"))
+        self.enterContext(mock.patch.object(h3_bridge, "execution_workflow", side_effect=lambda _, graph, *_args: graph))
         self.enterContext(mock.patch.object(h3_bridge, "_CANCELLED_JOB_IDS", set()))
         self.enterContext(mock.patch.object(h3_bridge, "_CANCEL_ACK_IDS", set()))
         self.enterContext(mock.patch.object(h3_bridge.uuid, "uuid4", return_value=uuid.UUID("11111111-1111-4111-8111-111111111111")))
@@ -399,14 +401,14 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
     def ready_runtime(runtime_profile: str = RUNTIME_PROFILE_FAST) -> RuntimeReadiness:
         files = {
             name: True
-            for name in ("FL2VA", "Ref2VA", "Qwen3-VL 32B", "Video VAE", "Audio VAE")
+            for name in h3_bridge.MODEL_FILES
         }
         return RuntimeReadiness(
             runtime_root=Path("runtime").resolve(),
             server_url="http://127.0.0.1:8188",
             connected=True,
             comfy_version="0.31.0",
-            package_versions={"comfy-kitchen": "0.2.30"},
+            package_versions={"comfy-kitchen": "0.2.45"},
             ck_attention_available=True,
             core_revision=H3_MINIMUM_COMFY_COMMIT,
             h3_core_optimized=True,
@@ -518,6 +520,8 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
                 "--disable-comfy-compiler",
                 "--whitelist-custom-nodes",
                 "Aikimi-H3-WorkflowBridge",
+                "ComfyUI-MiniMaxH3-Accelerator",
+                "Aikimi-H3-Conditioning",
             ],
         )
         for harmful_flag in (
@@ -722,14 +726,14 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
             server_url="http://127.0.0.1:8188",
             connected=True,
             comfy_version="0.31.0",
-            package_versions={"comfy-kitchen": "0.2.30"},
+            package_versions={"comfy-kitchen": "0.2.45"},
             runtime_args=tuple(arguments),
             runtime_profile=runtime_profile_from_args(arguments, 8188),
             ck_attention_available=True,
             core_revision=H3_MINIMUM_COMFY_COMMIT,
             h3_core_optimized=True,
-            model_files={name: True for name in ("FL2VA", "Ref2VA", "Qwen3-VL 32B", "Video VAE", "Audio VAE")},
-            server_model_files={name: True for name in ("FL2VA", "Ref2VA", "Qwen3-VL 32B", "Video VAE", "Audio VAE")},
+            model_files={name: True for name in h3_bridge.MODEL_FILES},
+            server_model_files={name: True for name in h3_bridge.MODEL_FILES},
         )
         rendered = readiness_html(readiness, RUNTIME_PROFILE_FAST)
         self.assertIn("起動設定 未確認", rendered)
@@ -816,14 +820,14 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
             self.ready_runtime(),
             ram_free_gib=12.0,
             ram_total_gib=64.0,
-            commit_free_gib=4.4,
+            commit_free_gib=4.2,
         )
         rendered = readiness_html(readiness, RUNTIME_PROFILE_FAST)
-        self.assertIn("RAM余力 4.4 GiB", rendered)
+        self.assertIn("RAM余力 4.2 GiB", rendered)
         self.assertIn("基本構成の目安", rendered)
         self.assertIn("必要量は生成設定で変わります", rendered)
         self.assertNotIn("標準5秒", rendered)
-        self.assertIn("commit余力 4.4 GiB", rendered)
+        self.assertIn("commit余力 4.2 GiB", rendered)
         self.assertGreaterEqual(rendered.count('data-mobile="primary"'), 3)
         self.assertIn("<dt>Runtime</dt>", rendered)
         ready = readiness_html(replace(readiness, commit_free_gib=20.0), RUNTIME_PROFILE_FAST)
@@ -898,8 +902,9 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
             "UNETLoader": {"input": {"required": {"unet_name": [[H3_FL_MODEL, H3_REF_MODEL]]}}},
             "CLIPLoader": {"input": {"required": {"clip_name": [[H3_TEXT_ENCODER]]}}},
             "VAELoader": {
-                "input": {"required": {"vae_name": [[H3_VIDEO_VAE, H3_AUDIO_VAE]]}}
+                "input": {"required": {"vae_name": [[H3_VIDEO_VAE, h3_bridge.H3_DECODE_VAE, H3_AUDIO_VAE]]}}
             },
+            "LoraLoaderModelOnly": {"input": {"required": {"lora_name": [[h3_bridge.FL_TURBO, h3_bridge.REF_TURBO]]}}},
         }
         self.assertTrue(all(server_model_file_status(nodes).values()))
         nodes["CLIPLoader"]["input"]["required"]["clip_name"] = [["other.safetensors"]]
@@ -1253,6 +1258,8 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
         extract.side_effect = None
         orbit_identity = {"path": "orbit.safetensors", "size": 1, "sha256": "a" * 64}
         orbit_snapshot = {"identity": orbit_identity}
+        orbit_acceleration = h3_bridge.H3Acceleration(model_variant="official_int8")
+        ready.return_value = replace(self.ready_runtime(), acceleration=orbit_acceleration)
         with (
             mock.patch.object(h3_bridge, "validate_orbit_runtime"),
             mock.patch.object(h3_bridge.orbit_assets, "snapshot", return_value=orbit_snapshot),
@@ -1261,7 +1268,7 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
         ):
             orbit_updates = list(
                 run_generation(
-                    H3Request(mode="orbit", prompt="A camera orbit", first_frame="photo.png", duration_seconds=3),
+                    H3Request(mode="orbit", prompt="A camera orbit", first_frame="photo.png", duration_seconds=3, acceleration=orbit_acceleration),
                     Path("runtime"), "http://127.0.0.1:8188", Path("logs"), Path("output"), poll_seconds=0.5,
                 )
             )
@@ -1444,7 +1451,7 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
             request = H3Request(
                 mode=MODE_TEXT,
                 prompt="A scene with stereo ambience.",
-                seed=314159,
+                seed=314159, duration_seconds=5,
             )
 
             updates = list(
@@ -1710,7 +1717,7 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
             self.assertEqual(metadata["ref_image_size"], "match")
             self.assertEqual(metadata["attention_backend"], "comfy-kitchen-int8")
             self.assertEqual(metadata["comfyui_version"], "0.31.0")
-            self.assertEqual(metadata["comfy_kitchen_version"], "0.2.30")
+            self.assertEqual(metadata["comfy_kitchen_version"], "0.2.45")
             self.assertEqual(metadata["comfyui_revision"], H3_MINIMUM_COMFY_COMMIT)
             self.assertEqual(metadata["runtime_profile"], RUNTIME_PROFILE_FAST)
 
@@ -1745,7 +1752,7 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "source.mp4"
-            write_video(source, width=864, height=480, frames=124)
+            write_video(source, width=864, height=480, frames=73)
             output = root / "output"
 
             with mock.patch.object(

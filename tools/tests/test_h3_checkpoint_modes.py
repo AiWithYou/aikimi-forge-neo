@@ -461,7 +461,7 @@ def test_turbo_name_does_not_override_format_or_steps(tmp_path):
     path = checkpoint(tmp_path / "fused_turbo_w4a8.safetensors", storage="bf16")
     acceleration = replace(H3Acceleration(), checkpoint=path, checkpoint_mode="FL2VA")
     assert acceleration.storage_variant == "base"
-    assert acceleration.model_variant == "base"
+    assert acceleration.model_variant == "hybrid_w4"
     graph = build_workflow(H3Request(mode="text", prompt="test", steps=20, acceleration=acceleration), {}, seed=1)
     assert graph["8"]["inputs"]["steps"] == 20
 
@@ -539,7 +539,7 @@ def test_video_status_considers_both_selected_slots_independently(tmp_path):
 
     def status(runtime, acceleration=None):
         ready = acceleration is not None and acceleration.checkpoint == chosen and acceleration.checkpoint_mode == "Ref2VA"
-        return {"FL2VA": False, "Ref2VA": ready, "Qwen3-VL 32B": True, "Video VAE": True, "Audio VAE": True}
+        return {"FL2VA": False, "Ref2VA": ready, "Qwen3-VL 32B": True, "Video VAE": True, "Video Decoder VAE": True, "Audio VAE": True}
 
     with (patch("modules_forge.minimax_h3_runtime.installed_runtime_root", return_value=tmp_path),
           patch("modules_forge.minimax_h3_runtime.candidate_runtime_root", return_value=tmp_path),

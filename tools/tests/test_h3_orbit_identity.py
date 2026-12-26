@@ -89,9 +89,11 @@ class OrbitFixture(unittest.TestCase):
 
 class OrbitIdentityTests(OrbitFixture):
     def request(self):
+        from modules_forge.minimax_h3_acceleration import H3Acceleration
         from modules_forge.minimax_h3_bridge import H3Request
 
-        return H3Request(mode="orbit", prompt="A camera orbit", first_frame="photo.png", duration_seconds=3)
+        return H3Request(mode="orbit", prompt="A camera orbit", first_frame="photo.png", duration_seconds=3,
+                         acceleration=H3Acceleration(model_variant="official_int8"))
 
     def generation_fakes(self, stack):
         from modules_forge import minimax_h3_bridge as bridge
@@ -399,6 +401,7 @@ class OrbitIdentityTests(OrbitFixture):
         with (
             patch.object(bridge, "resolve_runtime_root", side_effect=lambda root: root),
             patch.object(bridge, "inspect_readiness", return_value=connected),
+            patch.object(bridge, "require_accelerator"),
             patch.object(bridge, "server_runtime_root", return_value=None),
             patch.object(bridge, "_python_for_runtime", return_value=Path(sys.executable)),
             patch.object(bridge, "_MANAGED_PROCESS", None),
@@ -545,6 +548,7 @@ class OrbitIdentityTests(OrbitFixture):
             with (
                 self.subTest(studio=prefix),
                 patch.object(bridge, "inspect_readiness", return_value=connected),
+                patch.object(bridge, "require_accelerator"),
                 patch.object(bridge, "server_runtime_root", return_value=None),
                 patch.object(bridge, "_python_for_runtime", return_value=Path(sys.executable)),
                 patch.object(bridge, "_MANAGED_PROCESS", None),

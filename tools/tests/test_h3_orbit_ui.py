@@ -25,14 +25,14 @@ class OrbitUITests(unittest.TestCase):
         returned = ui._switch_mode_settings("orbit", leaving[0], *normal)
         self.assertEqual([value["value"] for value in returned[1:7]], list(custom_orbit))
         self.assertEqual(entering[3]["minimum"], 3)
-        self.assertEqual(leaving[3]["minimum"], 5)
+        self.assertEqual(leaving[3]["minimum"], 3)
 
     def test_fixed_duration_ranges_and_switch_select_active_value(self):
         ui = self.ui
         interface = ui._build_ui()[0][0]
         self.assertIsInstance(interface, gradio.Blocks)
         components = {item["props"].get("elem_id"): item["props"] for item in interface.get_config_file()["components"]}
-        self.assertEqual((components["h3-duration"]["minimum"], components["h3-duration"]["maximum"]), (5, 15))
+        self.assertEqual((components["h3-duration"]["minimum"], components["h3-duration"]["maximum"]), (3, 15))
         self.assertEqual(
             (components["h3-orbit-duration"]["minimum"], components["h3-orbit-duration"]["maximum"]), (3, 15)
         )
@@ -52,7 +52,7 @@ class OrbitUITests(unittest.TestCase):
         for mode, expected in (("orbit", 3.0), ("text", 7.5)):
             values = (mode, "subject", None, None, None, None, None, "1:1", "native", 7.5, 28, -1, "simple", "match")
             with mock.patch.object(ui, "_generate", return_value=iter([update])) as generate:
-                list(ui._generate_ui("runtime", "url", "fast", "photo.png", 1.0, 3.0, *values))
+                list(ui._generate_ui("runtime", "url", "fast", "photo.png", 1.0, 3.0, "auto", True, True, *values))
             self.assertEqual(generate.call_args.args[12], expected)
 
     def test_reset_only_changes_orbit_slot(self):

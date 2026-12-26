@@ -1,66 +1,41 @@
-# MiniMax H3: optional acceleration
+# MiniMax H3 動画の高速化と条件の再利用
 
-Acceleration controls are in **H3 Studio > 高速化**. The **FL2VA本体** and **Ref2VA本体** selectors at the top of the Studio take precedence for their respective modes. When a slot is set to the standard model, the diffusion model option under 高速化 selects its standard, W4A8 or Fused Turbo weights. These choices do not silently change the resolution or other optimizations.
+[H3 Studio](../extensions-builtin/minimax-h3-studio/README.md) の初期設定は `auto` です。解像度や出力時間を変えずに、動きの確認と細部の調整を切り替えられます。
 
-## Acceleration and conditioning reuse
+| プリセット | Accelerator | サンプリング |
+| --- | --- | --- |
+| `auto` | 開始と終了を指定する場合は quality、それ以外は fast | 入力に合わせて決定 |
+| `fast` | Balanced | 8ステップのうち変化の小さい区間の評価を省略。実評価の目安は5〜6回 |
+| `quality` | Reference Cache Only | 8ステップすべてを評価 |
 
-| Axis | Default | Opt-in alternative | Trade-off |
-| --- | --- | --- | --- |
-| Diffusion model | Mode-specific official INT8 ConvRot weights | MATLOWAI Fused Turbo | Baked-in Turbo and Mystic change the model and its visual/audio behavior. |
-| Diffusion weight storage | Mode-specific official INT8 ConvRot weights | Kijai W4A8 | Optional 4-bit weights with INT8 activations. See [installation and validation](w4a8.md). Does not change steps or enable Turbo. |
-| Video VAE | FP16 | INT8 ConvRot, LightVAE Lite INT8/FP32, LynnReal Light VAE | Quantization and pruning can change pixels. LightVAE uses standard decoding. |
-| Video decoding | VAEDecode | MiniMax H3 Fast VAE Decode | Batched spatial tiles use more VRAM and can be slower. |
-| Attention | Comfy Kitchen dense | Sol-Attn or SLA via official BlockSparseAttention | Approximate attention can change motion, detail and audio. |
-| CLIP conditioning | Native encoder on each execution | CLIPCached auto / refresh | Stores conditioning and reference metadata on disk; repeated inputs can avoid the encoder. NegPiP uses its own cache integration. |
-| Comfy Compiler | Off | — | Disabled in the shared H3 runtime, including ControlNet and NegPiP. Initialization time and VRAM use can change. |
+テキスト・開始画像・始終点の生成には FL Turbo と `res_multistep`、参照素材の生成には Ref Turbo と `euler` を使います。各 LoRA の強度は 1.0 で、同時には適用しません。スケジューラーは `simple`、CFG は 1、映像と音声のシフトはそれぞれ 12 と 3 です。Orbit や長尺、追加本体の選択時は専用設定を使用します。Studio の「Turbo オフ・20ステップ」（`standard_20step`）で Turbo と Accelerator を外せます。詳細設定でステップ数を8以外にするか、スケジューラーを変更した場合も Turbo と Accelerator は使いません。
 
-See the [CLIPCached integration guide](minimax-h3-clipcache.md) for the pinned installer, cache modes, storage and validation. The managed runtime only permits its selected node pack. The default graph remains unchanged when the cache is off.
+## モデル
 
-Changing **1. 標準本体の種類** does **not** change Steps. With the active slot set to the standard model, the **Turbo + 4 Steps** and **Turbo + 8 Steps** buttons select the fused model, the named step count and `simple`. With an additional checkpoint selected in the active slot, the buttons set Steps and scheduler without replacing that checkpoint. They retain the chosen VAE, attention and CLIP cache. The sampler remains `res_multistep` with `BasicGuider` (no CFG); the model's default video/audio shifts remain 12/3. The standard reset button restores acceleration settings, 20 Steps and `simple`, while preserving both separately selected checkpoints, prompt, aspect, resolution and duration.
+標準の `hybrid_w4` は両モード兼用の Hybrid W4A8 本体、画像を扱える W4A8 g16 テキストエンコーダー、入力用の LightVAE Lite INT8 と出力用の Sol INT8、音声 VAE、2種類の Turbo LoRA を使用します。7ファイルの合計は 33.80 GB です。[配布元、固定リビジョン、サイズ、SHA-256](../tools/minimax_h3_runtime_manifest.json) を確認できます。
 
-Choose the checkpoint's FL2VA or Ref2VA use explicitly and consult its model card before applying a Turbo recipe. Its storage format is detected from tensor structure, independently of Turbo recommendations; a filename cannot establish that Turbo was baked in.
+公式 INT8 のモード別本体は `python tools/setup_minimax_h3.py --model-profile official_int8` で選択できます。既定のセットアップでは取得しません。追加本体や [モード別 W4A8](w4a8.md) の指定は標準の本体より優先されます。モデルと生成物には [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) の条件が適用されます。[Sol-H3-VAE](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) はコードが Apache 2.0、重みが MiniMax H3 の条件です。
 
-Sparse attention uses the official DynamicCombo API, applies after Kitchen attention, keeps `extra_tokens=256`, `min_tokens=12288`, and protects conditioning/audio rows with `exact_kv_and_rows`. The default first 20% of the schedule and short sequences stay dense. The node's verbose log indicates why a run stays dense. Sol-Attn exposes tau; SLA exposes the exact-key-block keep percentage. VSA is deliberately not offered: it requires appropriate trained weights, which are not these defaults.
+## 2種類のキャッシュ
 
-**SLA here is not the custom H3SLA implementation in the MATLOWAI example. Matching a keep percentage does not reproduce that recipe.** No author timing is a guarantee for an RTX 3090 or any other GPU.
+- 「条件を再利用」は、プロンプト、モード、画像の内容と順序、寸法、フレーム数、fps、テキストエンコーダーと入力 VAE の SHA-256、前処理の版が一致したときに、文章と画像のエンコード結果を再利用します。Seed を変えても利用できます。映像と音声は毎回生成するため、同じ Seed でも細部が変わる場合があります。専用プロセスの CPU メモリを最大256 MiB使い、古いものから破棄します。破損時は再計算します。標準の動画プロファイルで「条件を再利用」をオフにすると、同じプロンプトでも毎回エンコードします。動画・音声を含む参照、長尺、NegPiP、別途 [CLIPCached](minimax-h3-clipcache.md) を使う場合はこの再利用を行いません。
+- Accelerator の Reference Cache は1回の生成内で参照のキーと値を再利用します。ジョブをまたいで参照や残差を引き継ぎません。Balanced と Reference Cache Only はいずれも Sol-Attn・SLA と併用できません。同時に指定した場合は送信前に停止します。標準の Sol VAE デコーダーは併用できます。
 
-## Install only what you select
+## 追加設定
 
-Use the selected **ComfyUI runtime**, not Forge's Python environment. Model selection never downloads weights automatically. Standard settings still require only their original files/nodes; optional files are checked only when selected.
+標準では密な Attention と通常の VAEDecode を使います。Sol-Attn と SLA は近似計算を行い、音や細部が変わる場合があります。適用する場合は Turbo と Accelerator をオフにします。Comfy Compiler は画像・動画共通で無効です。専用環境では音声デコードの修正を含む PyAV 19.0.2 以降を使います。
 
-### INT8 Video VAE
+## 追加モデルとノードの導入
 
-Source: [Kijai/MiniMax-H3-experimental](https://huggingface.co/Kijai/MiniMax-H3-experimental/blob/7f5705937cc106963a9dd77c322f7631e3610e89/minimax_h3_video_vae_int8_convrot.safetensors).
+追加モデルは H3 のモデル保存先に配置します。共有フォルダーを指定している場合はそのフォルダーを使用してください。画面で項目を選択しても、この項のファイルは取得されません。
 
-Place `minimax_h3_video_vae_int8_convrot.safetensors` in `ComfyUI/models/vae/`. The original FP16 VAE is not additionally required for this selection. Keep FP16 available for A/B testing and recovery from black frames or numerical artifacts. Native support was merged in [ComfyUI PR #15334](https://github.com/Comfy-Org/ComfyUI/pull/15334), before the existing August 11 minimum core revision.
+- **INT8 ConvRot VAE** は [Kijai 配布版](https://huggingface.co/Kijai/MiniMax-H3-experimental/blob/7f5705937cc106963a9dd77c322f7631e3610e89/minimax_h3_video_vae_int8_convrot.safetensors) を `vae/` に配置します。この設定では入出力の両方で同じ VAE を使います。
+- **MATLOWAI Fused Turbo** は [配布元のモデル](https://huggingface.co/MATLOWAI/minimax-h3-fused-turbo-int8-convrot/blob/e6df16857722fdd9b79f6ed6b63251119202a91f/README.md) を `diffusion_models/minimax_h3_fused_refdelta_r1024_turbo8_mystic07_int8_convrot.safetensors` に配置します。用途別の本体を「標準モデル」にして「1. 標準本体の種類」で選択します。4または8ステップをボタンで適用できます。両モードで同じ本体を使います。組み込み済みの LoRA は個別に解除できません。
+- **Fast VAE Decode** は [MotionCache](https://github.com/starsFriday/ComfyUI-MiniMax-H3-MotionCache) を H3 専用 ComfyUI の `custom_nodes/ComfyUI-MiniMax-H3-MotionCache` に配置します。Fast VAE を選び「実行環境とモデル → 選択設定で再起動」を押してください。この設定はデコードだけに作用します。タイルのバッチサイズは1〜8で、VRAM 不足時はノードが1で再試行します。標準デコードに戻すときも再起動してください。
 
-### MATLOWAI Fused Turbo
+## 出力にも LightVAE を使う場合
 
-Source and model recipe: [model card at e6df1685](https://huggingface.co/MATLOWAI/minimax-h3-fused-turbo-int8-convrot/blob/e6df16857722fdd9b79f6ed6b63251119202a91f/README.md).
-
-Place `minimax_h3_fused_refdelta_r1024_turbo8_mystic07_int8_convrot.safetensors` in the selected H3 model folder's `diffusion_models/` directory. The source repository stores it under `diffusion_models/`. In the video Studio, leave the active slot on the standard model, select **MATLOWAI Fused Turbo** under **1. 標準本体の種類**, and explicitly apply 4 or 8 Steps. This standard selection uses the same fused checkpoint for text/keyframe and reference workflows; unused official FL2VA/Ref2VA files are not required. Alternatively, place a compatible checkpoint in `models/MiniMax-H3/checkpoints/` and select it explicitly in the applicable FL2VA and/or Ref2VA slot. The experimental H3 Image tab uses these explicit slots. Its baked-in LoRAs are not added again at runtime.
-
-This is a third-party derivative, not a new official MiniMax base release. Its baked-in style/acceleration weights cannot be turned off individually. Switching back to the standard model selects the original mode-specific weight files.
-
-### Fast VAE Decode
-
-Install [starsFriday/ComfyUI-MiniMax-H3-MotionCache](https://github.com/starsFriday/ComfyUI-MiniMax-H3-MotionCache) under the exact folder name `ComfyUI/custom_nodes/ComfyUI-MiniMax-H3-MotionCache`, then select Fast VAE and use **実行環境とモデル > 選択設定で再起動**.
-
-The managed command retains `--disable-all-custom-nodes --disable-api-nodes` and adds only `--whitelist-custom-nodes ComfyUI-MiniMax-H3-MotionCache`. Unknown packs, extra whitelist entries and manager activation remain rejected. The pack registers MotionCache as well, but this integration does **not** add a MotionCache node to the workflow. Nothing is installed or executed from the Internet by the GUI.
-
-Switching back to standard decoding also requires a runtime restart to remove this exception. Externally launched processes are never automatically stopped. The existing empty-queue and in-flight-result checks still apply.
-
-The inspected `fast_vae_decode.py` Git blob is `a3f5fb9cded5c30eacdbf9b6f890dadcda0f2805`. The node takes `samples`, `vae`, and integer `tile_batch_size` (1-8). Its **own** OOM handler retries batch 1 and logs the retry. Forge does not silently substitute another decoder. The author's controlled example was slower than standard decoding, so benchmark both on the actual GPU.
-
-### Sparse Attention
-
-Prepare or update Neo's managed H3 environment from the H3 Studio, then restart it if required. The fixed ComfyUI revision and dependencies are recorded in the [runtime manifest](../tools/minimax_h3_runtime_manifest.json) and [dependency lock](../tools/requirements-minimax-h3.lock). Sparse attention requires at least Comfy Kitchen 0.2.33; the bridge also verifies the node input schema and core ancestry before submitting.
-
-It does not remove the original core gate for standard runs or silently turn off a requested optimization. Missing models, nodes, incompatible schemas, old Kitchen versions and mismatched custom-node permissions produce actionable errors before generation.
-
-## LightVAE
-
-**Video VAE**からLightVAE Lite（INT8／FP32）とLynnReal Light VAE（INT8）を選択できます。元のFP16・INT8 VAEと切り替えて、同じSeedと生成条件で細部・色・動きを比較してください。LightVAE Liteはエンコーダー・デコーダーを個別に導入し、FL2VAの入力画像には元のFP16エンコーダー、参照生成にはLiteエンコーダーを使用します。元のFP16 VAEも保持してください。
+標準で入力に使う Lite と、出力に使う Sol は標準セットアップに含まれます。追加で出力用に LightVAE Lite（INT8／FP32）または LynnReal Light VAE（INT8）を選べます。追加の LightVAE Lite では、FL2VA の入力用に元の FP16 VAE が必要です。参照生成では個別に導入した Lite エンコーダーを使います。
 
 H3のセットアップを実行して専用Coreを更新した後、次のコマンドで任意のVAEを取得します。モデルの取得元・固定リビジョン・サイズ・SHA-256を検証し、既存の標準VAEは保持します。LiteエンコーダーとFP32デコーダーは導入時に標準ローダー用の形式へ変換し、変換後もサイズとSHA-256を照合します。元の配布ファイルも保持するため、その2種類は保存先に元ファイルと同程度の追加空き容量が必要です。
 
@@ -68,14 +43,12 @@ H3のセットアップを実行して専用Coreを更新した後、次のコ�
 .\venv\Scripts\python.exe -m tools.setup_h3_lightvae
 ```
 
-FP32は配布重みの保存形式を示し、計算精度は専用ランタイムの設定に従います。既定はLightVAE LiteのINT8デコーダーとLiteエンコーダーです。`--variant light_fp32`でFP32版、`--variant lynnreal`でLynnReal版、`--all`で全種類を取得します。`--dry-run`で保存前に必要量を確認できます。
+FP32は配布重みの保存形式を示し、計算精度は専用ランタイムの設定に従います。この追加取得コマンドの既定はLightVAE LiteのINT8デコーダーとLiteエンコーダーです。`--variant light_fp32`でFP32版、`--variant lynnreal`でLynnReal版、`--all`で全種類を取得します。`--dry-run`で保存前に必要量を確認できます。
 
 LightVAE Liteは[Lightx2vの配布](https://huggingface.co/lightx2v/LightVAE)、LynnReal版は[Kijaiの変換済み重み](https://huggingface.co/Kijai/MiniMax-H3-experimental)を使用します。標準の`VAEDecode`で利用し、Fast VAEの外部ノードは必要ありません。LightVAE選択時も生成結果からComfyUIへワークフローを引き継げます。H3専用ランタイムにはVAEオフロード時の正規化修正も含まれます。
 
-## Reproducibility and limits
+## 履歴と再利用
 
-Generation JSON schema 2 records the selected acceleration settings, model filenames, decoder, requested attention backend, runtime profile, and ComfyUI/Kitchen versions. History restoration restores these settings but still clears all input media. Schema 1 histories without acceleration settings restore the standard defaults. Malformed settings are rejected rather than treated as defaults.
+動画と同名の JSON には、モデル名、生成設定、デコーダー、実行環境の版、条件キャッシュの使用結果と動画の検査結果が残ります。履歴から設定を復元したとき、入力画像と参照素材は再指定してください。履歴の Attention 設定とタイル数は指定値です。ノードが実際に使用したタイル数などは実行ログで確認できます。
 
-Recorded acceleration values are **requested settings**, not measurements of effective sparsity or the Fast VAE's final OOM fallback batch. Use backend logs for those details. Compare the same prompt, input media, seed, size, duration and sampler; compare motion, fine detail, speech and synchronized audio as well as elapsed time and peak memory.
-
-No model weights or third-party implementation code are vendored. Follow the source models' and node pack's license terms. CPU/Gradio tests do not measure GPU quality or end-to-end speed. Context-IR, 2K Regenerate and arbitrary-time guides are outside these controls; no paid API is invoked.
+条件の再利用は専用プロセスを終了すると解除されます。「生成後に解放」を選んでいる場合は、次の生成で条件を作り直します。

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- MiniMax H3 動画の標準モデルを共通の Hybrid W4A8、Vision 対応の Qwen3-VL W4A8、Lite 入力 VAE と Sol 出力 VAE に変更しました。モード別の Turbo を含めて7ファイル、合計 33.80 GB です。公式 INT8 本体も選べます。
+- H3 Studio の既定は 24 fps・73フレーム、8ステップです。開始・終了の両方を指定したときは全ステップを評価します。同じ入力条件の再利用と音声トラックの有無を選べます。
+- [H3 動画 API](extensions-builtin/minimax-h3-studio/README.md#動画rest-api) で準備状態の確認、ジョブの開始・照会・停止、完成した MP4 の取得ができます。H3 Image と共有する専用環境は H3 のセットアップから更新してください。
+
 - ソースと同梱ファイルの合計を約196 MiBから約25 MiBに削減しました。ガイドの作例と[マスコットの旧素材](assets/aikimi/pet-prompt.md)は GitHub で閲覧できます。SDXL・Anima・Krea2 の辞書は圧縮して同梱します。
 - 起動時に PyTorch を二重に読み込む処理を省きました。モデル読み込み、顔補正、動画処理などに使うライブラリは各機能の初回利用時に読み込みます。
 - API の入力項目を保ったまま `inflection` と `svglib` への依存を外しました。起動時の `uv` 実行はパッケージの導入が必要なときに限ります。

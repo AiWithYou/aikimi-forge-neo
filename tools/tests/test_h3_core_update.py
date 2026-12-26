@@ -27,7 +27,7 @@ class CoreUpdateTests(unittest.TestCase):
                                                 trusted_custom_nodes=(bridge.orbit_assets.PACK,))[1:]
             ready = bridge.RuntimeReadiness(runtime_root=Path(folder), server_url="http://127.0.0.1:8189",
                 connected=True, ck_attention_available=True, h3_core_optimized=True,
-                package_versions={"comfy-kitchen": "0.2.39"}, runtime_profile="low_ram",
+                package_versions={"comfy-kitchen": "0.2.45"}, runtime_profile="low_ram",
                 runtime_args=tuple(arguments), acceleration=option,
                 model_files=dict.fromkeys(bridge.MODEL_FILES, True),
                 server_model_files=dict.fromkeys(bridge.MODEL_FILES, True))

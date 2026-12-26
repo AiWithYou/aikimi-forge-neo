@@ -58,7 +58,7 @@ class H3OrbitTests(unittest.TestCase):
         self.enterContext(mock.patch.object(local_assets, "HASH_CACHE", self.root / "hashes.json"))
         return bridge.orbit_assets.snapshot(self.root)
 
-    def test_author_recipe_uses_73_frames_and_preserves_normal_duration_bounds(self):
+    def test_orbit_and_normal_modes_allow_73_frames(self):
         request = self.request()
         bridge.validate_request(request)
         self.assertEqual(request.frame_count, 73)
@@ -66,8 +66,8 @@ class H3OrbitTests(unittest.TestCase):
         self.assertFalse(request.has_audio)
         for mode in ("text", "keyframes"):
             with self.subTest(mode=mode), self.assertRaises(bridge.H3BridgeError):
-                bridge.validate_request(replace(request, mode=mode))
-        self.assertEqual(bridge.H3Request(mode="text", prompt="A scene").frame_count, 124)
+                bridge.validate_request(replace(request, mode=mode, duration_seconds=2.5))
+        self.assertEqual(bridge.H3Request(mode="text", prompt="A scene").frame_count, 73)
 
     def test_orbit_rejects_missing_image_invalid_strength_or_multiple_turn_windows(self):
         for changes in (

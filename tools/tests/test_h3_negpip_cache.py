@@ -50,8 +50,9 @@ class NegPiPCacheTests(unittest.TestCase):
                 self.assertEqual(graph["17"]["inputs"]["value_strength"], 1.25)
                 self.assertEqual(graph["17"]["inputs"]["clip_name"], bridge.H3_TEXT_ENCODER)
                 self.assertEqual(graph["5"]["inputs"]["clip"], ["17", 1])
-                self.assertEqual(graph["9"]["inputs"]["model"], ["17", 0])
-                self.assertEqual(graph["8"]["inputs"]["model"], ["17", 0])
+                self.assertEqual(graph["52"]["inputs"]["model"], ["17", 0])
+                self.assertEqual(graph["9"]["inputs"]["model"], ["52", 0])
+                self.assertEqual(graph["8"]["inputs"]["model"], ["52", 0])
                 self.assertIn(graph["5"]["class_type"], {"MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo"})
 
     def test_new_pack_requires_both_options(self):

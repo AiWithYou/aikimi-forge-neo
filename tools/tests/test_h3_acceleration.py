@@ -18,12 +18,14 @@ if str(ROOT) not in sys.path:
 from modules_forge.minimax_h3_acceleration import (  # noqa: E402
     FAST_VAE_NODE,
     FAST_VAE_PACK,
+    FP16_VIDEO_VAE,
     INT8_VIDEO_VAE,
     SPARSE_NODE,
     TURBO_MODEL,
     H3Acceleration,
 )
 from modules_forge.minimax_h3_handoff_store import PACK as HANDOFF_PACK  # noqa: E402
+from modules_forge.minimax_h3_runtime import ACCELERATOR_PACK, CONDITION_PACK  # noqa: E402
 
 
 def load_bridge():
@@ -68,7 +70,7 @@ class H3AccelerationTests(unittest.TestCase):
         return self.bridge.RuntimeReadiness(
             runtime_root=Path("."), server_url="http://127.0.0.1:8188", connected=True,
             ck_attention_available=True, h3_core_optimized=True, core_revision="test-revision",
-            package_versions={"comfy-kitchen": "0.2.33"}, runtime_profile="fast",
+            package_versions={"comfy-kitchen": "0.2.45"}, runtime_profile="fast",
             runtime_args=tuple(self.bridge._runtime_command(Path("python"), 8188, acceleration=option)[1:]),
             model_files={name: True for name in self.bridge.MODEL_FILES},
             server_model_files={name: True for name in self.bridge.MODEL_FILES},
@@ -80,28 +82,28 @@ class H3AccelerationTests(unittest.TestCase):
         self.assertEqual(graph["1"]["inputs"]["unet_name"], self.bridge.H3_FL_MODEL)
         self.assertEqual(graph["3"]["inputs"]["vae_name"], self.bridge.H3_VIDEO_VAE)
         self.assertEqual(graph["11"]["class_type"], "VAEDecode")
-        self.assertEqual(graph["9"]["inputs"]["model"], ["15", 0])
+        self.assertEqual(graph["9"]["inputs"]["model"], ["52", 0])
         self.assertNotIn("16", graph)
-        self.assertEqual(graph["8"]["inputs"]["steps"], 20)
+        self.assertEqual(graph["8"]["inputs"]["steps"], 8)
         self.assertEqual(graph["7"]["inputs"]["sampler_name"], "res_multistep")
 
     def test_all_four_axes_are_independent(self):
-        for model in ("base", "fused_turbo"):
+        for model in ("hybrid_w4", "fused_turbo"):
             for vae in ("fp16", "int8"):
                 for decode in ("standard", "fast"):
                     for attention in ("dense", "sol", "sla"):
                         with self.subTest(model=model, vae=vae, decode=decode, attention=attention):
                             option = H3Acceleration(model, vae, decode, 3, attention)
-                            graph = self.bridge.build_workflow(self.request(acceleration=option), {}, seed=42)
+                            graph = self.bridge.build_workflow(self.request(acceleration=option, steps=20, preset="standard_20step"), {}, seed=42)
                             self.assertEqual(graph["1"]["inputs"]["unet_name"], TURBO_MODEL if model == "fused_turbo" else self.bridge.H3_FL_MODEL)
-                            self.assertEqual(graph["3"]["inputs"]["vae_name"], INT8_VIDEO_VAE if vae == "int8" else self.bridge.H3_VIDEO_VAE)
+                            self.assertEqual(graph["3"]["inputs"]["vae_name"], INT8_VIDEO_VAE if vae == "int8" else FP16_VIDEO_VAE)
                             self.assertEqual(graph["11"]["class_type"], FAST_VAE_NODE if decode == "fast" else "VAEDecode")
                             self.assertEqual("16" in graph, attention != "dense")
                             self.assertEqual(graph["8"]["inputs"]["steps"], 20)  # never silently change steps
 
     def test_sparse_uses_flat_dynamic_combo_after_kitchen_and_protects_audio(self):
         for mode, key, value in (("sol", "tau", 1.3), ("sla", "keep_percent", 10.0)):
-            graph = self.bridge.build_workflow(self.request(acceleration=H3Acceleration(attention=mode)), {}, seed=42)
+            graph = self.bridge.build_workflow(self.request(acceleration=H3Acceleration(attention=mode), steps=20, preset="standard_20step"), {}, seed=42)
             inputs = graph["16"]["inputs"]
             self.assertIsInstance(inputs["selection"], str)
             self.assertEqual(inputs[f"selection.{key}"], value)
@@ -136,11 +138,11 @@ class H3AccelerationTests(unittest.TestCase):
     def test_only_explicit_fast_vae_allows_exactly_one_custom_pack(self):
         for profile in ("fast", "low_ram"):
             base = self.bridge._runtime_command(Path("python"), 8188, profile)[1:]
-            self.assertEqual(base[-2:], ["--whitelist-custom-nodes", HANDOFF_PACK])
+            self.assertEqual(base[-4:], ["--whitelist-custom-nodes", HANDOFF_PACK, ACCELERATOR_PACK, CONDITION_PACK])
             fast = self.bridge._runtime_command(Path("python"), 8188, profile, H3Acceleration(decode_mode="fast"))[1:]
             self.assertIn("--disable-all-custom-nodes", fast)
             self.assertIn("--disable-api-nodes", fast)
-            self.assertEqual(fast[-3:], ["--whitelist-custom-nodes", HANDOFF_PACK, FAST_VAE_PACK])
+            self.assertEqual(fast[-5:], ["--whitelist-custom-nodes", HANDOFF_PACK, ACCELERATOR_PACK, CONDITION_PACK, FAST_VAE_PACK])
             self.assertEqual(self.bridge.runtime_profile_from_args(fast, 8188), profile)
             for tail in (["another-pack"], ["--whitelist-custom-nodes", FAST_VAE_PACK], ["--enable-manager"]):
                 self.assertIsNone(self.bridge.runtime_profile_from_args(fast + tail, 8188))
@@ -182,7 +184,7 @@ class H3AccelerationTests(unittest.TestCase):
         from tools.tests.media_fixtures import write_video
 
         option = H3Acceleration("fused_turbo", "int8", "fast", 2, "sla", 1.5, 15, 0.25)
-        request = self.request(acceleration=option, steps=4)
+        request = self.request(acceleration=option, steps=4, duration_seconds=5)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "source.mp4"

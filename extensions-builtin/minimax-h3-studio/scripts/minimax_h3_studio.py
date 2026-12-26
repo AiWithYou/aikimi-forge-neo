@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import gradio as gr
@@ -85,7 +86,7 @@ ORBIT_PROMPT = (
 
 
 def _initial_mode_slots():
-    return {"active": MODE_TEXT, "normal": ("16:9", "preview", 5.0, 20, "simple", 1.0), "orbit": ORBIT_SETTINGS}
+    return {"active": MODE_TEXT, "normal": ("16:9", "preview", 3.0, 8, "simple", 1.0), "orbit": ORBIT_SETTINGS}
 
 
 def _save_mode_slot(slots, *values):
@@ -114,7 +115,7 @@ def _slot_updates(state):
         quality_update = gr.update(value=quality)
     return (
         state, gr.update(value=aspect), quality_update,
-        gr.update(value=duration, minimum=3 if state["active"] == MODE_ORBIT else 5),
+        gr.update(value=duration, minimum=3),
         gr.update(value=steps), gr.update(value=scheduler), gr.update(value=strength),
         gr.update(value=width), gr.update(value=height),
     )
@@ -150,7 +151,7 @@ def _reset_orbit_settings_ui(slots):
 
 
 def _generation_label(mode):
-    return "周回動画を生成（無音）" if mode == MODE_ORBIT else "映像＋音声を生成"
+    return "周回動画を生成（無音）" if mode == MODE_ORBIT else "動画を生成"
 
 
 def _orbit_prepared(runtime_value=""):
@@ -214,7 +215,7 @@ def _mode_settings_summary(mode, aspect, quality, duration, steps, scheduler, re
         pass  # The existing summary already renders invalid dimensions or duration.
     mixes = []
     if acceleration is not None:
-        if acceleration.model_variant != "base":
+        if acceleration.model_variant != "official_int8":
             mixes.append("Turbo" if acceleration.model_variant == "fused_turbo" else "W4A8")
         if acceleration.video_vae != "fp16" or acceleration.decode_mode != "standard":
             mixes.append("追加VAE設定")
@@ -258,7 +259,7 @@ def _mode_chrome(mode, aspect, quality, duration, steps, scheduler, ref_image_si
         gr.update(value="周回の指示を追記" if orbit else "構成テンプレートを挿入"),
         gr.update(placeholder="例: 写真の人物は静止したまま、カメラが被写体の周りを一定速度で一周し、元の構図に戻る。" if orbit else "例: 雨上がりの東京。赤い傘を持つ人物を低いカメラで追う。\n3秒で振り返り、遠くの雷に合わせて街の環境音が一瞬静まる。"),
         gate, message,
-        '<p class="h3-output-note">周回動画は無音MP4で保存します。H3内部の音声計算は省略されません。</p>' if orbit else '<p class="h3-output-note">映像と32kHzステレオ音声は同じ推論から生成され、MP4へ同期保存されます。</p>',
+        '<p class="h3-output-note">周回動画は無音MP4で保存します。H3内部の音声計算は省略されません。</p>' if orbit else '<p class="h3-output-note">音声を含めると、映像と32 kHzステレオ音声を同期した MP4 を保存します。</p>',
     )
 
 
@@ -385,8 +386,8 @@ def _mode_updates(
     mode: str,
     aspect: str = "16:9",
     quality: str = "preview",
-    duration: float = 5.0,
-    steps: int = 20,
+    duration: float = 3.0,
+    steps: int = 8,
     scheduler: str = "simple",
     ref_image_size: str = "match",
     current_validation: str = "",
@@ -889,20 +890,7 @@ def _restore_history_settings(selected: str, runtime_value: str, include_acceler
 def _history_settings_updates(request, include_acceleration=False):
 
     effective_ref_image_size = request.ref_image_size if request.mode == MODE_REFERENCES else "match"
-    restored_request = H3Request(
-        mode=request.mode,
-        prompt=request.prompt,
-        aspect=request.aspect,
-        quality=request.quality,
-        duration_seconds=request.duration_seconds,
-        steps=request.steps,
-        seed=request.seed,
-        scheduler=request.scheduler,
-        ref_image_size=effective_ref_image_size,
-        acceleration=request.acceleration,
-        control=request.control,
-        orbit_strength=request.orbit_strength,
-    )
+    restored_request = replace(request, ref_image_size=effective_ref_image_size)
     mode_updates = _mode_updates(
         restored_request.mode,
         restored_request.aspect,
@@ -940,7 +928,7 @@ def _history_settings_updates(request, include_acceleration=False):
         gr.update(value=restored_request.aspect),
         (_custom_canvas(*restored_request.dimensions) if restored_request.quality.startswith("custom:")
          else gr.update(value=restored_request.quality)),
-        gr.update(value=restored_request.duration_seconds, minimum=3 if restored_request.mode == MODE_ORBIT else 5),
+        gr.update(value=restored_request.duration_seconds, minimum=3),
         gr.update(value=restored_request.steps),
         gr.update(value=str(restored_request.seed)),
         gr.update(value=restored_request.scheduler),
@@ -961,7 +949,7 @@ def _restore_history_ui(selected, runtime_value, slots, aspect, quality, duratio
         items, _, _ = _history_state(runtime_value)
         request = load_history_request(selected, items, OUTPUT_DIRECTORY)
     except H3BridgeError:
-        return (*_restore_history_settings(selected, runtime_value, include_acceleration=True), gr.update(), gr.update(), gr.update())
+        return (*_restore_history_settings(selected, runtime_value, include_acceleration=True), *(gr.update() for _ in range(6)))
     state = _save_mode_slot(slots, aspect, quality, duration, steps, scheduler, strength)
     state["active"] = request.mode
     state["orbit" if request.mode == MODE_ORBIT else "normal"] = (
@@ -970,7 +958,9 @@ def _restore_history_ui(selected, runtime_value, slots, aspect, quality, duratio
     updates = list(_history_settings_updates(request, include_acceleration=True))
     if request.mode == MODE_ORBIT:
         updates[2:7] = [gr.update() for _ in range(5)]
-    return (*updates, state, gr.update(value=None) if request.mode == MODE_ORBIT else gr.update(), gr.update(value=state["orbit"][5]))
+    video = (request.preset, request.include_audio, request.reuse_conditioning)
+    return (*updates, *(gr.update(value=v) for v in video), state,
+            gr.update(value=None) if request.mode == MODE_ORBIT else gr.update(), gr.update(value=state["orbit"][5]))
 
 
 def _restore_history_for_ui(selected, runtime_value, slots, aspect, quality, duration, steps, scheduler, strength, orbit_duration):
@@ -1003,6 +993,9 @@ def _request_from_ui(
     *acceleration_values,
     orbit_photo=None,
     orbit_strength=1.0,
+    preset="auto",
+    include_audio=True,
+    reuse_conditioning=True,
 ) -> H3Request:
     try:
         duration_value = float(duration)
@@ -1031,6 +1024,9 @@ def _request_from_ui(
         control=H3FunControl(str(control_mode), float(control_strength)),
         control_video=os.fspath(control_video) if control_video else None,
         orbit_strength=float(orbit_strength),
+        preset=preset,
+        include_audio=include_audio,
+        reuse_conditioning=reuse_conditioning,
     )
 
 
@@ -1055,11 +1051,14 @@ def _active_generation_values(values, orbit_duration):
     return values
 
 
-def _open_current_workflow_ui(runtime_value, server_url, runtime_profile, orbit_photo, orbit_strength, orbit_duration, *values):
+def _open_current_workflow_ui(runtime_value, server_url, runtime_profile, orbit_photo, orbit_strength, orbit_duration, preset, include_audio, reuse_conditioning, *values):
     from modules_forge import minimax_h3_handoff as handoff
 
     try:
-        request = _request_from_ui(*_active_generation_values(values, orbit_duration), orbit_photo=orbit_photo, orbit_strength=orbit_strength)
+        request = _request_from_ui(
+            *_active_generation_values(values, orbit_duration), orbit_photo=orbit_photo, orbit_strength=orbit_strength,
+            preset=preset, include_audio=include_audio, reuse_conditioning=reuse_conditioning,
+        )
         record, target = handoff.export_current(request, resolve_runtime_root(_initial_runtime()), server_url, LOG_DIRECTORY, runtime_profile)
         return handoff.result_html(record, target), target
     except (H3BridgeError, OSError, ValueError, TypeError) as exc:
@@ -1104,6 +1103,9 @@ def _generate(
     *acceleration_values,
     orbit_photo=None,
     orbit_strength=1.0,
+    preset="auto",
+    include_audio=True,
+    reuse_conditioning=True,
 ):
     yield (
         progress_html("prepare", "生成条件を確認しています", 0.02),
@@ -1139,6 +1141,7 @@ def _generate(
                 *acceleration_values,
                 orbit_photo=orbit_photo,
                 orbit_strength=orbit_strength,
+                preset=preset, include_audio=include_audio, reuse_conditioning=reuse_conditioning,
             )
             if mode == MODE_ORBIT and not _orbit_prepared(runtime_value):
                 raise H3BridgeError("先に写真欄の「Orbit LoRAを準備」を実行してください。")
@@ -1251,8 +1254,12 @@ def _runtime_checking_html() -> str:
     )
 
 
-def _generate_ui(runtime_value, server_url, runtime_profile, orbit_photo, orbit_strength, orbit_duration, *values):
-    for update in _generate(runtime_value, server_url, runtime_profile, *_active_generation_values(values, orbit_duration), orbit_photo=orbit_photo, orbit_strength=orbit_strength):
+def _generate_ui(runtime_value, server_url, runtime_profile, orbit_photo, orbit_strength, orbit_duration, preset, include_audio, reuse_conditioning, *values):
+    for update in _generate(
+        runtime_value, server_url, runtime_profile, *_active_generation_values(values, orbit_duration),
+        orbit_photo=orbit_photo, orbit_strength=orbit_strength, preset=preset,
+        include_audio=include_audio, reuse_conditioning=reuse_conditioning,
+    ):
         yield (*update, not update[6].get("interactive", False) and 'data-stage="validation"' not in update[0] and 'data-stage="error"' not in update[0])
 
 
@@ -1297,7 +1304,7 @@ def _initial_ui_updates(
         gr.update(interactive=True),
         gr.update(interactive=True),
         gr.update(interactive=True),
-        gr.update(value="映像＋音声を生成", interactive=True),
+        gr.update(value="動画を生成", interactive=True),
         gr.update(interactive=True),
         gr.update(interactive=True),
         gr.update(interactive=True),
@@ -1362,10 +1369,20 @@ def _turbo_eight_updates(aspect, quality, duration, ref_image_size, checkpoint="
 
 def _reset_acceleration_updates(aspect, quality, duration, ref_image_size, checkpoint="", checkpoint_ref=""):
     return (
-        *H3Acceleration().values()[:-2], checkpoint or "", checkpoint_ref or "", 20, "simple",
-        settings_summary_html(aspect, quality, duration, 20, "simple", ref_image_size),
+        *H3Acceleration().values()[:-2], checkpoint or "", checkpoint_ref or "", 8, "simple",
+        settings_summary_html(aspect, quality, duration, 8, "simple", ref_image_size),
         _preset_state_html("custom"),
     )
+
+
+def _video_preset_updates(preset):
+    return (20 if preset == "standard_20step" else 8), "simple"
+
+
+def _long_video_updates(enabled, steps):
+    if not enabled:
+        return gr.update(), gr.update()
+    return "standard_20step", max(20, steps)
 
 
 def _build_ui():
@@ -1527,7 +1544,7 @@ def _build_ui():
                         '<div class="h3-section-kicker"><h3>生成設定</h3></div>'
                     )
                     with gr.Group(elem_classes=["h3-settings-card"]):
-                        gr.Markdown("#### 用途で選ぶ\n解像度・5秒・20 Stepsを用途別の標準値へまとめて揃えます。", elem_id="h3-presets-heading")
+                        gr.Markdown("#### 用途で選ぶ\n解像度を選ぶと、3秒・8ステップに戻ります。", elem_id="h3-presets-heading")
                         with gr.Row(elem_classes=["h3-speed-presets"]) as normal_presets:
                             quick_preset_button = gr.Button(
                                 "動作確認\n速い・低解像度",
@@ -1536,7 +1553,7 @@ def _build_ui():
                                 elem_id="h3-preset-quick",
                             )
                             recommended_preset_button = gr.Button(
-                                "標準\n公式Fast Preview相当",
+                                "標準\nプレビュー",
                                 size="sm",
                                 interactive=False,
                                 elem_id="h3-preset-recommended",
@@ -1574,7 +1591,7 @@ def _build_ui():
                             swap_size = gr.Button("縦横入替", size="sm", scale=0, min_width=70, elem_id="h3-swap-size")
                             height = gr.Number(value=480, precision=0, minimum=256, maximum=2048, step=32, label="高さ px", min_width=100, elem_id="h3-height")
                         duration = gr.Slider(
-                            minimum=5,
+                            minimum=3,
                             maximum=15,
                             step=0.5,
                             value=initial_duration,
@@ -1584,6 +1601,17 @@ def _build_ui():
                         )
                         orbit_duration = gr.Slider(3, 15, step=0.5, value=3.0, label="長さ（秒）", visible=False, elem_id="h3-orbit-duration")
                         orbit_duration.do_not_save_to_config = True
+                        with gr.Row() as video_settings:
+                            video_preset = gr.Dropdown(
+                                choices=[("自動", "auto"), ("速度優先", "fast"), ("品質優先", "quality"),
+                                         ("Turbo オフ・20ステップ", "standard_20step")],
+                                value="auto", label="動画プリセット", elem_id="h3-video-preset", interactive=False,
+                            )
+                            include_audio = gr.Checkbox(value=True, label="音声を含める", elem_id="h3-include-audio")
+                            reuse_conditioning = gr.Checkbox(value=True, label="条件を再利用", elem_id="h3-reuse-conditioning")
+                        video_controls = [video_preset, include_audio, reuse_conditioning]
+                        for component in video_controls:
+                            component.do_not_save_to_config = True
                         settings_summary = gr.HTML(
                             value=initial_settings_summary,
                             elem_id="h3-settings-summary",
@@ -1591,7 +1619,7 @@ def _build_ui():
 
                         with gr.Row(elem_classes=["h3-generate-row"]):
                             generate_button = gr.Button(
-                                "映像＋音声を生成",
+                                "動画を生成",
                                 variant="primary",
                                 size="lg",
                                 interactive=False,
@@ -1669,7 +1697,7 @@ def _build_ui():
                     gr.HTML(
                         """
                         <nav class="h3-mobile-actions" aria-label="MiniMax H3 生成操作">
-                          <button type="button" id="h3-mobile-generate-proxy">映像＋音声を生成</button>
+                          <button type="button" id="h3-mobile-generate-proxy">動画を生成</button>
                           <button type="button" id="h3-mobile-cancel-proxy">停止</button>
                         </nav>
                         """,
@@ -1701,7 +1729,7 @@ def _build_ui():
                         elem_id="h3-progress-announcer",
                     )
                     output_note = gr.HTML(
-                        '<p class="h3-output-note">映像と32kHzステレオ音声は同じ推論から生成され、MP4へ同期保存されます。</p>'
+                        '<p class="h3-output-note">音声を含めると、映像と32 kHzステレオ音声を同期した MP4 を保存します。</p>'
                     )
 
                     with gr.Accordion("ComfyUIで続きを編集", open=True, elem_id="h3-workflow-handoff"):
@@ -1871,6 +1899,9 @@ def _build_ui():
             concurrency_id="h3-runtime-control",
         ).then(_restored_canvas_values, inputs=[aspect, quality], outputs=[width, height], queue=False, show_progress="hidden")
 
+        initialization_event.then(lambda: gr.update(interactive=True), inputs=[], outputs=video_preset, queue=False, show_progress="hidden")
+        mode.change(lambda selected: gr.update(visible=selected != MODE_ORBIT), mode, video_settings, queue=False, show_progress="hidden")
+        video_preset.input(_video_preset_updates, video_preset, [steps, scheduler], queue=False, show_progress="hidden")
         for dimension in (width, height):
             dimension.input(_custom_canvas, inputs=[width, height], outputs=quality, queue=False, show_progress="hidden")
         swap_size.click(lambda w, h: (h, w, _custom_canvas(h, w)), inputs=[width, height], outputs=[width, height, quality], queue=False, show_progress="hidden")
@@ -1882,9 +1913,11 @@ def _build_ui():
         slot_outputs = [mode_slots, aspect, quality, duration, steps, scheduler, orbit_strength, width, height, orbit_duration]
         chrome_inputs = [mode, *summary_inputs, orbit_strength, orbit_installing, generation_busy, control_mode, orbit_duration, orbit_photo, runtime_path, *acceleration_controls]
         chrome_outputs = [keyframe_group, reference_group, mode_help, ref_image_size, settings_summary, orbit_group, normal_presets, orbit_reset, prompt_template_button, prompt, generate_button, generation_gate, output_note, duration, orbit_duration]
-        acceleration_controls[-9].change(
+        long_video = next(item for item in acceleration_controls if item.elem_id == "h3-hybrid-enabled")
+        long_video.input(_long_video_updates, [long_video, steps], [video_preset, steps], queue=False, show_progress="hidden")
+        long_video.change(
             lambda enabled, current_mode: (gr.update(visible=not enabled or current_mode == MODE_ORBIT), gr.update(label="各区間の終了構図" if enabled else "終了フレーム")),
-            inputs=[acceleration_controls[-9], mode], outputs=[settings_summary, last_frame], queue=False, show_progress="hidden",
+            inputs=[long_video, mode], outputs=[settings_summary, last_frame], queue=False, show_progress="hidden",
         )
         # input fires only for a human mode switch. Programmatic history restores
         # write the target slot directly and cannot trigger a stale slot swap.
@@ -1960,21 +1993,21 @@ def _build_ui():
             outputs=preset_outputs,
             queue=False,
             api_name="h3_apply_quick_preset",
-        ).then(_restored_canvas_values, inputs=[aspect, quality], outputs=[width, height], queue=False, show_progress="hidden")
+        ).then(_restored_canvas_values, inputs=[aspect, quality], outputs=[width, height], queue=False, show_progress="hidden").then(lambda: "auto", inputs=[], outputs=video_preset, queue=False, show_progress="hidden")
         recommended_preset_button.click(
             fn=_apply_recommended_preset,
             inputs=[aspect],
             outputs=preset_outputs,
             queue=False,
             api_name="h3_apply_recommended_preset",
-        ).then(_restored_canvas_values, inputs=[aspect, quality], outputs=[width, height], queue=False, show_progress="hidden")
+        ).then(_restored_canvas_values, inputs=[aspect, quality], outputs=[width, height], queue=False, show_progress="hidden").then(lambda: "auto", inputs=[], outputs=video_preset, queue=False, show_progress="hidden")
         final_preset_button.click(
             fn=_apply_final_preset,
             inputs=[aspect],
             outputs=preset_outputs,
             queue=False,
             api_name="h3_apply_final_preset",
-        ).then(_restored_canvas_values, inputs=[aspect, quality], outputs=[width, height], queue=False, show_progress="hidden")
+        ).then(_restored_canvas_values, inputs=[aspect, quality], outputs=[width, height], queue=False, show_progress="hidden").then(lambda: "auto", inputs=[], outputs=video_preset, queue=False, show_progress="hidden")
         for component in [aspect, quality, scheduler, ref_image_size, duration, orbit_duration, steps, orbit_strength, control_mode]:
             component.change(
                 fn=_custom_settings_for_mode_ui,
@@ -2081,6 +2114,7 @@ def _build_ui():
                 progress,
                 *acceleration_controls,
                 *fun_control_controls,
+                *video_controls,
                 mode_slots,
                 orbit_photo,
                 orbit_strength,
@@ -2105,7 +2139,7 @@ def _build_ui():
             _reset_acceleration_updates, inputs=[*turbo_inputs, checkpoint, checkpoint_ref],
             outputs=[*acceleration_controls, steps, scheduler, settings_summary, preset_state],
             queue=False, show_progress="hidden",
-        )
+        ).then(lambda: "auto", inputs=[], outputs=video_preset, queue=False, show_progress="hidden")
 
         generation_inputs = [
                 runtime_path,
@@ -2114,6 +2148,7 @@ def _build_ui():
                 orbit_photo,
                 orbit_strength,
                 orbit_duration,
+                *video_controls,
                 mode,
                 prompt,
                 first_frame,
@@ -2175,4 +2210,11 @@ def _build_ui():
     return [(interface, "H3 Studio", "minimax_h3_studio")]
 
 
+def app_started(_blocks, app):
+    from modules_forge.minimax_h3_api import register_api
+
+    register_api(app)
+
+
 script_callbacks.on_ui_tabs(_build_ui, name="minimax_h3_studio")
+script_callbacks.on_app_started(app_started)

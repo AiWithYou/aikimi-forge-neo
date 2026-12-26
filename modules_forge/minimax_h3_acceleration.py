@@ -1,10 +1,4 @@
-"""Opt-in H3 acceleration policy; no model downloads or GPU imports.
-
-Contracts checked 2026-09-06 against ComfyUI e308cc73 (BlockSparseAttention),
-MATLOWAI's fused-turbo model card and starsFriday's Fast VAE node. These are
-independent experiments, not a promise of faster or equivalent output.
-Native LightVAE encoder/decoder contracts follow ComfyUI PR #17049.
-"""
+"""H3 model selection, attention policy and optional node validation."""
 from __future__ import annotations
 
 import math
@@ -23,7 +17,13 @@ from modules_forge.minimax_h3_clipcache import (
 )
 from modules_forge.minimax_h3_handoff_store import PACK as HANDOFF_PACK
 from modules_forge.minimax_h3_negpip import NEGPIP_NODE, NEGPIP_PACK, H3NegPiP
+from modules_forge.minimax_h3_runtime import ACCELERATOR_PACK, CONDITION_PACK
 
+OFFICIAL_MODELS = {
+    "FL2VA": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    "Ref2VA": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+}
+FP16_VIDEO_VAE = "minimax_h3_video_vae_fp16.safetensors"
 TURBO_MODEL = "minimax_h3_fused_refdelta_r1024_turbo8_mystic07_int8_convrot.safetensors"
 W4A8_MODELS = {
     "FL2VA": "minimax_h3_fl2va_pruned_w4a8_mixed.safetensors",
@@ -45,8 +45,8 @@ SPARSE_SELECTIONS = {"sol": "Sol-Attn (adaptive tau)", "sla": "top-k (SLA)"}
 
 @dataclass(frozen=True)
 class H3Acceleration:
-    model_variant: str = "base"
-    video_vae: str = "fp16"
+    model_variant: str = "hybrid_w4"
+    video_vae: str = "lite_sol"
     decode_mode: str = "standard"
     tile_batch_size: int = 4
     attention: str = "dense"
@@ -66,7 +66,7 @@ class H3Acceleration:
         if self.checkpoint:
             from modules_forge.studio_checkpoints import h3_variant
             return h3_variant(self.checkpoint)
-        return "w4a8" if self.model_variant == "w4a8" else "base"
+        return "w4a8" if self.model_variant in {"w4a8", "hybrid_w4"} else "base"
 
     def validate(self) -> None:
         if not isinstance(self.checkpoint, str) or not isinstance(self.model_path, str):
@@ -77,8 +77,8 @@ class H3Acceleration:
             raise ValueError("長尺設定の形式が不正です。")
         self.hybrid.validate()
         for name, allowed in (
-            ("model_variant", {"base", "fused_turbo", "w4a8"}),
-            ("video_vae", {"fp16", "int8", *LIGHT_VAES}),
+            ("model_variant", {"hybrid_w4", "official_int8", "fused_turbo", "w4a8"}),
+            ("video_vae", {"lite_sol", "fp16", "int8", *LIGHT_VAES}),
             ("decode_mode", {"standard", "fast", "fp16_accumulation"}),
             ("attention", {"dense", "sol", "sla"}),
             ("clip_cache", {"off", "auto", "refresh"}),
@@ -152,15 +152,36 @@ class H3Acceleration:
 
 
     def runtime_packs(self) -> tuple[str, ...]:
-        return (HANDOFF_PACK,) + ((FAST_VAE_PACK,) if self.decode_mode == "fast" else ()) + ((NEGPIP_PACK,) if self.negpip.enabled else ()) + ((CLIP_CACHE_PACK,) if self.clip_cache != "off" else ()) + ((negpip_cache.PACK,) if self.negpip.enabled and self.clip_cache != "off" else ()) + ((hybrid.PACK,) if self.hybrid.enabled else ())
+        return (HANDOFF_PACK, ACCELERATOR_PACK, CONDITION_PACK) + ((FAST_VAE_PACK,) if self.decode_mode == "fast" else ()) + ((NEGPIP_PACK,) if self.negpip.enabled else ()) + ((CLIP_CACHE_PACK,) if self.clip_cache != "off" else ()) + ((negpip_cache.PACK,) if self.negpip.enabled and self.clip_cache != "off" else ()) + ((hybrid.PACK,) if self.hybrid.enabled else ())
+
+    @property
+    def uses_video_profile(self) -> bool:
+        return not self.checkpoint and self.model_variant in {"hybrid_w4", "official_int8"}
+
+    def required_files(self, mode: str) -> tuple[str, ...]:
+        names = (mode, "Qwen3-VL 32B", "Video VAE", "Audio VAE")
+        if self.video_vae in {"lite_sol", "light_int8", "light_fp32"}:
+            names += ("Video Decoder VAE",)
+        if self.video_vae in {"light_int8", "light_fp32"} and mode == "Ref2VA":
+            names += ("Video Encoder VAE",)
+        if self.uses_video_profile:
+            names += ("Ref Turbo" if mode == "Ref2VA" else "FL Turbo",)
+        return names
 
     def model_files(self, base: Mapping) -> dict:
         result = dict(base)
         if self.model_variant == "fused_turbo":
             result["FL2VA"] = result["Ref2VA"] = ("diffusion_models", TURBO_MODEL)
-        elif self.model_variant == "w4a8":
-            for mode, filename in W4A8_MODELS.items():
+        elif self.model_variant in {"w4a8", "official_int8"}:
+            models = W4A8_MODELS if self.model_variant == "w4a8" else OFFICIAL_MODELS
+            for mode, filename in models.items():
                 result[mode] = ("diffusion_models", filename)
+        if not self.uses_video_profile:
+            result.pop("FL Turbo", None)
+            result.pop("Ref Turbo", None)
+        if self.video_vae != "lite_sol":
+            result.pop("Video Decoder VAE", None)
+            result["Video VAE"] = ("vae", FP16_VIDEO_VAE)
         if self.video_vae == "int8":
             result["Video VAE"] = ("vae", INT8_VIDEO_VAE)
         elif self.video_vae == "lynnreal":
@@ -186,21 +207,21 @@ class H3Acceleration:
         return ({FAST_VAE_NODE} if self.decode_mode == "fast" else set()) | ({SPARSE_NODE} if self.attention != "dense" else set()) | ({NEGPIP_NODE} if self.negpip.enabled else set()) | (({negpip_cache.NODE} if self.negpip.enabled else CLIP_CACHE_NODES) if self.clip_cache != "off" else set()) | (hybrid.NODES if self.hybrid.enabled else set())
 
     def apply_workflow(self, workflow: dict, base_files: Mapping, mode: str) -> None:
-        """Patch only selected axes; the default graph stays byte-for-byte equal."""
+        """Resolve the selected files before connecting optional model patches."""
         self.validate()
         self.checkpoint_for_mode(mode)
         model_files = self.model_files(base_files)
         workflow["1"]["inputs"]["unet_name"] = model_files["Ref2VA" if mode == "references" else "FL2VA"][1]
         workflow["3"]["inputs"]["vae_name"] = model_files["Video VAE"][1]
-        if self.video_vae in {"light_int8", "light_fp32"}:
-            if mode == "references":
+        if "Video Decoder VAE" in model_files:
+            if mode == "references" and "Video Encoder VAE" in model_files:
                 workflow["3"]["inputs"]["vae_name"] = model_files["Video Encoder VAE"][1]
             workflow["18"] = {"class_type": "VAELoader", "inputs": {"vae_name": model_files["Video Decoder VAE"][1]}}
             workflow["11"]["inputs"]["vae"] = ["18", 0]
         if self.decode_mode == "fast":
             workflow["11"] = {
                 "class_type": FAST_VAE_NODE,
-                "inputs": {"samples": ["10", 0], "vae": ["3", 0], "tile_batch_size": int(self.tile_batch_size)},
+                "inputs": {**workflow["11"]["inputs"], "tile_batch_size": int(self.tile_batch_size)},
             }
         if self.attention != "dense":
             inputs = {

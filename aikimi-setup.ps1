@@ -22,16 +22,11 @@ function Invoke-SetupCommand {
 
 function Assert-SetupIdle {
     param([string]$RepositoryRoot)
-    $prefixes = @(
-        (Join-Path $RepositoryRoot 'venv\'),
-        (Join-Path $RepositoryRoot 'repositories\minimax-h3\')
-    )
     foreach ($process in Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'") {
         if (-not $process.ExecutablePath) { continue }
-        foreach ($prefix in $prefixes) {
-            if ($process.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-                throw 'Neoまたはモデル処理が起動中です。終了してからセットアップを実行してください。'
-            }
+        $relativePath = [System.IO.Path]::GetRelativePath($RepositoryRoot, $process.ExecutablePath)
+        if ($relativePath -match '^(venv|repositories\\minimax-h3(?:-[0-9a-f]{8})?)\\') {
+            throw 'Neoまたはモデル処理が起動中です。終了してからセットアップを実行してください。'
         }
     }
 }
@@ -95,7 +90,7 @@ function Invoke-AikimiModelSetup {
         Write-Host '2. 通常の起動処理でGPUライブラリと本体の依存関係を準備（画面は起動しません）'
         Write-Host "3. $modelPython $($modelArguments -join ' ')"
         if ($SelectedModel -eq 'anima38') { Write-Host '   BF16版からINT8 ConvRotへ自動変換し、検証します。' }
-        if ($SelectedModel -eq 'h3') { Write-Host '   ComfyUI・専用Python・標準INT8モデルをNeo内に準備します。' }
+        if ($SelectedModel -eq 'h3') { Write-Host '   ComfyUI・専用Python・Hybrid W4A8 など7ファイル（33.80 GB）をNeo内に準備します。' }
         return
     }
 

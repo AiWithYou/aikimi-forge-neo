@@ -227,9 +227,11 @@ def _h3_selected_model_status(runtime) -> bool:
     for mode, engine in (("FL2VA", "h3_fl2va"), ("Ref2VA", "h3_ref2va")):
         try:
             selected = local_assets.selection(engine).get("checkpoint", "")
-            files = model_file_status(runtime, acceleration=H3Acceleration(checkpoint=selected or "", checkpoint_mode=mode))
-            if all(files.get(name) for name in (mode, "Qwen3-VL 32B", "Video VAE", "Audio VAE")):
-                return True
+            for profile in (("hybrid_w4",) if selected else ("hybrid_w4", "official_int8")):
+                option = H3Acceleration(model_variant=profile, checkpoint=selected or "", checkpoint_mode=mode)
+                files = model_file_status(runtime, acceleration=option)
+                if all(files.get(name) for name in option.required_files(mode)):
+                    return True
         except (OSError, ValueError, TypeError):
             continue
     return False
@@ -249,10 +251,12 @@ def _minimax_h3_check(paths: DiagnosticPaths) -> DiagnosticCheck:
             available=False,
         )
     try:
-        from modules_forge.minimax_h3_runtime import installed_runtime_root
+        from modules_forge.minimax_h3_runtime import candidate_runtime_root, installed_runtime_root
 
         runtime = installed_runtime_root(paths.root)
-        ready = _h3_selected_model_status(runtime) if runtime is not None else False
+        if runtime != candidate_runtime_root(paths.root):
+            runtime = None
+        ready = runtime is not None and _h3_selected_model_status(runtime)
     except Exception:
         runtime = None
         ready = False
