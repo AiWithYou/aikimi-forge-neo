@@ -16,6 +16,7 @@ English · [日本語](README.md)
 - **Check your setup and GPU.** Choose entries 1–12 in the setup hub and run `aikimi-setup.bat -Status` to check installation status. **Settings → Diagnostics** shows model counts and disk usage. Open Chibi Aikimi’s details to see which Studio owns the GPU and release idle models.
 - **Choose a workspace.** Use SDXL, Anima 3.8B or Krea2 in the shared Forge interface. Nine dedicated Studios cover image generation and editing (H3 Image with P-H3 Image or MiniMax-H3-Image, MOSS Image, Ming Image, Qwen Image 2.1 and FLUX 3), video (MiniMax H3), speech (Irodori TTS), music (YuE2 Music) and evaluation (Clef).
 - **Control generation and finishing.** Features from Forge Neo (`6d5aa3bc`) include transparent Anima output with a four-channel RGBA VAE, layout transfer from JSON Builder to MOSS Image, and step-wise LoRA strength. SolAttn, DeGrid, Spectrum, model-specific SLG, new X/Y/Z plot axes and the preset options `--disable-preset` and `--sort-preset` are also available. [Controls and supported configurations](docs/upstream-sync.md)
+- **Use the lighter MiniMax H3 video stack and REST API.** The default `hybrid_w4` profile totals **33.80 GB** across 7 files (Hybrid W4A8 transformer, Vision-capable Qwen3-VL W4A8 text encoder, Lite INT8 input VAE + Sol INT8 output VAE, and mode-specific 8-step Turbo LoRAs), with conditioning reuse and optional silent MP4 output. An authenticated [video REST API](extensions-builtin/minimax-h3-studio/README.md#動画rest-api) (`/sdapi/v1/h3-video/`) is also available for scripts and AI agents.
 
 ## Setup
 
@@ -66,6 +67,27 @@ Open the setup hub and choose a number from the table. Model weights are downloa
 | 12 | [Ming Image 0.2 Studio](docs/ming-image.md) | Generate RGBA designs and edit with up to eight reference images. Use `vram24g_hq` for 24 GB GPUs and `vram16g_hq` for 16 GB GPUs | [`aikimi-ming-image-setup.bat --profile vram24g_hq`](aikimi-ming-image-setup.bat) |
 
 To prepare P-H3, open **H3 Image → P-H3 Image → 準備を開く**, then select **環境とモデルを準備** in the WebUI. Its four standard model files total approximately 29.8 GB. The model and its outputs are subject to territorial restrictions; review the terms before publishing on social media. See the [guide and license conditions](extensions-builtin/minimax-h3-studio/P_H3_IMAGE_GUIDE.md).
+
+### Using MiniMax H3 video in Aikimi Forge Neo
+
+The **H3 Studio** tab and the [video REST API](extensions-builtin/minimax-h3-studio/README.md#動画rest-api) (`/sdapi/v1/h3-video/`) generate video from text (`t2v`), a start image (`i2v`), start and end keyframes (`flf2v`), or 1–9 reference images (`ref2v`).
+
+1. Install the runtime and weights with option 3 in `.\aikimi-setup.bat`, or in the WebUI under **H3 Studio → 実行環境とモデル → 環境とモデルを準備** (allow at least 15 GiB for the runtime and 33.80 GB for the weights).
+2. Open **H3 Studio** and start from the default **864×480, 73 frames (24 fps, ~3.04 s)** with the **auto** preset.
+3. Keep conditioning reuse enabled when iterating seeds on the same prompt and images, and turn off **音声を含める** (or set `include_audio: false` in the API) for silent MP4 output.
+
+| Component | Default profile (`hybrid_w4`) | Size |
+|---|---|---:|
+| Diffusion model (DiT) | Hybrid W4A8 (boundary 25, shared FL2VA / Ref2VA) | 12.54 GB |
+| Text encoder | Qwen3-VL 32B W4A8 g16 (Vision layers preserved) | 16.48 GB |
+| Video VAE | LightVAE Lite INT8 (encode) + Sol VAE INT8 (decode) | 1.04 GB + 1.99 GB |
+| Audio VAE | Audio VAE FP32 | 0.61 GB |
+| 8-step Turbo LoRAs | FL Turbo v1.2 (`t2v`/`i2v`/`flf2v`) + Ref Turbo Fusion r32 (`ref2v`) | 0.34 GB + 0.82 GB |
+| **Total** | **7 files (ComfyUI `9d14e332`, comfy-kitchen `0.2.45`)** | **33.80 GB** |
+
+- The `auto` preset evaluates all 8 steps (`quality`) for `flf2v` keyframes and uses `fast` (5–6 actual evaluations) for other modes.
+- To add the official mode-specific INT8 transformers as an optional profile, run `python tools/setup_minimax_h3.py --model-profile official_int8`. See the [acceleration and model guide (Japanese)](docs/minimax-h3-acceleration.md).
+- Model weights and outputs are governed by the [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) (the EU, UK, US, and South Korea are excluded). [Sol-H3-VAE](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) uses Apache-2.0 for code and MiniMax H3 terms for weights.
 
 ### MiniMax-H3-Image reference editing samples
 
@@ -256,6 +278,8 @@ After any required updates, launch `aikimi-launch.bat`. Core dependencies are pr
 If you installed Clef in a development build before v3.6.0, close the WebUI and run `.\aikimi-clef-setup.bat --runtime-only` to update its dedicated runtime. Existing quantized weights can be reused.
 
 If you installed MOSS Image in v4.9.0, run setup once with your current precision settings to refresh file verification. For the default INT8 configuration, run `.\aikimi-moss-image-setup.bat`. Matching downloaded weights are verified and reused. See [precision options](docs/moss-image.md#導入) for BF16 or W4A8 installations.
+
+When updating an existing MiniMax H3 installation (including the runtime shared with H3 Image), close the WebUI and run option 3 in `.\aikimi-setup.bat`, or run setup from **H3 Studio → 実行環境とモデル → 環境とモデルを準備**. This installs the updated runtime (`repositories/minimax-h3-9d14e332/ComfyUI`) and the 33.80 GB default model set while verifying and reusing matching files such as the audio VAE.
 
 ## Troubleshooting
 

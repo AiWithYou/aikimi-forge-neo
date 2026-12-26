@@ -16,6 +16,7 @@
 - **導入状態と GPU を確認する**　セットアップハブの1〜12番から使いたいモデルを選べます。`aikimi-setup.bat -Status` は導入状態、**Settings → Diagnostics** はモデル件数と容量を表示します。ちびあいきみの詳細では GPU を使用中の Studio を確認し、待機中のモデルを解放できます。
 - **用途に合う画面を選ぶ**　Forge 共通画面は SDXL、Anima 3.8B、Krea2 に対応します。専用 Studio は画像用の H3 Image（P-H3 Image／MiniMax-H3-Image）、MOSS Image、Ming Image、Qwen Image 2.1、FLUX 3 と、動画用の MiniMax H3、読み上げ用の Irodori TTS、作曲用の YuE2 Music、評価・仕分け用の Clef の9種類です。
 - **生成と仕上げを調整する**　本家 Forge Neo（`6d5aa3bc`）から、Anima の4チャンネル RGBA VAE による透過画像生成、JSON Builder から MOSS Image への転送、LoRA 強度のステップ別制御を取り込みました。SolAttn、DeGrid、Spectrum、対応モデル限定の SLG、X/Y/Z plot の追加軸、プリセットの表示・並べ替え（`--disable-preset`／`--sort-preset`）も使えます。[各機能の操作と対応条件](docs/upstream-sync.md)
+- **軽量化した MiniMax H3 動画と REST API を使う**　標準プロファイル（`hybrid_w4`）を7ファイル合計 **33.80 GB**（Hybrid W4A8 本体、Vision 対応 Qwen3-VL W4A8、Lite 入力 VAE＋Sol 出力 VAE、モード別8ステップ Turbo）へ刷新し、条件再利用キャッシュと無音書き出しに対応しました。AI や外部ツールから呼び出せる認証付きの [動画 REST API](extensions-builtin/minimax-h3-studio/README.md#動画rest-api)（`/sdapi/v1/h3-video/`）も利用できます。
 
 ## セットアップ方法
 
@@ -70,6 +71,27 @@ cd aikimi-forge-neo
 | 12 | [Ming Image 0.2 Studio](docs/ming-image.md) | 透過PNGの生成と最大8枚の参照画像を使った編集。VRAM 24 GBは `vram24g_hq`、16 GBは `vram16g_hq` を使用 | [`aikimi-ming-image-setup.bat --profile vram24g_hq`](aikimi-ming-image-setup.bat) |
 
 P-H3の初回セットアップは、WebUIの **H3 Image → P-H3 Image → 準備を開く → 環境とモデルを準備** から行います。標準モデル4ファイルの合計サイズは約29.8 GBです。モデルおよび生成物には地域制限が適用されるため、SNSへ公開する前に利用条件を確認してください。[使い方と利用条件](extensions-builtin/minimax-h3-studio/P_H3_IMAGE_GUIDE.md)
+
+### MiniMax H3 動画を Aikimi Forge Neo で使う
+
+Aikimi Forge Neo の **H3 Studio** タブと [動画 REST API](extensions-builtin/minimax-h3-studio/README.md#動画rest-api)（`/sdapi/v1/h3-video/`）で、テキスト（T2V）、開始画像（I2V）、開始・終了の2枚（FLF2V）、1〜9枚の参照画像（Ref2V）から動画を生成できます。
+
+1. セットアップハブ（`.\aikimi-setup.bat`）の3番、または WebUI の **H3 Studio → 実行環境とモデル → 環境とモデルを準備** を実行します（空き容量の目安：実行環境 15 GiB 以上、モデル 33.80 GB）。
+2. **H3 Studio** を開き、既定の **864×480・73フレーム（24 fps・約3.04秒）**、プリセット **自動（`auto`）** から試します。
+3. 同じプロンプトと画像で Seed を変えて試すときは **条件を再利用** をオンにします。音声トラックが不要な場合は **音声を含める** をオフにします。
+
+| 部品 | 標準構成（`hybrid_w4`） | サイズ |
+|---|---|---:|
+| 動画本体（DiT） | Hybrid W4A8（境界25・FL2VA／Ref2VA 兼用） | 12.54 GB |
+| テキストエンコーダー | Qwen3-VL 32B W4A8 g16（Vision 層保持） | 16.48 GB |
+| 映像 VAE | LightVAE Lite INT8（入力）＋ Sol VAE INT8（出力） | 1.04 GB ＋ 1.99 GB |
+| 音声 VAE | Audio VAE FP32 | 0.61 GB |
+| 8ステップ Turbo LoRA | FL Turbo v1.2（T2V／I2V／FLF2V）＋ Ref Turbo Fusion r32（Ref2V） | 0.34 GB ＋ 0.82 GB |
+| **合計** | **7ファイル（ComfyUI `9d14e332`・comfy-kitchen `0.2.45`）** | **33.80 GB** |
+
+- `auto` プリセットは、開始・終了の2枚を指定する `flf2v` では全8ステップ評価（`quality`）、それ以外は変化の小さい区間を省略する `fast`（実評価5〜6回）を自動で選びます。
+- 始終点の忠実度や複数参照で公式のモード別 INT8 本体を使いたい場合は、`python tools/setup_minimax_h3.py --model-profile official_int8` で追加できます。[高速化とモデル構成の詳細](docs/minimax-h3-acceleration.md)
+- モデルと生成物には [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) が適用されます（EU・英国・米国・韓国は対象地域から除外）。[Sol-H3-VAE](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) はコードが Apache-2.0、重みが MiniMax H3 の条件です。
 
 ### MiniMax-H3-Image の参照編集作例
 
@@ -264,6 +286,8 @@ git pull --ff-only origin neo
 v3.6.0より前の開発版でClefを導入した場合は、WebUIを終了して`.\aikimi-clef-setup.bat --runtime-only`を実行し、専用環境を更新してください。取得済みの量子化モデルをそのまま使えます。
 
 v4.9.0でMOSS Imageを導入した場合は、使用中の保存形式を指定してセットアップを一度実行し、ファイルの検証情報を更新してください。既定のINT8構成は`.\aikimi-moss-image-setup.bat`です。取得済みの同じ重みは検証して再利用します。BF16やW4A8を使用している場合は、[保存形式の指定方法](docs/moss-image.md#導入)を参照してください。
+
+既存の MiniMax H3 環境（H3 Image との共有環境を含む）から今回の動画構成へ更新する場合は、WebUI を終了して `.\aikimi-setup.bat` の3番、または **H3 Studio → 実行環境とモデル → 環境とモデルを準備** を実行してください。新しい専用環境（`repositories/minimax-h3-9d14e332/ComfyUI`）と標準モデル（33.80 GB）を準備し、音声 VAE など一致する既存ファイルは検証して再利用します。
 
 <a id="troubleshooting"></a>
 
