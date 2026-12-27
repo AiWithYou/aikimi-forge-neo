@@ -95,6 +95,7 @@ class JobInput(BaseModel):
     prompt: str = Field(min_length=1, max_length=20_000)
     preset: Literal["auto", "fast", "quality"] = "auto"
     model_profile: Literal["hybrid_w4", "official_int8"] = "hybrid_w4"
+    runtime_profile: Literal["auto", "fast", "low_commit", "low_ram", "ram"] = "auto"
     width: int = Field(default=864, ge=256, le=2048, multiple_of=32)
     height: int = Field(default=480, ge=256, le=2048, multiple_of=32)
     frames: int = Field(default=73, ge=73, le=362)
@@ -136,7 +137,10 @@ class JobInput(BaseModel):
 
         request = bridge.H3Request(
             mode=MODES[self.mode], prompt=prompt, preset=self.preset,
-            acceleration=H3Acceleration(model_variant=self.model_profile),
+            acceleration=H3Acceleration(
+                model_variant=self.model_profile,
+                clip_cache="auto" if self.runtime_profile == bridge.RUNTIME_PROFILE_RAM else "off",
+            ),
             quality=f"custom:{self.width}x{self.height}", duration_seconds=min(self.frames / bridge.H3_FPS, 15),
             seed=self.seed, include_audio=self.include_audio, reuse_conditioning=self.reuse_conditioning,
             first_frame=save(self.start_image, "start"), last_frame=save(self.end_image, "end"),
@@ -174,9 +178,10 @@ def installed_profiles(root):
     if root is None or root != candidate_runtime_root():
         return []
     try:
-        require_managed_revision(root)
-        require_accelerator(root)
-        install_conditioning(root, verify_only=True)
+        if bridge._live_metadata(root) is None:
+            require_managed_revision(root)
+            require_accelerator(root)
+            install_conditioning(root, verify_only=True)
         directory = model_root(root)
         manifest = runtime_manifest()
 
@@ -197,9 +202,10 @@ def capabilities():
     profiles = installed_profiles(installed_runtime_root())
     return {
         "ready": bool(profiles) and not gpu_fault.STATE.blocked(), "model_profiles": profiles,
+        "runtime_profiles": [bridge.RUNTIME_PROFILE_AUTO, *sorted(bridge.RUNTIME_PROFILES)],
         "modes": list(MODES), "presets": ["auto", "fast", "quality"],
         "defaults": {"width": 864, "height": 480, "frames": 73, "fps": bridge.H3_FPS, "seed": -1,
-                     "model_profile": "hybrid_w4", "preset": "auto", "include_audio": True,
+                     "model_profile": "hybrid_w4", "runtime_profile": "auto", "preset": "auto", "include_audio": True,
                      "reuse_conditioning": True, "auto_tag_references": True},
         "constraints": {"min_dimension": 256, "max_dimension": 2048, "dimension_multiple": 32,
                         "min_frames": 73, "max_frames": 362, "frame_step": 17, "max_reference_images": 9,
@@ -234,7 +240,8 @@ class Service:
         ownership.engine = "h3"
         try:
             try:
-                request = JobInput.model_validate_json(body).prepare(Path(directory.name))
+                options = JobInput.model_validate_json(body)
+                request = options.prepare(Path(directory.name))
             except (ValueError, bridge.H3BridgeError) as exc:
                 raise HTTPException(422, detail="動画の設定、画像データ、参照タグを確認してください。") from exc
             root = installed_runtime_root()
@@ -249,7 +256,9 @@ class Service:
                     self.logs = Path(data_path) / "logs" / "minimax_h3"
                 identifier = str(uuid.uuid4())
                 job = dict(id=identifier, status="running", stage="queued", current=0, total=100, error=None, metadata={})
-                worker = threading.Thread(target=self._generate, args=(job, request, root, ownership, directory), daemon=True)
+                worker = threading.Thread(
+                    target=self._generate, args=(job, request, root, ownership, directory, options.runtime_profile), daemon=True,
+                )
                 worker.start()
                 self.active = identifier
                 self.jobs[identifier] = job
@@ -265,16 +274,17 @@ class Service:
                 ownership.release()
             raise
 
-    def _generate(self, job, request, root, ownership, directory):
+    def _generate(self, job, request, root, ownership, directory, runtime_profile=bridge.RUNTIME_PROFILE_AUTO):
         identifier = job["id"]
         started = time.monotonic()
         result = {}
         try:
             device_peak = None
             with directory, device_meter() as sample:
+                runtime_profile = bridge.select_runtime_profile(request, root, runtime_profile)
                 for event in bridge.run_generation(
                     request, root, bridge.H3_SERVER_URL, self.logs, self.outputs,
-                    ownership=ownership, submission_id=identifier, capture_handoff=False,
+                    runtime_profile=runtime_profile, ownership=ownership, submission_id=identifier, capture_handoff=False,
                 ):
                     if event["stage"] in {"running", "complete"}:
                         used = sample()
@@ -292,6 +302,7 @@ class Service:
             metadata = {
                 "width": width, "height": height, "frames": request.frame_count, "fps": bridge.H3_FPS,
                 "seed": result["seed"], "preset": request.resolved_preset, "model_profile": request.acceleration.model_variant,
+                "runtime_profile": runtime_profile,
                 "include_audio": request.include_audio, "conditioning_cache_hit": result["conditioning_cache_hit"],
                 "elapsed_seconds": round(time.monotonic() - started, 3), "peak_vram_gib": result["peak_vram_gib"],
                 "device_peak_vram_gib": device_peak,

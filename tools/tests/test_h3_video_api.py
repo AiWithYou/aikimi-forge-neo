@@ -58,6 +58,8 @@ def test_capabilities_and_unknown_job(server):
     body = result.json()
     assert body["ready"] and body["model_profiles"] == ["hybrid_w4", "official_int8"]
     assert body["defaults"]["frames"] == 73 and body["defaults"]["fps"] == 24
+    assert body["defaults"]["runtime_profile"] == "auto"
+    assert set(body["runtime_profiles"]) == {"auto", *bridge.RUNTIME_PROFILES}
     assert set(body["modes"]) == {"t2v", "i2v", "flf2v", "ref2v"}
     assert set(body["presets"]) == {"auto", "fast", "quality"}
     assert body["constraints"]["max_reference_images"] == 9
@@ -68,6 +70,7 @@ def test_capabilities_and_unknown_job(server):
 
 @pytest.mark.parametrize("patch", [
     {"prompt": "  "}, {"mode": "other"}, {"preset": "turbo"}, {"width": 511}, {"height": True},
+    {"runtime_profile": "--cpu"}, {"runtime_profile": None}, {"runtime_profile": 2},
     {"frames": 72}, {"frames": 379}, {"seed": -2}, {"seed": 2**63}, {"include_audio": "false"},
     {"reuse_conditioning": 1}, {"auto_tag_references": 0}, {"model_profile": "../../checkpoints"},
     {"path": "private"}, {"start_image": encoded()}, {"mode": "i2v"}, {"mode": "flf2v", "start_image": encoded()},
@@ -150,7 +153,29 @@ def test_device_peak_is_optional_and_does_not_guess_the_gpu(monkeypatch, nvml_dr
         nvml_driver.nvmlDeviceGetHandleByIndex_v2.assert_not_called()
 
 
+@pytest.mark.parametrize(("profile", "commit", "expected"), [
+    (None, 30.0, "low_commit"), ("auto", 80.0, "fast"), ("auto", None, "fast"),
+    ("fast", 30.0, "fast"), ("low_commit", 80.0, "low_commit"), ("low_ram", 80.0, "low_ram"), ("ram", 80.0, "ram"),
+])
+def test_api_selects_or_forwards_runtime_profile(server, monkeypatch, profile, commit, expected):
+    client, _ = server
+    client.auth = AUTH
+    monkeypatch.setattr(bridge, "_local_commit_free_gib", lambda: commit)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(total=64 * 1024**3))
+    generate = Mock(side_effect=bridge.H3GenerationCancelled("done"))
+    monkeypatch.setattr(bridge, "run_generation", generate)
+    payload = {"mode": "t2v", "prompt": "waves"}
+    if profile is not None:
+        payload["runtime_profile"] = profile
+    response = client.post(BASE + "/jobs", json=payload)
+    assert response.status_code == 202
+    assert wait_for_result(client, response.json()["id"])["status"] == "cancelled"
+    assert generate.call_args.kwargs["runtime_profile"] == expected
+    assert generate.call_args.args[0].acceleration.clip_cache == ("auto" if expected == "ram" else "off")
+
+
 def test_lifecycle_busy_auto_tags_and_authenticated_mp4(server, monkeypatch, nvml_driver):
+    monkeypatch.setattr(bridge, "_local_commit_free_gib", lambda: None)
     client, service = server
     client.auth = AUTH
     seen = []
@@ -192,7 +217,7 @@ def test_lifecycle_busy_auto_tags_and_authenticated_mp4(server, monkeypatch, nvm
     meta = result["metadata"]
     assert meta["elapsed_seconds"] >= 0
     assert meta == {"width": 512, "height": 768, "frames": 73, "fps": 24, "seed": 42,
-                    "preset": "fast", "model_profile": "hybrid_w4", "include_audio": True,
+                    "preset": "fast", "model_profile": "hybrid_w4", "runtime_profile": "fast", "include_audio": True,
                     "conditioning_cache_hit": True, "elapsed_seconds": meta["elapsed_seconds"],
                     "peak_vram_gib": 13.5, "device_peak_vram_gib": 21.625, "output_filename": "generated.mp4",
                     "video_url": f"{BASE}/jobs/{identifier}/video"}
