@@ -30,6 +30,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tools/requirements-qwen-image21.txt
       - name: Update pip to the audited patch release
         run: python -m pip install --disable-pip-version-check pip==26.2.1
       - name: Resolve and audit the separate Qwen requirements
@@ -51,6 +53,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tools/requirements-clef.txt
       - name: Update pip to the audited patch release
         run: python -m pip install --disable-pip-version-check pip==26.2.1
       - name: Resolve and audit the isolated Clef runtime
@@ -72,6 +76,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tools/requirements-flux3-klein.lock
       - name: Update pip to the audited patch release
         run: python -m pip install --disable-pip-version-check pip==26.2.1
       - name: Audit every isolated FLUX 3 dependency pin
@@ -92,6 +98,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tools/requirements-moss-image.lock
       - name: Update pip to the audited patch release
         run: python -m pip install --disable-pip-version-check pip==26.2.1
       - name: Audit every isolated MOSS Image dependency pin
@@ -112,6 +120,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tools/requirements-ming-image.lock
       - name: Update pip to the audited patch release
         run: python -m pip install --disable-pip-version-check pip==26.2.1
       - name: Audit every isolated Ming Image dependency pin
@@ -131,6 +141,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tools/requirements-minimax-h3.lock
       - name: Update pip to the audited patch release
         run: python -m pip install --disable-pip-version-check pip==26.2.1
       - name: Audit every isolated H3 dependency pin
@@ -175,7 +187,16 @@ jobs:
             echo "Gitleaks failed to detect the synthetic control" >&2
             exit 1
           fi
+      - name: Scan the pull request commit range
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git merge-base --is-ancestor "$BASE_SHA" HEAD
+          gitleaks git --redact --no-banner --verbose --log-opts="${BASE_SHA}..HEAD" .
       - name: Scan every branch and the full Git history
+        if: github.event_name != 'pull_request'
         run: gitleaks git --redact --no-banner --verbose .
 
   pip-audit:
@@ -188,6 +209,10 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            tools/requirements-forge-audit.txt
+            requirements.txt
       - name: Update pip to the audited patch release
         run: python -m pip install --disable-pip-version-check pip==26.2.1
       - name: Audit fully pinned runtime dependencies
@@ -221,6 +246,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: ${{ matrix.inputs }}
       - name: Update pip to the audited patch release
         run: python -m pip install --disable-pip-version-check pip==26.2.1
       - name: Resolve and audit the toolchain
