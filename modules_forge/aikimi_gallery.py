@@ -3,12 +3,16 @@
 import heapq
 import io
 import json
+import ntpath
 import os
 import re
+import stat
 import threading
 import uuid
 import zlib
-from functools import lru_cache
+from collections import deque
+from functools import lru_cache, partial
+from itertools import islice
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -27,6 +31,7 @@ from modules_forge.workspace_store import (
 MAX_SCAN_ENTRIES = 8192
 MAX_THUMBNAIL_PIXELS = 40_000_000
 _THUMBNAIL_SLOTS = threading.BoundedSemaphore(2)
+_SHARED_SIDECARS = ("project.json", "request.json", "parameters.json", "studio-result.json", "result.json")
 
 MEDIA = {
     suffix: kind
@@ -222,10 +227,31 @@ def _sidecar_fields(path, identity):
     return fields
 
 
+def _sidecar_lookup(parent, entries, remaining):
+    # Names are a negative filter only. Every read still goes through managed_path.
+    names = {entry.name.casefold() for entry in islice(entries, remaining) if entry.name.lower().endswith(".json")}
+    if len(entries) <= remaining:
+        return lambda name: name.casefold() in names
+
+    # The directory was cut short. Probe unseen names, reusing the common
+    # results across files in this directory for the duration of this scan.
+    @lru_cache(maxsize=8)
+    def present(name):
+        return name.casefold() in names or (parent / name).is_file(follow_symlinks=False)
+
+    return present
+
+
+def _thumbnail_identity(info):
+    return info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino
+
+
 @lru_cache(maxsize=96)
 def _thumbnail(path, identity):
     # Limit concurrent decodes even when a client requests an entire page at once.
     with _THUMBNAIL_SLOTS, open_regular(path) as stream:
+        if _thumbnail_identity(os.fstat(stream.fileno())) != identity:
+            raise ValueError("ファイルが変更されました。")
         try:
             with Image.open(stream, formats=("PNG", "JPEG", "WEBP")) as source:
                 if source.width * source.height > MAX_THUMBNAIL_PIXELS:
@@ -250,12 +276,18 @@ class Gallery:
             raise ValueError("作品が見つかりません。")
         return path
 
-    def thumbnail(self, identifier):
+    def prepare_thumbnail(self, identifier):
+        """Check read access before allowing a cached response or decoding pixels."""
         path = self.media_path(identifier)
         if MEDIA[path.suffix.lower()] != "image":
             raise ValueError("画像を選択してください。")
-        info = path.stat()
-        return _thumbnail(path, (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino))
+        with open_regular(path) as stream:
+            info = os.fstat(stream.fileno())
+        return info, partial(_thumbnail, path, _thumbnail_identity(info))
+
+    def thumbnail(self, identifier):
+        _, render = self.prepare_thumbnail(identifier)
+        return render()
 
     @property
     def favorites_path(self):
@@ -295,17 +327,13 @@ class Gallery:
                     destination.rename(path)
                     raise
 
-    def _metadata(self, path, info):
+    def _metadata(self, path, info, has_sidecar):
         fields = {}
-        for sidecar in (
-            path.parent / "project.json",
-            path.parent / "request.json",
-            path.parent / "parameters.json",
-            path.parent / "studio-result.json",
-            path.parent / "result.json",
-            path.with_suffix(".json"),
-        ):
+        for name in (*_SHARED_SIDECARS, path.stem + ".json"):
             try:
+                if not has_sidecar(name):
+                    continue
+                sidecar = path.parent / name
                 safe = managed_path(self.root, sidecar.relative_to(self.root).as_posix())
                 info_json = safe.stat()
                 fields.update(_sidecar_fields(safe, (info_json.st_mtime_ns, info_json.st_ctime_ns, info_json.st_size, info_json.st_ino)))
@@ -327,17 +355,31 @@ class Gallery:
         while directories:
             try:
                 parent = managed_path(self.root, directories.pop())
+                relative_parent = parent.relative_to(self.root)
                 with os.scandir(parent) as entries:
-                    for entry in entries:
-                        if remaining == 0:
-                            yield None
-                            return
-                        remaining -= 1
-                        path = parent / entry.name
+                    batch = deque(islice(entries, remaining + 1))
+                # Collect sibling names before searching any media, regardless of directory order.
+                has_sidecar = _sidecar_lookup(parent, batch, remaining)
+                while batch:
+                    if remaining == 0:
+                        yield None
+                        return
+                    remaining -= 1
+                    entry = batch.popleft()
+                    relative = relative_parent / entry.name
+                    try:
                         if entry.is_dir(follow_symlinks=False):
-                            directories.append(path.relative_to(self.root).as_posix())
-                        elif _is_gallery_result(path.relative_to(self.root)):
-                            yield path
+                            directories.append(relative.as_posix())
+                            continue
+                        if not _is_gallery_result(relative):
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    attributes = getattr(info, "st_file_attributes", 0)
+                    if not stat.S_ISREG(info.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        continue
+                    yield relative, info, has_sidecar
             except (OSError, ValueError):
                 continue
 
@@ -358,37 +400,37 @@ class Gallery:
 
         def matches():
             nonlocal total, truncated
-            for path in self._scan():
-                if path is None:
+            for candidate in self._scan():
+                if candidate is None:
                     truncated = True
                     break
-                relative = path.relative_to(self.root)
+                relative, info, has_sidecar = candidate
                 identifier = relative.as_posix()
-                kind = MEDIA[path.suffix.lower()]
+                name = relative.name
+                if len(identifier) > 2048 or "\\" in name or ":" in name or ntpath.isreserved(name):
+                    continue
+                kind = MEDIA[relative.suffix.lower()]
                 owner = STUDIOS.get(relative.parts[1], "forge")
                 if "/".join(relative.parts[1:3]) in H3_IMAGE_OUTPUTS:
                     owner = "minimax_h3_image"
                 if (studio and studio != owner) or (media and media != kind) or (favorites and identifier not in starred):
                     continue
-                try:
-                    info = self.media_path(identifier).stat()
-                    if keyword and keyword not in path.name.casefold():
-                        fields = self._metadata(path, info)
-                        if keyword not in " ".join((path.name, *fields.values())).casefold():
-                            continue
-                except (OSError, ValueError):
-                    continue
+                if keyword and keyword not in name.casefold():
+                    fields = self._metadata(self.root / relative, info, has_sidecar)
+                    if keyword not in " ".join((name, *fields.values())).casefold():
+                        continue
                 total += 1
-                yield info.st_mtime_ns, identifier, kind, owner
+                yield info.st_mtime_ns, identifier, kind, owner, has_sidecar
 
         select = heapq.nlargest if order == "newest" else heapq.nsmallest
         candidates = select(min(offset + limit, MAX_SCAN_ENTRIES), matches())
         page = []
-        for _, identifier, kind, owner in candidates[offset:]:
+        for _, identifier, kind, owner, has_sidecar in candidates[offset:]:
             try:
+                # Revalidate the entire path in case it changed after scandir.
                 path = self.media_path(identifier)
                 info = path.stat()
-                fields = self._metadata(path, info)
+                fields = self._metadata(path, info, has_sidecar)
             except (OSError, ValueError):
                 continue
             subtab = None

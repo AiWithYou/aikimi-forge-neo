@@ -30,6 +30,178 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(file.exists())
         self.assertEqual(gallery.list_items()["total"], 0)
 
+    def test_gallery_validates_only_page_files_and_existing_sidecars(self):
+        from unittest.mock import patch
+
+        from modules_forge import aikimi_gallery
+
+        folder = self.root / "outputs"
+        folder.mkdir()
+        for index in range(12):
+            (folder / f"clip-{index}.wav").touch()
+        gallery = aikimi_gallery.Gallery(self.root)
+        with patch.object(aikimi_gallery, "managed_path", wraps=aikimi_gallery.managed_path) as validate:
+            def checked_files():
+                return [call.args[1] for call in validate.call_args_list if call.args[1].startswith("outputs/")]
+
+            page = gallery.list_items(offset=3, limit=2)
+            self.assertEqual(page["total"], 12)
+            self.assertEqual(len(page["items"]), 2)
+            self.assertCountEqual(checked_files(), [item["id"] for item in page["items"]])
+            validate.reset_mock()
+            self.assertEqual(gallery.list_items(query="ocean")["total"], 0)
+            self.assertEqual(checked_files(), [])
+
+            (folder / "clip-3.json").write_text('{"prompt":"ocean"}')
+            validate.reset_mock()
+            (item,) = gallery.list_items(query="ocean")["items"]
+            self.assertEqual(item["id"], "outputs/clip-3.wav")
+            self.assertEqual(set(checked_files()), {"outputs/clip-3.wav", "outputs/clip-3.json"})
+
+    def test_gallery_finds_metadata_past_the_directory_scan_limit(self):
+        import os
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        from modules_forge import aikimi_gallery
+
+        folder = self.root / "outputs"
+        folder.mkdir()
+        (folder / "clip.wav").touch()
+        (folder / "result.json").write_text('{"prompt":"ocean"}')
+        with os.scandir(folder) as entries:
+            ordered = sorted(entries, key=lambda entry: entry.name)
+        with (
+            patch.object(aikimi_gallery, "MAX_SCAN_ENTRIES", 1),
+            patch.object(os, "scandir", return_value=nullcontext(iter(ordered))),
+        ):
+            result = aikimi_gallery.Gallery(self.root).list_items(query="ocean")
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["items"][0]["metadata"]["prompt"], "ocean")
+
+    def test_gallery_rechecks_page_after_directory_becomes_a_link(self):
+        from unittest.mock import patch
+
+        from modules_forge.aikimi_gallery import Gallery
+
+        folder = self.root / "outputs" / "album"
+        folder.mkdir(parents=True)
+        (folder / "clip.wav").touch()
+        other = self.root / "other"
+        gallery = Gallery(self.root)
+        scan = gallery._scan
+
+        def replace_after_scan():
+            yield from scan()
+            folder.rename(other)
+            self._link_directory(other, folder)
+
+        with patch.object(gallery, "_scan", replace_after_scan):
+            self.assertEqual(gallery.list_items()["items"], [])
+
+    def test_gallery_rejects_symlinks_and_windows_reparse_files_before_search(self):
+        import stat
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from modules_forge import aikimi_gallery
+
+        folder = self.root / "outputs"
+        folder.mkdir()
+        entries = []
+        for name, mode, attributes in (("link.png", stat.S_IFLNK, 0), ("reparse.png", stat.S_IFREG, 0x400)):
+            (folder / name).touch()
+            entry = Mock()
+            entry.name = name
+            entry.is_dir.return_value = False
+            entry.stat.return_value = SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+            entries.append(entry)
+        gallery = aikimi_gallery.Gallery(self.root)
+        with (
+            patch.object(aikimi_gallery.os, "scandir", side_effect=[nullcontext(iter(entries)), FileNotFoundError()]),
+            patch.object(gallery, "_metadata", side_effect=AssertionError("unsafe metadata read")),
+        ):
+            self.assertEqual(gallery.list_items(query="secret")["total"], 0)
+        for entry in entries:
+            entry.stat.assert_called_once_with(follow_symlinks=False)
+
+    def test_thumbnail_revalidates_without_decoding_and_requires_access(self):
+        from unittest.mock import patch
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from modules.aikimi_workspace_api import register_workspace_routes
+
+        key = "outputs/image.png"
+        path = self.root / key
+        path.parent.mkdir()
+        Image.new("RGB", (32, 32)).save(path)
+        app = FastAPI()
+        app.auth = True
+        app.tokens = {"test-session": "operator"}
+        app.cookie_id = "workspace"
+        with patch("modules.paths_internal.data_path", str(self.root)):
+            register_workspace_routes(app)
+        policy = "private, max-age=60, must-revalidate"
+        with TestClient(app) as client:
+            def thumbnail(validator="", identifier=key):
+                return client.get(
+                    "/aikimi/api/v1/gallery/thumbnail",
+                    params={"id": identifier},
+                    headers={"If-None-Match": validator} if validator else {},
+                )
+
+            client.cookies.set("access-token-workspace", "test-session")
+            first = thumbnail()
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.headers["cache-control"], policy)
+            self.assertEqual(first.headers["vary"], "Cookie, Authorization")
+            etag = first.headers["etag"]
+            self.assertRegex(etag, r'^"[^"]+"$')
+            with patch("modules_forge.aikimi_gallery._thumbnail", side_effect=AssertionError("rendered again")):
+                for validator in (etag, f'"old", W/{etag}', "*"):
+                    cached = thumbnail(validator)
+                    self.assertEqual(cached.status_code, 304)
+                    self.assertEqual(cached.content, b"")
+                    self.assertEqual(cached.headers["etag"], etag)
+                    self.assertEqual(cached.headers["cache-control"], policy)
+            mismatch = thumbnail('"other"')
+            self.assertEqual(mismatch.status_code, 200)
+            self.assertEqual(mismatch.content, first.content)
+            Image.new("RGB", (64, 32), "red").save(path)
+            changed = thumbnail(etag)
+            self.assertEqual(changed.status_code, 200)
+            self.assertNotEqual(changed.headers["etag"], etag)
+            self.assertNotEqual(changed.content, first.content)
+
+            current = changed.headers["etag"]
+            with patch("modules_forge.aikimi_gallery.open_regular", side_effect=PermissionError):
+                self.assertEqual(thumbnail(current).status_code, 400)
+            client.cookies.clear()
+            self.assertEqual(thumbnail(current).status_code, 401)
+            client.cookies.set("access-token-workspace", "test-session")
+            (path.parent / "song.wav").touch()
+            self.assertEqual(thumbnail("*", "outputs/song.wav").status_code, 400)
+            self.assertEqual(thumbnail("*", "outputs/../image.png").status_code, 400)
+            path.unlink()
+            self.assertEqual(thumbnail(current).status_code, 400)
+
+    def test_thumbnail_rejects_a_replacement_between_validation_and_render(self):
+        from modules_forge.aikimi_gallery import Gallery
+
+        path = self.root / "outputs/image.png"
+        path.parent.mkdir()
+        Image.new("RGB", (32, 32)).save(path)
+        _, render = Gallery(self.root).prepare_thumbnail("outputs/image.png")
+        replacement = path.with_name("replacement.png")
+        Image.new("RGB", (64, 32), "red").save(replacement)
+        replacement.replace(path)
+        with self.assertRaises(ValueError):
+            render()
+
     def test_thumbnail_is_bounded_transparent_and_follows_the_current_file(self):
         import io
         from unittest.mock import patch
@@ -191,9 +363,20 @@ class WorkspaceTests(unittest.TestCase):
                 200,
             )
 
-    def test_gallery_excludes_directory_links_and_metadata_paths(self):
+    @staticmethod
+    def _link_directory(target, link):
         import os
 
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                raise
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+
+    def test_gallery_excludes_directory_links_and_metadata_paths(self):
         from modules_forge.aikimi_gallery import Gallery
 
         outputs = self.root / "outputs"
@@ -203,14 +386,7 @@ class WorkspaceTests(unittest.TestCase):
         (other / "private.wav").touch()
         (outputs / "sound.wav").touch()
         (outputs / "result.json").write_text(json.dumps({"model": "/opt/private/model", "seed": 19}))
-        try:
-            (outputs / "redirect").symlink_to(other, target_is_directory=True)
-        except OSError:
-            if os.name != "nt":
-                raise
-            import _winapi
-
-            _winapi.CreateJunction(str(other), str(outputs / "redirect"))
+        self._link_directory(other, outputs / "redirect")
         gallery = Gallery(self.root)
         self.assertEqual(gallery.list_items()["total"], 1)
         with self.assertRaises(ValueError):

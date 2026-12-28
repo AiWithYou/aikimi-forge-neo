@@ -1,5 +1,6 @@
 """Workspace routes shared by the regular WebUI and API-only server."""
 
+import hashlib
 import mimetypes
 import os
 from contextlib import contextmanager
@@ -119,13 +120,21 @@ def register_workspace_routes(app):
                 background=BackgroundTask(stream.close),
             )
 
-    def thumbnail(id: str):
+    def thumbnail(id: str, request: Request):
         with _checked():
-            return Response(
-                gallery.thumbnail(id),
-                media_type="image/webp",
-                headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
-            )
+            info, render = gallery.prepare_thumbnail(id)
+            identity = f"{info.st_mtime_ns}:{info.st_size}:{info.st_ino}".encode()
+            etag = f'"{hashlib.sha256(identity).hexdigest()}"'
+            headers = {
+                "ETag": etag,
+                "Cache-Control": "private, max-age=60, must-revalidate",
+                "Vary": "Cookie, Authorization",
+                "X-Content-Type-Options": "nosniff",
+            }
+            for value in request.headers.getlist("if-none-match"):
+                if value.strip() == "*" or any(tag.strip().removeprefix("W/") == etag for tag in value.split(",")):
+                    return Response(status_code=304, headers=headers)
+            return Response(render(), media_type="image/webp", headers=headers)
 
     def favorite(action: MediaAction):
         with _checked():
