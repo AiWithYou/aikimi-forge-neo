@@ -27,7 +27,8 @@ def bridge_and_client():
         _GPU_OWNERSHIPS={}, _is_cancelled_job=Mock(return_value=False),
         _clear_cancelled_job=Mock(), _mark_active_generation=Mock(), _clear_active_generation=Mock(),
         _cancel_confirmed=Mock(return_value=False), _schedule_deferred_cleanup=Mock(),
-        _loopback_server_process=Mock(return_value=SimpleNamespace(pid=1, create_time=lambda: 1)),
+        recheck_readiness=Mock(side_effect=lambda readiness: readiness),
+        submission_process_identity=Mock(return_value={"pid": 1, "created": 1}),
         pending_jobs=Mock(), release_forge_vram=Mock(), _release_retained_runtime=Mock(),
         cleanup_prepared_media=Mock(), cleanup_stale_prepared_media=Mock(),
         ComfyH3Client=Mock(return_value=client), _execution_error=lambda job: "failed",
@@ -48,6 +49,7 @@ def run_with_bridge(tmp_path, bridge, client, ownership):
     with (
         patch.object(ph3, "_bridge", return_value=bridge),
         patch.object(ph3, "ensure_runtime", return_value=readiness),
+        patch.object(ph3, "_check_support_models"),
         patch.object(ph3, "prepare_images", return_value={"images": []}),
         patch.object(ph3, "check_nodes"),
         patch("modules_forge.gpu_ownership.GPUOwnership", return_value=ownership),
@@ -142,7 +144,8 @@ def test_standard_checkpoint_is_registered_by_absolute_path(tmp_path):
         patch.object(ph3, "_bridge", return_value=bridge),
         patch.object(ph3, "ensure_runtime", return_value=SimpleNamespace()) as ensure,
         patch.object(ph3, "prepare_images", return_value={"images": []}),
-        patch.object(ph3, "check_nodes"),
+        patch.object(ph3, "check_nodes") as check,
+        patch.object(ph3, "_check_support_models"),
         patch("modules_forge.gpu_ownership.GPUOwnership", return_value=ownership),
         patch("modules_forge.gpu_residency.register"),
         patch("modules_forge.studio_checkpoints.snapshot_checkpoint", return_value=None),
@@ -154,6 +157,9 @@ def test_standard_checkpoint_is_registered_by_absolute_path(tmp_path):
         assert next(updates)["stage"] == "queued"
         expected = tmp_path / "models/diffusion_models" / ph3.MODEL
         assert ensure.call_args.args[0].checkpoint == str(expected.resolve())
+        ensure.assert_called_once()
+        bridge.recheck_readiness.assert_called_once_with(ensure.return_value)
+        check.assert_not_called()  # ensure_runtime owns the only schema check.
         with pytest.raises(ph3.PH3Cancelled):
             next(updates)
 

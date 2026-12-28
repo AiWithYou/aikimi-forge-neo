@@ -339,11 +339,11 @@ def _checkpoint_path(request: PH3Request, runtime_root: Path) -> Path:
     return model_root(runtime_root) / "diffusion_models" / request.model_names["model"]
 
 
-def check_nodes(client: Any, request: PH3Request) -> None:
+def check_nodes(client: Any, request: PH3Request, readiness: Any = None) -> None:
     """Check the nodes and the exact model choices used by this request."""
     graph = build_workflow(request, {"images": [f"image-{i}.png" for i in range(len(request.images))]}, 0)
     required = {item["class_type"] for item in graph.values()}
-    schemas = client.object_info(required, timeout=12.0)
+    schemas = _bridge()._cached_object_info(client, required, getattr(readiness, "_metadata", None), timeout=12.0)
     missing = required - schemas.keys()
     if missing:
         raise PH3Error(f"{request.family}用ノードがありません。共通実行環境を更新してください: " + ", ".join(sorted(missing)))
@@ -367,6 +367,16 @@ def check_nodes(client: Any, request: PH3Request) -> None:
         raise PH3Error(f"{request.family}用ノードの入力仕様が一致しません。")
 
 
+def _check_support_models(request: PH3Request, model_directory: Path) -> None:
+    names = request.model_names
+    needed = [("text_encoders", names["text_encoder"]), ("vae", names["vae"])]
+    if request.use_upsampler:
+        needed.append(("text_encoders", UPSAMPLER))
+    for folder, name in needed:
+        if not (model_directory / folder / name).is_file():
+            raise PH3Error(f"{request.family}のモデルが不足しています: {name}")
+
+
 def ensure_runtime(
     request: PH3Request, runtime_root: Path, server_url: str, log_directory: Path, runtime_profile: str = "fast",
 ) -> Any:
@@ -382,19 +392,12 @@ def ensure_runtime(
         raise PH3Error(f"MiniMax-H3-Imageのモデルが不足しています: {selected.name}")
     if not request.official and not compatible_checkpoint(selected):
         raise PH3Error("P-H3互換構造の本体がありません。モデルを準備するか、対応本体を選択してください。")
-    model_directory = model_root(root)
-    names = request.model_names
-    needed = [("text_encoders", names["text_encoder"]), ("vae", names["vae"])]
-    if request.use_upsampler:
-        needed.append(("text_encoders", UPSAMPLER))
-    for folder, name in needed:
-        if not (model_directory / folder / name).is_file():
-            raise PH3Error(f"{request.family}のモデルが不足しています: {name}")
+    _check_support_models(request, model_root(root))
     acceleration = H3Acceleration(compiler_mode="off", model_path=request.checkpoint)
     with bridge._RUNTIME_LIFECYCLE_LOCK:
         if bridge._RUNTIME_SETUP_ACTIVE:
             raise PH3Error("実行環境の準備が完了するまでお待ちください。")
-        readiness = bridge.inspect_readiness(root, url, acceleration=acceleration)
+        readiness = bridge.inspect_readiness(root, url, acceleration=acceleration, refresh=False, check_video_nodes=False)
         if readiness.connected:
             readiness = bridge.ensure_checkpoint_registration(
                 readiness, root, url, log_directory, acceleration, runtime_profile, log_prefix="p-h3"
@@ -418,7 +421,7 @@ def ensure_runtime(
             raise PH3Error("MiniMax-H3-Imageのセットアップで共通実行環境を更新してください。")
         client = bridge.ComfyH3Client(url)
         try:
-            check_nodes(client, request)
+            check_nodes(client, request, readiness)
         finally:
             client.close()
         return readiness
@@ -544,18 +547,19 @@ def run_generation(
         with bridge._RUNTIME_LIFECYCLE_LOCK:
             verify_model_root()
             verify_snapshot(snapshot)
-            readiness = ensure_runtime(request, root, server_url, log_directory, runtime_profile)
+            readiness = bridge.recheck_readiness(readiness)
+            if readiness is None:
+                readiness = ensure_runtime(request, root, server_url, log_directory, runtime_profile)
+            else:
+                _check_support_models(request, original_model_root)
             client = bridge.ComfyH3Client(server_url)
-            check_nodes(client, request)
             if bridge._is_cancelled_job(job_id):
                 raise PH3Cancelled("画像生成を停止しました。")
-            process = bridge._loopback_server_process(server_url)
-            if process is None:
-                raise PH3Error("送信先のComfyUIプロセスを確認できません。")
+            process = bridge.submission_process_identity(readiness, server_url)
             verify_snapshot(snapshot)
             bridge.pending_jobs.write({
                 "version": 1, "prompt_id": job_id, "runtime_root": os.fspath(root.resolve()),
-                "server_url": server_url, "server_process": {"pid": process.pid, "created": process.create_time()},
+                "server_url": server_url, "server_process": process,
                 "prepared": prepared, "state": "submitting", "cancel_ack": False,
             })
             registered = True

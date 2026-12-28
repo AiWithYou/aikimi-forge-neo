@@ -4,7 +4,8 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -79,6 +80,299 @@ def test_official_int8_replaces_only_the_dit_and_is_never_mandatory(tmp_path):
     ):
         assert setup.main() == 0
     assert json.loads(emit.call_args.args[0])["model_download_bytes"] <= sum(a.size for a in profile.artifacts)
+
+
+@pytest.fixture
+def running_h3(tmp_path, monkeypatch):
+    """Run the real bridge, including its per-node request loop, against a fake listener."""
+    root = tmp_path.resolve()
+    (root / "main.py").touch()
+    pack = root / "custom_nodes" / PACK
+    (pack / ".git").mkdir(parents=True)
+    (pack / "__init__.py").touch()
+    for directory, filename in bridge.MODEL_FILES.values():
+        path = root / "models" / directory / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    state = SimpleNamespace(root=root, url=bridge.H3_SERVER_URL, paths=[], git=[], commit=64.0, created=1.0)
+    state.listener = SimpleNamespace(
+        pid=123, create_time=lambda: state.created, cwd=lambda: str(root), cmdline=lambda: ["python", "main.py"],
+    )
+    state.system = {
+        "comfyui_version": "0.45.0", "argv": bridge._runtime_command(Path("python"), 8189)[1:],
+        "ram_free": 12 * 1024**3, "ram_total": 64 * 1024**3,
+        "comfy_package_versions": [{"name": "comfy-kitchen", "installed": "0.2.45"},
+                                   {"name": "comfy-aimdo", "installed": "0.6.2"}],
+    }
+    state.schemas = {
+        "ModelAttentionBackend": {"input": {"required": {"attention": [["comfy kitchen attention"]]}}},
+    }
+    for kind, key, folder in (("UNETLoader", "unet_name", "diffusion_models"), ("CLIPLoader", "clip_name", "text_encoders"),
+                              ("VAELoader", "vae_name", "vae"), ("LoraLoaderModelOnly", "lora_name", "loras")):
+        names = [name for directory, name in bridge.MODEL_FILES.values() if directory == folder]
+        state.schemas[kind] = {"input": {"required": {key: [names]}}}
+
+    def git(command, *, cwd, **kwargs):
+        assert command[0] == "git"
+        state.git.append(command)
+        stdout = (ACC if cwd == pack else CORE) if "rev-parse" in command else ""
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    def request(_client, path, payload=None, timeout=None):
+        state.paths.append(path)
+        if path == "/system_stats":
+            if getattr(state, "fail_stats", False):
+                state.fail_stats = False
+                raise bridge.H3BridgeError("temporarily offline")
+            return {"system": state.system}
+        if path.startswith("/object_info/"):
+            kind = path.rsplit("/", 1)[1]
+            return {kind: state.schemas.get(kind, {})}
+        if path == "/prompt":
+            return {"prompt_id": payload["prompt_id"]}
+        if path.startswith("/api/jobs/"):
+            return {"status": "cancelled"}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(bridge, "_READINESS_CACHE", None)
+    monkeypatch.setattr(bridge, "_loopback_server_process", Mock(return_value=state.listener))
+    monkeypatch.setattr("psutil.Process", lambda pid: state.listener)
+    monkeypatch.setattr(bridge, "_local_commit_free_gib", lambda: state.commit)
+    monkeypatch.setattr(bridge.ComfyH3Client, "_request_json", request)
+    monkeypatch.setattr(bridge.union2_vae, "preferred_python", lambda root: Path("python"))
+    candidate = runtime.candidate_runtime_root
+    monkeypatch.setattr(runtime, "candidate_runtime_root", lambda repository=None: root if repository is None else candidate(repository))
+    monkeypatch.setattr("modules_forge.minimax_h3_conditioning.install_conditioning", Mock())
+    monkeypatch.setattr(subprocess, "run", git)
+    monkeypatch.setattr(bridge, "pending_jobs", Mock())
+    monkeypatch.setattr(bridge, "release_forge_vram", Mock())
+    monkeypatch.setattr("modules_forge.gpu_residency.register", Mock())
+    return state
+
+
+def test_repeated_video_jobs_do_not_repeat_git_or_object_info(running_h3):
+    state = running_h3
+    request = bridge.H3Request("text", "waves", reuse_conditioning=False)
+    for job in range(2):
+        with pytest.raises(bridge.H3GenerationCancelled):
+            list(bridge.run_generation(
+                request, state.root, state.url, state.root, state.root, runtime_profile="fast", capture_handoff=False,
+            ))
+        assert len(state.git) == 7
+        assert sorted(p for p in state.paths if p.startswith("/object_info/")) == sorted(
+            f"/object_info/{kind}" for kind in bridge.REQUIRED_NODE_TYPES
+        )
+        assert state.paths.count("/system_stats") == 2 * (job + 1)
+        assert bridge._loopback_server_process.call_count == 2 * (job + 1)
+        assert state.paths.count("/prompt") == job + 1
+
+
+@pytest.mark.parametrize("official", [False, True])
+def test_image_jobs_validate_once_and_only_fetch_image_schemas(running_h3, monkeypatch, official):
+    from modules_forge import local_assets, studio_checkpoints
+
+    state = running_h3
+    request = p_h3_image.PH3Request("waves", official=official, use_upsampler=False)
+    graph = p_h3_image.build_workflow(request, {"images": []}, 42)
+    monkeypatch.setattr(local_assets, "HASH_CACHE", state.root / "hashes.json")
+    monkeypatch.setattr(p_h3_image, "compatible_checkpoint", lambda _: True)
+    for kind, field, folder, key in (("UNETLoader", "unet_name", "diffusion_models", "model"),
+                                     ("CLIPLoader", "clip_name", "text_encoders", "text_encoder"),
+                                     ("VAELoader", "vae_name", "vae", "vae")):
+        filename = request.model_names[key]
+        (state.root / "models" / folder / filename).write_bytes(b"test")
+        state.schemas[kind]["input"]["required"][field][0].append(filename)
+    if not official:
+        checkpoint = str(state.root / "models/diffusion_models" / request.model_names["model"])
+        config = studio_checkpoints.write_comfy_config(state.root, checkpoint)
+        state.system["argv"].extend(["--extra-model-paths-config", str(config)])
+    state.schemas[graph["condition"]["class_type"]] = {"input": {"required": graph["condition"]["inputs"]}}
+    with (
+        patch.object(p_h3_image, "ensure_runtime", wraps=p_h3_image.ensure_runtime) as ensure,
+        patch.object(p_h3_image, "check_nodes", wraps=p_h3_image.check_nodes) as check,
+    ):
+        for job in range(2):
+            with pytest.raises(p_h3_image.PH3Cancelled):
+                list(p_h3_image.run_generation(request, state.root, state.url, state.root, state.root))
+            assert ensure.call_count == check.call_count == job + 1
+            assert len(state.git) == 6
+            assert sorted(p for p in state.paths if p.startswith("/object_info/")) == sorted(
+                {"/object_info/" + node["class_type"] for node in graph.values()}
+            )
+            assert state.paths.count("/system_stats") == 2 * (job + 1)
+            assert state.paths.count("/prompt") == job + 1
+        # A valid cached schema must not conceal a model removed during preparation.
+        def remove_vae(_request, root):
+            (root / "models/vae" / request.model_names["vae"]).unlink()
+            return {"images": []}
+
+        monkeypatch.setattr(p_h3_image, "prepare_images", remove_vae)
+        with pytest.raises(p_h3_image.PH3Error, match="モデルが不足"):
+            list(p_h3_image.run_generation(request, state.root, state.url, state.root, state.root))
+        assert state.paths.count("/prompt") == 2
+
+
+def test_api_reuses_verified_installation_but_detects_new_process(running_h3, monkeypatch):
+    from modules_forge import minimax_h3_api as api
+
+    state = running_h3
+    monkeypatch.setattr(api, "candidate_runtime_root", lambda: state.root)
+    monkeypatch.setattr(api, "install_conditioning", Mock())
+    monkeypatch.setattr(api, "runtime_manifest", lambda: {"models": [], "official_int8": []})
+    bridge.ensure_ready(state.root, state.url, state.root)
+    count = len(state.git)
+    assert "hybrid_w4" in api.installed_profiles(state.root)
+    assert len(state.git) == count
+    state.created += 1
+    assert "hybrid_w4" in api.installed_profiles(state.root)
+    assert len(state.git) == count + 4
+
+
+def test_balanced_server_is_reused_and_profile_switch_respects_external_ownership(running_h3, monkeypatch):
+    state = running_h3
+    state.system["argv"] = bridge._runtime_command(Path("python"), 8189, "low_commit")[1:]
+    ready = bridge.ensure_ready(state.root, state.url, state.root, runtime_profile="low_commit")
+    assert bridge.select_runtime_profile(bridge.H3Request("text", "waves"), state.root) == "low_commit"
+    assert "コミット節約" in bridge.readiness_html(ready, "low_commit")
+    monkeypatch.setattr(bridge, "_queue_counts", lambda _: (0, 0))
+    with patch.object(bridge, "_stop_managed_runtime") as stop, pytest.raises(bridge.H3BridgeError, match="自動停止しません"):
+        bridge.ensure_ready(state.root, state.url, state.root, runtime_profile="fast")
+    stop.assert_not_called()
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_auto_only_switches_an_idle_managed_server_and_keeps_extra_paths(running_h3, monkeypatch, busy):
+    state = running_h3
+    state.commit = 30.0
+    config = str(state.root / "user.yaml")
+    state.system["argv"].extend(["--extra-model-paths-config", config])
+    monkeypatch.setattr("psutil.virtual_memory", lambda: SimpleNamespace(total=64 * 1024**3))
+    monkeypatch.setattr(bridge, "_MANAGED_PROCESS", SimpleNamespace(pid=state.listener.pid, poll=lambda: None))
+    monkeypatch.setattr(bridge, "_MANAGED_PROCESS_IDENTITY", (state.root, state.url))
+    monkeypatch.setattr(bridge, "_queue_counts", lambda _: (int(busy), 0))
+
+    def stopped(listener):
+        assert listener is state.listener
+        bridge._loopback_server_process.return_value = None
+
+    def started(root, url, _log_directory, **options):
+        assert options["runtime_profile"] == "low_commit"
+        assert options["extra_model_configs"] == (config,)
+        state.system["argv"].append("--disable-pinned-memory")
+        state.created += 1
+        bridge._loopback_server_process.return_value = state.listener
+        return bridge.inspect_readiness(root, url)
+
+    stop = Mock(side_effect=stopped)
+    monkeypatch.setattr(bridge, "_stop_managed_runtime", stop)
+    monkeypatch.setattr(bridge, "start_runtime", started)
+    request = bridge.H3Request("text", "waves", reuse_conditioning=False)
+    events = bridge.run_generation(request, state.root, state.url, state.root, state.root, capture_handoff=False)
+    if busy:
+        with pytest.raises(bridge.H3BridgeError, match="生成キュー"):
+            list(events)
+        stop.assert_not_called()
+        assert "/prompt" not in state.paths
+    else:
+        with pytest.raises(bridge.H3GenerationCancelled):
+            list(events)
+        stop.assert_called_once()
+        assert state.paths.count("/prompt") == 1
+
+
+def test_listener_change_after_recheck_cannot_receive_the_prompt(running_h3, monkeypatch):
+    state = running_h3
+
+    def change_listener(_request, graph, *_args):
+        state.listener.pid += 1
+        return graph
+
+    monkeypatch.setattr(bridge, "execution_workflow", change_listener)
+    with pytest.raises(bridge.H3BridgeError, match="送信先processが変更"):
+        list(bridge.run_generation(
+            bridge.H3Request("text", "wind"), state.root, state.url, state.root, state.root,
+            runtime_profile="fast", capture_handoff=False,
+        ))
+    assert "/prompt" not in state.paths
+    bridge.pending_jobs.write.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["pid", "created", "acceleration", "packages", "manual", "setup", "restart"])
+def test_readiness_metadata_invalidated_before_reuse(running_h3, change):
+    state = running_h3
+    args = (state.root, state.url)
+    ready = bridge.inspect_readiness(*args, refresh=False)
+    assert ready.ready_for_fl2va
+    count = len(state.git)
+    # Public dictionaries must not give a consumer write access to the cache.
+    ready.node_schemas["UNETLoader"]["input"].clear()
+    ready.package_versions.clear()
+    state.commit = 21.0
+    state.system["ram_free"] = 0
+    second = bridge.inspect_readiness(*args, refresh=False)
+    assert second.ready_for_fl2va and second.package_versions["comfy-kitchen"] == "0.2.45"
+    assert second.commit_free_gib == 21.0 and second.ram_free_gib == 0
+    assert len(state.git) == count
+    options = {"refresh": False}
+    if change == "pid":
+        state.listener.pid += 1
+    elif change == "created":
+        state.created += 1
+    elif change == "acceleration":
+        options["acceleration"] = bridge.H3Acceleration(attention="sol")
+    elif change == "packages":
+        state.system["comfy_package_versions"][0]["installed"] = "0.2.44"
+    elif change == "manual":
+        options.clear()  # Existing Studio rescan calls inspect_readiness directly.
+    elif change == "setup":
+        with patch.object(bridge, "server_runtime_root", return_value=None), bridge.runtime_setup_session(*args):
+            assert bridge._READINESS_CACHE is None
+    elif change == "restart":
+        with patch.object(bridge, "server_runtime_root", return_value=None), patch.object(bridge, "start_runtime"):
+            bridge._restart_runtime_locked(*args, state.root)
+    refreshed = bridge.inspect_readiness(*args, **options)
+    assert refreshed.connected
+    assert len(state.git) == count * 2
+    assert state.paths.count("/object_info/CLIPLoader") == 2
+    if change == "acceleration":
+        assert state.paths.count("/object_info/BlockSparseAttention") == 1
+    if change == "packages":
+        with pytest.raises(bridge.H3BridgeError, match="0.2.45"):
+            bridge.validate_readiness(refreshed)
+
+
+@pytest.mark.parametrize("change", ["pid", "created", "stats", "commit", "model", "argv"])
+def test_submission_rechecks_process_stats_and_local_files(running_h3, change):
+    state = running_h3
+    events = bridge.run_generation(
+        bridge.H3Request("text", "wind", reuse_conditioning=False), state.root, state.url, state.root, state.root,
+        runtime_profile="fast", capture_handoff=False,
+    )
+    assert next(events)["stage"] == "runtime"
+    assert next(events)["stage"] == "prepare"
+    if change == "pid":
+        state.listener.pid += 1
+    elif change == "created":
+        state.created += 1
+    elif change == "stats":
+        state.fail_stats = True
+    elif change == "commit":
+        state.commit = 0.092
+    elif change == "model":
+        (state.root / "models" / "text_encoders" / bridge.H3_TEXT_ENCODER).unlink()
+    elif change == "argv":
+        state.system["argv"].append("--cpu")
+    if change in {"pid", "created", "stats"}:
+        with pytest.raises(bridge.H3GenerationCancelled):
+            list(events)
+        assert state.paths.count("/object_info/CLIPLoader") == 2
+        assert state.paths.count("/prompt") == 1
+        assert bridge.pending_jobs.write.call_args.args[0]["server_process"] == {"pid": state.listener.pid, "created": state.created}
+    else:
+        with pytest.raises(bridge.H3BridgeError, match={"argv": "起動設定", "model": "FL2VA", "commit": "OS commit"}[change]):
+            list(events)
+        assert "/prompt" not in state.paths
+        bridge.pending_jobs.write.assert_not_called()
 
 
 def test_core_pack_kitchen_and_image_contracts():

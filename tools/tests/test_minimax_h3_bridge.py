@@ -823,14 +823,14 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
             commit_free_gib=4.2,
         )
         rendered = readiness_html(readiness, RUNTIME_PROFILE_FAST)
-        self.assertIn("RAM余力 4.2 GiB", rendered)
+        self.assertIn("OS commit余力 4.2 GiB", rendered)
         self.assertIn("基本構成の目安", rendered)
         self.assertIn("必要量は生成設定で変わります", rendered)
         self.assertNotIn("標準5秒", rendered)
         self.assertIn("commit余力 4.2 GiB", rendered)
         self.assertGreaterEqual(rendered.count('data-mobile="primary"'), 3)
         self.assertIn("<dt>Runtime</dt>", rendered)
-        ready = readiness_html(replace(readiness, commit_free_gib=20.0), RUNTIME_PROFILE_FAST)
+        ready = readiness_html(replace(readiness, commit_free_gib=60.0), RUNTIME_PROFILE_FAST)
         self.assertIn("ローカルH3生成", ready)
         self.assertNotIn("ローカル音声付き生成", ready)
 
@@ -932,7 +932,7 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
     @mock.patch("modules_forge.minimax_h3_bridge.build_workflow", return_value={"graph": {}})
     @mock.patch("modules_forge.minimax_h3_bridge.prepare_media", return_value={"images": []})
     @mock.patch("modules_forge.minimax_h3_bridge.ensure_ready")
-    def test_generation_rechecks_profile_and_submits_under_runtime_lifecycle_lock(
+    def test_generation_rechecks_live_stats_and_submits_under_runtime_lifecycle_lock(
         self,
         ready,
         _prepare,
@@ -955,6 +955,12 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
         ready.return_value = self.ready_runtime()
         client = client_class.return_value
 
+        def recheck(previous):
+            self.assertGreater(lifecycle_lock.depth, 0)
+            return previous
+
+        live = self.enterContext(mock.patch.object(h3_bridge, "recheck_readiness", side_effect=recheck))
+
         def submit(_workflow_value, _prompt_id):
             self.assertGreater(lifecycle_lock.depth, 0)
             return "11111111-1111-4111-8111-111111111111"
@@ -976,7 +982,8 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
             self.assertEqual(next(updates)["stage"], "queued")
             self.assertEqual(lifecycle_lock.depth, 0)
             updates.close()
-        self.assertEqual(ready.call_count, 2)
+        ready.assert_called_once()
+        live.assert_called_once_with(ready.return_value)
 
     @mock.patch("modules_forge.minimax_h3_bridge.cleanup_prepared_media")
     @mock.patch("modules_forge.minimax_h3_bridge._schedule_deferred_cleanup")
@@ -1003,10 +1010,10 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
             "audios": [],
         }
         prepare.return_value = prepared
-        ready.side_effect = [
-            replace(self.ready_runtime(), ram_free_gib=8.0),
-            replace(self.ready_runtime(), ram_free_gib=4.0),
-        ]
+        ready.return_value = replace(self.ready_runtime(), ram_free_gib=8.0)
+        live = self.enterContext(mock.patch.object(
+            h3_bridge, "recheck_readiness", return_value=replace(ready.return_value, ram_free_gib=4.0),
+        ))
         updates = run_generation(
             H3Request(mode=MODE_TEXT, prompt="A scene with stereo ambience."),
             Path("runtime"),
@@ -1020,7 +1027,8 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(H3BridgeError, "空きRAMが不足"):
             next(updates)
 
-        self.assertEqual(ready.call_count, 2)
+        ready.assert_called_once()
+        live.assert_called_once_with(ready.return_value)
         client_class.return_value.submit.assert_not_called()
         schedule_cleanup.assert_not_called()
         cleanup.assert_called_once_with(prepared, Path("runtime"))

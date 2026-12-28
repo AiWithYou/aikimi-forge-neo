@@ -20,7 +20,7 @@ import urllib.parse
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -49,6 +49,7 @@ from modules_forge.minimax_h3_runtime import (
     model_root,
     require_accelerator,
     require_managed_revision,
+    runtime_manifest,
     setup_lock,
 )
 
@@ -76,12 +77,15 @@ def required_core_commit(acceleration: H3Acceleration) -> str:
 H3_HISTORY_METADATA_MAX_BYTES = 1024 * 1024
 H3_STATUS_POLL_MAX_FAILURES = 3
 
+RUNTIME_PROFILE_AUTO = "auto"
 RUNTIME_PROFILE_FAST = "fast"
+RUNTIME_PROFILE_LOW_COMMIT = "low_commit"
 RUNTIME_PROFILE_LOW_RAM = "low_ram"
 RUNTIME_PROFILE_RAM = "ram"
-RUNTIME_PROFILES = {RUNTIME_PROFILE_FAST, RUNTIME_PROFILE_LOW_RAM, RUNTIME_PROFILE_RAM}
+RUNTIME_PROFILES = {RUNTIME_PROFILE_FAST, RUNTIME_PROFILE_LOW_COMMIT, RUNTIME_PROFILE_LOW_RAM, RUNTIME_PROFILE_RAM}
 RUNTIME_PROFILE_LABELS = {
     RUNTIME_PROFILE_FAST: "高速（Pinned Memory + Async 2）",
+    RUNTIME_PROFILE_LOW_COMMIT: "コミット節約（Pinned無効 + Async 2）",
     RUNTIME_PROFILE_LOW_RAM: "省RAM（cacheなし + Pinned/Async無効）",
     RUNTIME_PROFILE_RAM: "RAM保持（64GB以上・ファイル逐次読込を抑制）",
 }
@@ -233,6 +237,8 @@ def _local_commit_free_gib() -> float | None:
             return None
     except (AttributeError, OSError, ValueError):
         return None
+    if not information.PageSize or not information.CommitLimit:
+        return None
     free_pages = max(0, int(information.CommitLimit) - int(information.CommitTotal))
     return free_pages * int(information.PageSize) / 1024**3
 
@@ -343,6 +349,29 @@ class H3Request:
         return self.seed
 
 
+@dataclass
+class _ServerMetadata:
+    """Only the active listener's immutable results. Never cache free memory or local file presence."""
+
+    runtime_root: Path
+    process: tuple[int, float]
+    acceleration: H3Acceleration
+    system: tuple[str, tuple[str, ...], dict[str, str]]
+    core_optimized: bool
+    revision: str | None
+    nodes: dict[str, Any] = field(default_factory=dict)
+    ancestors: set[str] = field(default_factory=set)
+
+
+_READINESS_CACHE: _ServerMetadata | None = None
+
+
+def invalidate_readiness_cache() -> None:
+    global _READINESS_CACHE
+    with _RUNTIME_LIFECYCLE_LOCK:
+        _READINESS_CACHE = None
+
+
 @dataclass(frozen=True)
 class RuntimeReadiness:
     runtime_root: Path | None
@@ -367,6 +396,7 @@ class RuntimeReadiness:
     connection_unavailable: bool = False
     acceleration: H3Acceleration = field(default_factory=H3Acceleration)
     node_schemas: dict[str, Any] = field(default_factory=dict)
+    _metadata: _ServerMetadata | None = field(default=None, repr=False, compare=False)
 
     def _ready_for_model(self, model: str) -> bool:
         required = self.acceleration.required_files(model)
@@ -819,10 +849,10 @@ def runtime_profile_from_args(
         len(_cli_option_values(arguments, "--async-offload")) == 1
         and async_value == "2"
         and not _cli_option_values(arguments, "--disable-async-offload")
-        and not _cli_option_values(arguments, "--disable-pinned-memory")
+        and len(_cli_option_values(arguments, "--disable-pinned-memory")) <= 1
         and not any(_cli_option_values(arguments, option) for option in cache_options)
     ):
-        return RUNTIME_PROFILE_FAST
+        return RUNTIME_PROFILE_LOW_COMMIT if "--disable-pinned-memory" in arguments else RUNTIME_PROFILE_FAST
     if (
         not _cli_option_values(arguments, "--async-offload")
         and len(_cli_option_values(arguments, "--disable-async-offload")) == 1
@@ -833,6 +863,18 @@ def runtime_profile_from_args(
     ):
         return RUNTIME_PROFILE_LOW_RAM
     return None
+
+
+def _git_is_ancestor(runtime_root: Path, minimum_commit: str, revision: str) -> bool:
+    result = subprocess.run(  # noqa: S603 - fixed local Git command
+        ["git", "merge-base", "--is-ancestor", minimum_commit, revision],  # noqa: S607
+        cwd=runtime_root,
+        check=False,
+        capture_output=True,
+        timeout=5,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return result.returncode == 0
 
 
 def h3_core_optimization_status(runtime_root: Path, minimum_commit: str = H3_MINIMUM_COMFY_COMMIT) -> tuple[bool, str | None]:
@@ -852,17 +894,9 @@ def h3_core_optimization_status(runtime_root: Path, minimum_commit: str = H3_MIN
         revision = revision_result.stdout.strip() if revision_result.returncode == 0 else None
         if not revision:
             return False, None
-        ancestor_result = subprocess.run(  # noqa: S603 - fixed local Git command
-            ["git", "merge-base", "--is-ancestor", minimum_commit, revision],  # noqa: S607
-            cwd=runtime_root,
-            check=False,
-            capture_output=True,
-            timeout=5,
-            creationflags=creationflags,
-        )
+        return _git_is_ancestor(runtime_root, minimum_commit, revision), revision
     except (OSError, subprocess.TimeoutExpired):
         return False, None
-    return ancestor_result.returncode == 0, revision
 
 
 def _loopback_server_process(server_url: str) -> Any | None:
@@ -908,8 +942,9 @@ def _loopback_server_process(server_url: str) -> Any | None:
         raise H3BridgeError(f"port {port} のprocessを確認できません: {exc}") from exc
 
 
-def server_runtime_root(server_url: str) -> Path | None:
-    process = _loopback_server_process(server_url)
+def server_runtime_root(server_url: str, *, process: Any | None = None) -> Path | None:
+    if process is None:
+        process = _loopback_server_process(server_url)
     if process is None:
         return None
     port = urllib.parse.urlsplit(normalize_loopback_url(server_url)).port or 80
@@ -1120,25 +1155,131 @@ def _format_comfy_error(value: Any) -> str:
     return str(error or value)
 
 
+def _process_identity(process: Any) -> tuple[int, float]:
+    import psutil
+
+    try:
+        return process.pid, process.create_time()
+    except (psutil.Error, OSError) as exc:
+        raise H3BridgeError("H3 backendの起動時刻を確認できません。") from exc
+
+
+def _live_metadata(runtime_root: Path) -> _ServerMetadata | None:
+    """Check the original PID without enumerating all TCP sockets."""
+    with _RUNTIME_LIFECYCLE_LOCK:
+        metadata = _READINESS_CACHE
+        if metadata is None or metadata.runtime_root != runtime_root:
+            return None
+        import psutil
+
+        try:
+            process = psutil.Process(metadata.process[0])
+            if (process.pid, process.create_time()) == metadata.process:
+                return metadata
+        except (psutil.Error, OSError):
+            pass
+        invalidate_readiness_cache()
+        return None
+
+
+def _server_signature(system: dict[str, Any]) -> tuple[str, tuple[str, ...], dict[str, str]]:
+    args = system.get("argv") or ()
+    versions = system.get("comfy_package_versions") or ()
+    if not isinstance(args, (list, tuple)) or not isinstance(versions, (list, tuple)):
+        raise H3BridgeError("ComfyUI system_stats の起動引数またはパッケージ情報が不正です。")
+    packages = {
+        str(item["name"]): str(item["installed"])
+        for item in versions
+        if isinstance(item, dict) and item.get("name") and item.get("installed")
+    }
+    return str(system.get("comfyui_version") or ""), tuple(map(str, args)), packages
+
+
+def _memory_stats(system: dict[str, Any]) -> dict[str, float | None]:
+    def gib(name: str) -> float | None:
+        value = system.get(name)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0:
+            raise H3BridgeError("ComfyUI system_stats のメモリ情報が不正です。")
+        return value / 1024**3
+
+    return {"ram_free_gib": gib("ram_free"), "ram_total_gib": gib("ram_total"), "commit_free_gib": _local_commit_free_gib()}
+
+
+def _cached_object_info(client, required, metadata: _ServerMetadata | None, *, timeout: float = 8.0):
+    with _RUNTIME_LIFECYCLE_LOCK:
+        if metadata is None or metadata is not _READINESS_CACHE:
+            return client.object_info(required, timeout=timeout)
+        missing = set(required) - metadata.nodes.keys()
+        if missing:
+            fetched = client.object_info(missing, timeout=timeout)
+            # Don't retain missing nodes or allow an unrelated response to overwrite a verified schema.
+            metadata.nodes.update({name: fetched[name] for name in missing if name in fetched})
+        return copy.deepcopy({name: metadata.nodes[name] for name in required if name in metadata.nodes})
+
+
+def recheck_readiness(readiness: RuntimeReadiness) -> RuntimeReadiness | None:
+    """Under the submission lock, refresh volatile data or request a full inspection."""
+    if _RUNTIME_SETUP_ACTIVE:
+        raise H3BridgeError("H3のセットアップが完了するまでお待ちください。")
+    metadata = getattr(readiness, "_metadata", None)
+    if metadata is None or metadata is not _live_metadata(readiness.runtime_root):
+        return None
+    client = ComfyH3Client(readiness.server_url, timeout=2.0)
+    try:
+        system = client.system_stats().get("system")
+        if isinstance(system, dict) and _server_signature(system) == metadata.system:
+            files = model_file_status(readiness.runtime_root, readiness.acceleration) if readiness.model_files else {}
+            return replace(readiness, model_files=files, **_memory_stats(system))
+    except H3BridgeError:
+        pass
+    finally:
+        client.close()
+    invalidate_readiness_cache()
+    return None
+
+
+def submission_process_identity(readiness: RuntimeReadiness, server_url: str) -> dict[str, int | float]:
+    """Bind the pending record to the listener verified before media preparation."""
+    process = _loopback_server_process(server_url)
+    if process is None:
+        raise H3BridgeError("H3の送信先processを確認できません。")
+    identity = _process_identity(process)
+    metadata = getattr(readiness, "_metadata", None)
+    if metadata is not None and identity != metadata.process:
+        invalidate_readiness_cache()
+        raise H3BridgeError("H3の送信先processが変更されました。生成をやり直してください。")
+    return {"pid": identity[0], "created": identity[1]}
+
+
 def inspect_readiness(
     runtime_root: Path | None,
     server_url: str = H3_SERVER_URL,
     object_timeout: float = 8.0,
     acceleration: H3Acceleration | None = None,
+    *,
+    refresh: bool = True,
+    check_video_nodes: bool = True,
 ) -> RuntimeReadiness:
+    """Studio's manual rescan calls this directly. Automatic checks opt into reuse."""
+    global _READINESS_CACHE
     acceleration = acceleration or H3Acceleration()
     acceleration.validate()
-    required_nodes = REQUIRED_NODE_TYPES | acceleration.extra_nodes()
-    files = model_file_status(runtime_root, acceleration=acceleration)
+    required_nodes = (REQUIRED_NODE_TYPES | acceleration.extra_nodes()) if check_video_nodes else set()
+    files = model_file_status(runtime_root, acceleration=acceleration) if check_video_nodes else {}
     client: ComfyH3Client | None = None
     api_responded = False
+    if refresh:
+        invalidate_readiness_cache()
     try:
         client = ComfyH3Client(server_url, timeout=2.0)
         stats = client.system_stats()
         api_responded = True
-        connected_root = server_runtime_root(client.server_url)
-        if connected_root is None:
+        process = _loopback_server_process(client.server_url)
+        if process is None:
             raise H3BridgeError("ComfyUI APIは応答しましたが、対応するloopback processを確認できません。")
+        connected_root = server_runtime_root(client.server_url, process=process)
         if runtime_root is None:
             raise H3BridgeError(f"接続中のComfyUI runtimeを選択してください: {connected_root}")
         selected_root = resolve_runtime_root(runtime_root)
@@ -1147,33 +1288,35 @@ def inspect_readiness(
                 "別のComfyUIがこのportを使用中です。"
                 f" 選択: {selected_root} / 接続中: {connected_root}"
             )
-        try:
-            require_managed_revision(selected_root)
-            require_accelerator(selected_root)
-            from modules_forge.minimax_h3_conditioning import install_conditioning
-
-            install_conditioning(selected_root, verify_only=True)
-        except (OSError, ValueError) as exc:
-            raise H3BridgeError(str(exc)) from exc
-        system = stats.get("system") or {}
-        devices = stats.get("devices") or []
-        version = str(system.get("comfyui_version") or "")
+        identity = _process_identity(process)
+        system = stats.get("system")
+        if not isinstance(system, dict):
+            raise H3BridgeError("ComfyUI system_stats の形式が不正です。")
+        signature = _server_signature(system)
+        version, runtime_args, packages = signature
         if _version_tuple(version) < (0, 31, 0):
             raise H3BridgeError(
                 f"最新のMiniMax H3最適化には ComfyUI 0.31.0 以降が必要です（現在 {version or '不明'}）。"
             )
-        nodes = client.object_info(required_nodes, timeout=object_timeout)
+        with _RUNTIME_LIFECYCLE_LOCK:
+            metadata = _READINESS_CACHE
+            if (metadata is None or not metadata.revision or metadata.runtime_root != selected_root or metadata.process != identity
+                    or metadata.acceleration != acceleration or metadata.system != signature):
+                try:
+                    require_managed_revision(selected_root)
+                    require_accelerator(selected_root)
+                    from modules_forge.minimax_h3_conditioning import install_conditioning
+
+                    install_conditioning(selected_root, verify_only=True)
+                except (OSError, ValueError) as exc:
+                    raise H3BridgeError(str(exc)) from exc
+                optimized, revision = h3_core_optimization_status(selected_root, required_core_commit(acceleration))
+                metadata = _ServerMetadata(selected_root, identity, acceleration, signature, optimized, revision)
+                _READINESS_CACHE = metadata
+            nodes = _cached_object_info(client, required_nodes, metadata, timeout=object_timeout)
         missing_nodes = tuple(sorted(required_nodes - set(nodes)))
-        server_files = server_model_file_status(nodes, acceleration=acceleration)
-        h3_core_optimized, core_revision = h3_core_optimization_status(
-            selected_root, required_core_commit(acceleration)
-        )
-        packages = {
-            str(item.get("name")): str(item.get("installed"))
-            for item in system.get("comfy_package_versions") or []
-            if isinstance(item, dict) and item.get("name") and item.get("installed")
-        }
-        runtime_args = tuple(str(argument) for argument in system.get("argv") or ())
+        server_files = server_model_file_status(nodes, acceleration=acceleration) if check_video_nodes else {}
+        devices = stats.get("devices") or []
         device = devices[0] if devices else {}
         return RuntimeReadiness(
             runtime_root=selected_root,
@@ -1182,25 +1325,25 @@ def inspect_readiness(
             comfy_version=version or None,
             gpu_name=str(device.get("name") or "") or None,
             vram_gib=(float(device["vram_total"]) / 1024**3) if device.get("vram_total") else None,
-            package_versions=packages,
+            package_versions=packages.copy(),
             runtime_args=runtime_args,
             ck_attention_available=ck_attention_available(nodes),
-            core_revision=core_revision,
-            h3_core_optimized=h3_core_optimized,
+            core_revision=metadata.revision,
+            h3_core_optimized=metadata.core_optimized,
             runtime_profile=runtime_profile_from_args(
                 runtime_args,
                 expected_port=urllib.parse.urlsplit(client.server_url).port or 80,
             ),
-            ram_free_gib=(float(system["ram_free"]) / 1024**3) if system.get("ram_free") else None,
-            ram_total_gib=(float(system["ram_total"]) / 1024**3) if system.get("ram_total") else None,
-            commit_free_gib=_local_commit_free_gib(),
+            **_memory_stats(system),
             model_files=files,
             server_model_files=server_files,
             missing_nodes=missing_nodes,
             acceleration=acceleration,
             node_schemas=nodes,
+            _metadata=metadata,
         )
     except H3BridgeError as exc:
+        invalidate_readiness_cache()
         return RuntimeReadiness(
             runtime_root=runtime_root,
             server_url=server_url,
@@ -1260,8 +1403,10 @@ def _runtime_command(
     ]
     if runtime_profile == RUNTIME_PROFILE_RAM:
         command.extend(["--disable-dynamic-vram", "--cache-classic", "--disable-async-offload", "--disable-pinned-memory"])
-    elif runtime_profile == RUNTIME_PROFILE_FAST:
+    elif runtime_profile in {RUNTIME_PROFILE_FAST, RUNTIME_PROFILE_LOW_COMMIT}:
         command.extend(["--async-offload", "2"])
+        if runtime_profile == RUNTIME_PROFILE_LOW_COMMIT:
+            command.append("--disable-pinned-memory")
     else:
         command.extend(["--cache-none", "--disable-async-offload", "--disable-pinned-memory"])
     if runtime_profile != RUNTIME_PROFILE_RAM:
@@ -1349,7 +1494,7 @@ def _start_runtime_locked(
     identity = (runtime_root, normalized_url)
 
     if initial_readiness is None:
-        current = inspect_readiness(runtime_root, normalized_url, acceleration=acceleration)
+        current = inspect_readiness(runtime_root, normalized_url, acceleration=acceleration, check_video_nodes=log_prefix != "p-h3")
     else:
         try:
             initial_root = (
@@ -1397,6 +1542,7 @@ def _start_runtime_locked(
         command.extend(["--extra-model-paths-config", str(write_comfy_config(runtime_root, selected_checkpoint))])
 
     spawned = None
+    invalidate_readiness_cache()
     with _PROCESS_LOCK:
         if _MANAGED_PROCESS is not None and _MANAGED_PROCESS.poll() is None:
             if _MANAGED_PROCESS_IDENTITY != identity:
@@ -1449,7 +1595,7 @@ def _start_runtime_locked(
             time.sleep(1.0)
             if not _server_api_responding(normalized_url):
                 continue
-            last = inspect_readiness(runtime_root, normalized_url, acceleration=acceleration)
+            last = inspect_readiness(runtime_root, normalized_url, acceleration=acceleration, check_video_nodes=log_prefix != "p-h3")
             if last.connected:
                 return last
         raise H3BridgeError(
@@ -1488,6 +1634,7 @@ def _stop_managed_runtime(listener: Any | None = None, *, expected_process: Any 
             return
         process = _MANAGED_PROCESS
         identity = _MANAGED_PROCESS_IDENTITY
+    invalidate_readiness_cache()
     if process is not None and process.poll() is None:
         import psutil
 
@@ -1582,12 +1729,14 @@ def runtime_setup_session(runtime_root: Path, server_url: str = H3_SERVER_URL):
             _stop_managed_runtime(process)
             if server_runtime_root(server_url) is not None:
                 raise H3BridgeError("H3を停止できませんでした。セットアップを中止します。")
+        invalidate_readiness_cache()
         _RUNTIME_SETUP_ACTIVE = True
     # Gradioのgeneratorは別workerで再開され得るため、RLockをyield越しに保持しない。
     try:
         yield
     finally:
         with _RUNTIME_LIFECYCLE_LOCK:
+            invalidate_readiness_cache()
             _RUNTIME_SETUP_ACTIVE = False
 
 
@@ -1611,6 +1760,7 @@ def _restart_runtime_locked(
         raise H3BridgeError(
             f"Forge Neoが生成結果を処理中のため再起動しません（処理中 {active_generations}件）。"
         )
+    invalidate_readiness_cache()
     listening_root = server_runtime_root(normalized_url)
     if listening_root is None:
         return start_runtime(
@@ -1698,6 +1848,24 @@ def restart_runtime(
         return validate_readiness(readiness, runtime_profile)
 
 
+def _check_vae_runtime(readiness: RuntimeReadiness, *, union2: bool = False) -> None:
+    # Keep the live activation/marker and package checks, caching only positive
+    # ancestry results for the exact revision inspected on this process.
+    metadata = readiness._metadata
+
+    def ancestor(commit: str) -> bool:
+        if commit not in metadata.ancestors:
+            if not _git_is_ancestor(metadata.runtime_root, commit, metadata.revision):
+                return False
+            metadata.ancestors.add(commit)
+        return True
+
+    union2_vae.check_runtime(
+        readiness, decode_mode=readiness.acceleration.decode_mode, union2=union2,
+        ancestor=ancestor if metadata is not None and metadata.revision else None,
+    )
+
+
 def validate_readiness(
     readiness: RuntimeReadiness,
     runtime_profile: str = RUNTIME_PROFILE_FAST,
@@ -1705,7 +1873,7 @@ def validate_readiness(
     acceleration = readiness.acceleration
     acceleration.validate()
     try:
-        union2_vae.check_runtime(readiness, decode_mode=acceleration.decode_mode)
+        _check_vae_runtime(readiness)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise H3BridgeError(str(exc)) from exc
     if runtime_profile not in RUNTIME_PROFILES:
@@ -1797,10 +1965,19 @@ def _ensure_ready_locked(
 ) -> RuntimeReadiness:
     if runtime_profile not in RUNTIME_PROFILES:
         raise H3BridgeError(f"未対応のH3 runtime profileです: {runtime_profile}")
-    readiness = inspect_readiness(runtime_root, server_url, acceleration=acceleration)
+    readiness = inspect_readiness(runtime_root, server_url, acceleration=acceleration, refresh=False)
     if readiness.connected:
         acceleration = acceleration or H3Acceleration()
         readiness = ensure_checkpoint_registration(readiness, runtime_root, server_url, log_directory, acceleration, runtime_profile)
+        if {runtime_profile, readiness.runtime_profile} == {RUNTIME_PROFILE_FAST, RUNTIME_PROFILE_LOW_COMMIT}:
+            # Changing the pinned pool needs a restart. The normal restart path
+            # refuses external processes, active work and non-empty queues.
+            from modules_forge.studio_checkpoints import user_comfy_configs
+
+            readiness = _restart_runtime_locked(
+                runtime_root, server_url, log_directory, runtime_profile=runtime_profile, acceleration=acceleration,
+                extra_model_configs=user_comfy_configs(readiness),
+            )
     if not readiness.connected:
         readiness = start_runtime(
             runtime_root,
@@ -2612,7 +2789,49 @@ def mirror_result(
     return target
 
 
-def _estimated_required_free_gib(request: H3Request, runtime_profile: str, runtime_root: Path | None = None) -> float:
+@functools.lru_cache(maxsize=1)
+def _managed_model_sizes() -> dict[str, int]:
+    manifest = runtime_manifest()
+    return {entry["path"]: entry["size"] for group in ("models", "official_int8") for entry in manifest[group]}
+
+
+def _cold_load_commit_gib(
+    request: H3Request, runtime_profile: str, runtime_root: Path | None, ram_total_gib: float | None,
+) -> float:
+    # File-backed weights are not all private commit. Budget one staging copy
+    # of the larger of the encoder and the selected diffusion model.
+    sizes = _managed_model_sizes()
+    mode = "Ref2VA" if request.mode == MODE_REFERENCES else "FL2VA"
+    files = request.acceleration.model_files(MODEL_FILES)
+    model = "/".join(files[mode])
+    encoder_bytes = sizes["/".join(files["Qwen3-VL 32B"])]
+    model_bytes = sizes.get(model, 0)
+    if request.acceleration.checkpoint:
+        model_bytes = Path(request.acceleration.checkpoint).stat().st_size
+    elif not model_bytes and runtime_root is not None:
+        path = model_root(runtime_root) / model
+        if path.is_file():
+            model_bytes = path.stat().st_size
+    staging_gib = max(model_bytes, encoder_bytes) / 1024**3
+    if runtime_profile != RUNTIME_PROFILE_FAST:
+        return staging_gib
+    # ComfyUI 9d14e332, model_management.py: Windows MAX_PINNED_MEMORY.
+    # The pinned pool can coexist with the transient load allocation.
+    if not ram_total_gib:
+        import psutil
+
+        try:
+            ram_total_gib = psutil.virtual_memory().total / 1024**3
+        except (OSError, psutil.Error):
+            # Commit is measurable but the RAM limit is unknown. Budget both weight files.
+            return staging_gib + (model_bytes + encoder_bytes) / 1024**3
+    return staging_gib + 0.40 * ram_total_gib
+
+
+def _estimated_required_free_gib(
+    request: H3Request, runtime_profile: str, runtime_root: Path | None = None, *,
+    for_commit: bool = True, ram_total_gib: float | None = None,
+) -> float:
     if runtime_profile not in RUNTIME_PROFILES:
         raise H3BridgeError(f"未対応のH3 runtime profileです: {runtime_profile}")
     width, height = request.dimensions
@@ -2626,7 +2845,38 @@ def _estimated_required_free_gib(request: H3Request, runtime_profile: str, runti
             if model_path.is_file():
                 model_bytes = model_path.stat().st_size
         control_gib = decoded_video_gib + model_bytes / 1024**3
-    return decoded_video_gib + safety_gib + control_gib
+    cold_gib = _cold_load_commit_gib(request, runtime_profile, runtime_root, ram_total_gib) if for_commit else 0.0
+    return decoded_video_gib + safety_gib + control_gib + cold_gib
+
+
+def select_runtime_profile(request: H3Request, runtime_root: Path, runtime_profile: str = RUNTIME_PROFILE_AUTO) -> str:
+    if runtime_profile != RUNTIME_PROFILE_AUTO:
+        if runtime_profile not in RUNTIME_PROFILES:
+            raise H3BridgeError(f"未対応のH3 runtime profileです: {runtime_profile}")
+        return runtime_profile
+    # Do not bounce a running unpinned server back to fast as soon as commit recovers.
+    metadata = _live_metadata(runtime_root.resolve())
+    if metadata and runtime_profile_from_args(metadata.system[1]) == RUNTIME_PROFILE_LOW_COMMIT:
+        return RUNTIME_PROFILE_LOW_COMMIT
+    commit_free = _local_commit_free_gib()
+    if commit_free is not None and commit_free < _estimated_required_free_gib(request, RUNTIME_PROFILE_FAST, runtime_root):
+        return RUNTIME_PROFILE_LOW_COMMIT
+    return RUNTIME_PROFILE_FAST
+
+
+def _memory_limits(request: H3Request, readiness: RuntimeReadiness, runtime_profile: str):
+    for label, available, for_commit in (
+        ("空き物理RAM", readiness.ram_free_gib, False),
+        ("OS commit余力", readiness.commit_free_gib, True),
+    ):
+        if available is None:
+            continue
+        if not isinstance(available, (int, float)) or not math.isfinite(available) or available < 0:
+            raise H3BridgeError(f"{label}の情報が不正です。backendを再起動してください。")
+        required = _estimated_required_free_gib(
+            request, runtime_profile, readiness.runtime_root, for_commit=for_commit, ram_total_gib=readiness.ram_total_gib,
+        )
+        yield label, float(available), required
 
 
 def orbit_metadata(request: H3Request, identity: dict | None = None) -> dict[str, Any] | None:
@@ -2647,7 +2897,7 @@ def validate_orbit_runtime(readiness: RuntimeReadiness) -> None:
             raise ValueError("Orbitの実行環境を確認できません。")
         orbit_assets.validate_model(readiness.runtime_root)
         client = ComfyH3Client(readiness.server_url)
-        specs = client.object_info({orbit_assets.NODE, "ImageScale"})
+        specs = _cached_object_info(client, {orbit_assets.NODE, "ImageScale"}, readiness._metadata)
         for node, required in (
             (orbit_assets.NODE, {"model", "canonical_path", "size", "sha256", "version", "strength_model"}),
             ("ImageScale", {"image", "width", "height", "crop", "upscale_method"}),
@@ -2684,30 +2934,17 @@ def _validate_request_runtime_constraints(
     if request.control.enabled:
         control_client = ComfyH3Client(readiness.server_url)
         try:
-            union2_vae.check_runtime(
-                readiness, decode_mode=request.acceleration.decode_mode, union2=request.control.is_union2
-            )
+            _check_vae_runtime(readiness, union2=request.control.is_union2)
             fun_control.validate_model(readiness.runtime_root, request.control)
-            fun_control.validate_nodes(control_client.object_info(fun_control.NODES), request.control)
-        except ValueError as exc:
+            fun_control.validate_nodes(_cached_object_info(control_client, fun_control.NODES, readiness._metadata), request.control)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise H3BridgeError(str(exc)) from exc
         finally:
             control_client.close()
-    memory_values = {
-        "空き物理RAM": readiness.ram_free_gib,
-        "OS commit余力": readiness.commit_free_gib,
-    }
-    available_values: dict[str, float] = {}
-    for label, value in memory_values.items():
-        if value is None:
-            continue
-        if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-            raise H3BridgeError(f"{label}の情報が不正です。backendを再起動してください。")
-        available_values[label] = float(value)
-    if not available_values:
+    limits = list(_memory_limits(request, readiness, runtime_profile))
+    if not limits:
         return
-    required_free_gib = _estimated_required_free_gib(request, runtime_profile, readiness.runtime_root)
-    limiting_label, limiting_free_gib = min(available_values.items(), key=lambda item: item[1])
+    limiting_label, limiting_free_gib, required_free_gib = min(limits, key=lambda item: item[1] - item[2])
     if limiting_free_gib >= required_free_gib:
         return
     profile_hint = (
@@ -2715,8 +2952,9 @@ def _validate_request_runtime_constraints(
         if runtime_profile == RUNTIME_PROFILE_FAST
         else "他のアプリを閉じるか、解像度・長さを下げてください。"
     )
+    resource = "空きRAM" if limiting_label == "空き物理RAM" else limiting_label
     raise H3BridgeError(
-        "生成前の空きRAMが不足しています。"
+        f"生成前の{resource}が不足しています。"
         f" 必要目安 {required_free_gib:.1f} GiB / {limiting_label} {limiting_free_gib:.1f} GiB。"
         f" {profile_hint}"
     )
@@ -2734,7 +2972,7 @@ def run_generation(
     server_url: str,
     log_directory: Path,
     output_directory: Path,
-    runtime_profile: str = RUNTIME_PROFILE_FAST,
+    runtime_profile: str = RUNTIME_PROFILE_AUTO,
     poll_seconds: float | None = None,
     *,
     ownership: GPUOwnership | None = None,
@@ -2841,6 +3079,7 @@ def _run_generation(
     }
     verify_snapshot(checkpoint_snapshot)
     orbit_assets.verify(orbit_snapshot)
+    runtime_profile = select_runtime_profile(request, runtime_root, runtime_profile)
     readiness = ensure_ready(
         runtime_root,
         server_url,
@@ -2867,7 +3106,7 @@ def _run_generation(
             verify_snapshot(checkpoint_snapshot)
             verify_snapshot(orbit_model_snapshot)
             orbit_assets.verify(orbit_snapshot)
-            readiness = ensure_ready(
+            readiness = recheck_readiness(readiness) or ensure_ready(
                 runtime_root,
                 server_url,
                 log_directory,
@@ -2885,9 +3124,7 @@ def _run_generation(
             client = ComfyH3Client(server_url, timeout=hybrid.POLL_TIMEOUT_SECONDS if request.acceleration.hybrid.enabled else 15.0)
             if _is_cancelled_job(submission_id):
                 raise H3GenerationCancelled("生成を停止しました。")
-            server_process = _loopback_server_process(server_url)
-            if server_process is None:
-                raise H3BridgeError("H3の送信先processを確認できません。")
+            server_process = submission_process_identity(readiness, server_url)
             verify_snapshot(checkpoint_snapshot)
             verify_snapshot(orbit_model_snapshot)
             orbit_assets.verify(orbit_snapshot)
@@ -2895,7 +3132,7 @@ def _run_generation(
                 "version": 1, "prompt_id": submission_id,
                 "runtime_root": os.fspath(runtime_root.resolve()),
                 "server_url": normalize_loopback_url(server_url),
-                "server_process": {"pid": server_process.pid, "created": server_process.create_time()},
+                "server_process": server_process,
                 "prepared": prepared, "state": "submitting", "cancel_ack": False,
             })
             prompt_id = submission_id
@@ -3388,6 +3625,7 @@ def readiness_html(
     profile_matches = readiness.connected and readiness.runtime_profile == expected_profile
     runtime_text = {
         RUNTIME_PROFILE_FAST: "高速 · Async 2",
+        RUNTIME_PROFILE_LOW_COMMIT: "コミット節約 · Pinned無効 · Async 2",
         RUNTIME_PROFILE_LOW_RAM: "省RAM · Async無効",
         RUNTIME_PROFILE_RAM: "RAM保持 · Pinned/Async無効",
     }.get(readiness.runtime_profile or "", "起動設定 未確認")
@@ -3396,15 +3634,15 @@ def readiness_html(
         if readiness.h3_core_optimized and readiness.core_revision
         else "H3 core 未確認"
     )
-    memory_values = [
-        float(value)
-        for value in (readiness.ram_free_gib, readiness.commit_free_gib)
-        if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
-    ]
-    memory_free_gib = min(memory_values) if memory_values else None
-    recommended_required_gib = _estimated_required_free_gib(
-        H3Request(mode=MODE_TEXT, prompt="ready-check"),
-        expected_profile,
+    try:
+        limits = list(_memory_limits(
+            H3Request(mode=MODE_TEXT, prompt="ready-check", acceleration=readiness.acceleration), readiness, expected_profile,
+        ))
+    except (H3BridgeError, OSError, ValueError) as exc:
+        limits = []
+        validation_error = validation_error or str(exc)
+    memory_label, memory_free_gib, recommended_required_gib = min(
+        limits, key=lambda item: item[1] - item[2], default=("", None, 0.0),
     )
     memory_low = (
         readiness.connected
@@ -3434,7 +3672,7 @@ def readiness_html(
         )
         if readiness.connected and not profile_matches
         else (
-            f"backendは準備完了ですが、メモリ余力が基本構成の目安（約 {recommended_required_gib:.1f} GiB）を下回っています。"
+            f"{memory_label}が基本構成の目安（約 {recommended_required_gib:.1f} GiB）を下回っています。"
             "必要量は生成設定で変わります。"
             f"{memory_hint}"
         )
@@ -3456,7 +3694,7 @@ def readiness_html(
             f'<span data-tone="{"warn" if memory_low else "ready"}" '
             'data-mobile="primary" '
             f'title="{html.escape(ram_detail, quote=True)}">'
-            f'<i></i>RAM余力 {memory_free_gib:.1f} GiB</span>'
+            f'<i></i>{memory_label} {memory_free_gib:.1f} GiB</span>'
         )
     profile_detail = RUNTIME_PROFILE_LABELS.get(readiness.runtime_profile or "", "未対応の起動設定")
     expected_detail = RUNTIME_PROFILE_LABELS[expected_profile]
