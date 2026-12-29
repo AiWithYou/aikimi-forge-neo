@@ -21,10 +21,23 @@ MAX_IMAGE_BYTES = 32 * 1024**2
 
 
 def read_image_bytes(path, *, size_error="ファイルがないか、32MiBを超えています。"):
-    if not path.is_file() or path.stat().st_size > MAX_IMAGE_BYTES:
+    if not path.is_file():
+        raise ClefError(size_error)
+    size = path.stat().st_size
+    if size > MAX_IMAGE_BYTES:
         raise ClefError(size_error)
     with path.open("rb") as stream:
-        data = stream.read(MAX_IMAGE_BYTES + 1)
+        data = stream.read(size + 1)
+        if len(data) > size:
+            chunks = [data]
+            remaining = MAX_IMAGE_BYTES + 1 - len(data)
+            while remaining > 0:
+                chunk = stream.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
     if len(data) > MAX_IMAGE_BYTES:
         raise ClefError(size_error)
     return data

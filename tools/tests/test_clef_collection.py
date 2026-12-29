@@ -59,7 +59,7 @@ def test_image_stage_reads_only_the_source_once(tmp_path, monkeypatch, stage):
             (item,) = snapshot_inputs([record], tmp_path / "run")
             assert item["sha256"] == record["sha256"]
     assert opened == [path]
-    assert reads == [(32 * 1024**2 + 1, len(data))]
+    assert reads == [(len(data) + 1, len(data))]
 
 
 @pytest.mark.parametrize("stage", ["inspect", "snapshot"])
@@ -90,6 +90,23 @@ def test_image_size_limit_before_and_during_read(tmp_path, monkeypatch, stage, c
         with pytest.raises(ClefError, match=r"^画像がないか、32MBを超えています: source\.png$"):
             snapshot_inputs([path], tmp_path / "run")
         assert not (tmp_path / "run" / "inputs").exists()
+
+
+def test_image_read_follows_file_growth_within_limit(tmp_path, monkeypatch):
+    path = image(tmp_path / "source.png")
+    original_open = Path.open
+    extra = b"0" * 16
+
+    def open_file(file, mode="r", *args, **kwargs):
+        if file == path and mode == "rb":
+            with original_open(path, "ab") as stream:
+                stream.write(extra)
+        return original_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    item = inspect_image(path)
+    assert item["bytes"] == path.stat().st_size
+    assert item["bytes"] <= 32 * 1024**2
 
 
 def test_image_byte_and_pixel_limits_are_inclusive(tmp_path):
