@@ -1,9 +1,7 @@
 """FLUX 3 Full FT files: exact architecture, format and content identities."""
 
-import hashlib
 import json
 import math
-import os
 import struct
 import threading
 from collections import OrderedDict
@@ -272,25 +270,17 @@ def inventory(root):
         return []
 
 
-def _file_identity(path, version):
-    if version is not None:
-        return local_assets.file_identity(path)
-    # file_identity requires a version tuple, even for an uncached digest.
-    with path.open("rb") as stream:
-        return {"size": os.fstat(stream.fileno()).st_size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
-
-
 def inspect(root, name):
     path = resolve(root, name)
     version = local_assets.file_version(path)
-    before = _file_identity(path, version)
+    before = local_assets.file_identity(path)
     # Use the same change-time requirement as the SHA-256 cache.
-    key = (path, version, before["sha256"]) if version is not None and version[2] is not None else None
+    key = (path, version, before["sha256"]) if version[2] is not None else None
     with _HEADER_LOCK:
         info = _HEADER_CACHE.get(key)
     if info is None:
         info = header_info(path)
-    if before != _file_identity(path, version) or version != local_assets.file_version(path):
+    if before != local_assets.file_identity(path) or version != local_assets.file_version(path):
         raise Flux3Error("確認中に本体が変更されました。再選択してください。")
     if key is not None:
         with _HEADER_LOCK:

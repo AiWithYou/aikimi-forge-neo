@@ -144,15 +144,14 @@ class Flux3W4A8Tests(unittest.TestCase):
     def test_missing_change_stamp_never_reuses_validation(self):
         self.save(layout_tensors())
         size, mtime, _, inode = local_assets.file_version(self.path)
-        for version in ((size, mtime, None, inode), None):
-            with (
-                self.subTest(version=version),
-                patch.object(local_assets, "file_version", return_value=version),
-                patch.object(checkpoints, "header_info", wraps=checkpoints.header_info) as validate,
-            ):
-                for _ in range(3):
-                    checkpoints.inspect(self.root, self.path.name)
-                self.assertEqual(validate.call_count, 3)
+        version = (size, mtime, None, inode)
+        with (
+            patch.object(local_assets, "file_version", return_value=version),
+            patch.object(checkpoints, "header_info", wraps=checkpoints.header_info) as validate,
+        ):
+            for _ in range(3):
+                checkpoints.inspect(self.root, self.path.name)
+            self.assertEqual(validate.call_count, 3)
 
     def test_returned_identity_cannot_mutate_binding_or_cached_header(self):
         self.save(layout_tensors())
