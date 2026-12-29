@@ -62,7 +62,7 @@ class Runner:
                 else self._runtime.generate(request, progress, check)
             )
             check()
-            references.load(work_dir, request)
+            references.verify(work_dir, request)
             checkpoints.bind(self.root, request)
             if not isinstance(image, Image.Image) or image.size != (request["width"], request["height"]):
                 raise RuntimeError("Ming Image returned an invalid image")

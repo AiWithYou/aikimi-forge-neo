@@ -73,11 +73,21 @@ def snapshot(directory, request):
         path = safe_model_root(directory / name)
         image.save(path, format="PNG")
         names.append(name)
-        hashes.append(hashlib.sha256(path.read_bytes()).hexdigest())
+        with path.open("rb") as stream:
+            hashes.append(hashlib.file_digest(stream, "sha256").hexdigest())
     request.update(images=names, reference_sha256=hashes)
 
 
 def load(directory, request):
+    return _read(directory, request, decode=True)
+
+
+def verify(directory, request):
+    """Recheck the saved references without decoding their pixels again."""
+    _read(directory, request, decode=False)
+
+
+def _read(directory, request, *, decode):
     from PIL import Image
 
     names = validate_inputs(request.get("images", []), internal=True)
@@ -86,14 +96,17 @@ def load(directory, request):
     images = []
     for name, digest in zip(names, hashes, strict=True):
         path = safe_model_root(directory / name)
-        if (
-            not path.is_relative_to(directory)
-            or not path.is_file()
-            or hashlib.sha256(path.read_bytes()).hexdigest() != digest
-        ):
+        if not path.is_relative_to(directory) or not path.is_file():
             raise MingImageError("参照画像が変更されたか、保存条件と一致しません。")
-        with Image.open(path) as image:
-            validate_inputs([image])
-            image.load()
-            images.append(image.convert("RGBA"))
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise MingImageError("参照画像が変更されたか、保存条件と一致しません。")
+            stream.seek(0)
+            with Image.open(stream, formats=("PNG",)) as image:
+                validate_inputs([image])
+                if image.mode != "RGBA":
+                    raise MingImageError("参照画像の保存形式はRGBAである必要があります。")
+                if decode:
+                    image.load()
+                    images.append(image.convert("RGBA"))
     return images
