@@ -112,7 +112,7 @@ def start(values, plan_only, request, confirmed=None):
 def poll(identifier, confirmed, selected, engine, request: gr.Request):
     try:
         if not identifier:
-            return [gr.update()] * 8
+            return (*([gr.update()] * 7), "", gr.update())
         state = STUDIO.status(identifier, owner(request))
         text = f"{state['message']}  経過 {state['elapsed']:.0f} 秒"
         done = state["done"]
@@ -122,34 +122,44 @@ def poll(identifier, confirmed, selected, engine, request: gr.Request):
         return (text, gr.update(interactive=can_start), gr.update(interactive=can_start), gr.update(interactive=not done),
                 gr.update(active=not done),
                 gr.update(choices=choices, value=latest) if done else gr.update(),
-                gr.update(choices=choices, value=None) if done else gr.update(), not done)
+                gr.update(choices=choices, value=None) if done else gr.update(),
+                _assistant_status_html(identifier, state), not done)
     except JobNotFound as exc:
+        from modules.aikimi_status import studio_status_html
+
         # Another session can start a job before this browser sees its completion.
         can_start = selection_matches(confirmed, selected, engine)
         return (str(exc), gr.update(interactive=can_start), gr.update(interactive=can_start),
-                gr.update(interactive=False), gr.update(active=False), gr.update(), gr.update(), False)
+                gr.update(interactive=False), gr.update(active=False), gr.update(), gr.update(),
+                studio_status_html("yue2", "idle", "", job_id=identifier), False)
     except Exception as exc:
-        return str(exc), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+        return (str(exc), *([gr.update()] * 8))
 
 
 def cancel(identifier, request: gr.Request):
     return "停止を要求しました。終了確認中です。" if STUDIO.cancel(identifier, owner(request)) else "この画面で停止できる実行中ジョブはありません。"
 
 
-def assistant_status(identifier, request: gr.Request):
+def _assistant_status_html(identifier, state):
     from modules.aikimi_status import studio_status_html
 
+    stage = state.get("state", "complete") if state["done"] else state.get("stage", "loading")
+    return studio_status_html(
+        "yue2", stage, state.get("message", ""), job_id=identifier, model_name="YuE2 Music",
+        progress=state.get("progress"), result_id="yue2-result-audio" if stage == "complete" else "",
+    )
+
+
+def assistant_status(identifier, request: gr.Request):
     if not identifier:
         return ""
     try:
         state = STUDIO.status(identifier, owner(request))
     except JobNotFound:
+        from modules.aikimi_status import studio_status_html
+
         return studio_status_html("yue2", "idle", "", job_id=identifier)
-    stage = state["state"] if state["done"] else state.get("stage", "loading")
-    return studio_status_html(
-        "yue2", stage, state.get("message", ""), job_id=identifier, model_name="YuE2 Music",
-        progress=state.get("progress"), result_id="yue2-result-audio" if stage == "complete" else "",
-    )
+    return _assistant_status_html(identifier, state)
 
 
 def refresh_history():
@@ -305,9 +315,8 @@ def on_ui_tabs():
             button.click(run, inputs=[*ordered, mode, confirmed], outputs=output_controls,
                          concurrency_limit=1, concurrency_id="aikimi-yue2-submit", trigger_mode="once", **PRIVATE)
         job.change(assistant_status, inputs=job, outputs=assistant, **PRIVATE)
-        timer.tick(poll, inputs=[job, confirmed, checkpoint, engine], outputs=[status, generate, plan, stop, timer, history, comparison, busy], **PRIVATE).then(
-            assistant_status, inputs=job, outputs=assistant, **PRIVATE,
-        )
+        timer.tick(poll, inputs=[job, confirmed, checkpoint, engine],
+                   outputs=[status, generate, plan, stop, timer, history, comparison, assistant, busy], **PRIVATE)
         stop.click(cancel, inputs=job, outputs=status, queue=False, **PRIVATE)
         history.change(load_result, inputs=history, outputs=[audio, score_result, files, warning], **PRIVATE)
         comparison.change(lambda key: load_result(key)[0], inputs=comparison, outputs=audio_b, **PRIVATE)
