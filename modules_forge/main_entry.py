@@ -571,17 +571,14 @@ def refresh_model_loading_parameters(*, refresh: bool = True):
 def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> bool:
     """Accept aliases and save the preset even when the active checkpoint is unchanged."""
     candidate = ckpt_name.strip().strip('"') if isinstance(ckpt_name, str) else ckpt_name
+    remember_paths = ()
     if isinstance(candidate, str) and os.path.isabs(candidate) and os.path.isfile(candidate):
-        from modules_forge.local_assets import local_path, remember
-
-        path = local_path(candidate, suffixes=(".ckpt", ".safetensors", ".gguf"))
-        info = sd_models.get_closet_checkpoint_match(str(path))
+        ckpt_name = str(local_assets.local_path(candidate, suffixes=(".ckpt", ".safetensors", ".gguf")))
+        info = sd_models.get_closet_checkpoint_match(ckpt_name)
         if info is None:
-            info = sd_models.CheckpointInfo(str(path))
+            info = sd_models.CheckpointInfo(ckpt_name)
             info.register()
-        if save:
-            remember("forge_checkpoint", [str(path)])
-        ckpt_name = str(path)
+        remember_paths = (ckpt_name,)
     new_ckpt_info = sd_models.get_closet_checkpoint_match(ckpt_name)
     if new_ckpt_info is None:
         raise ValueError(f"The selected checkpoint is not available: {ckpt_name}")
@@ -591,8 +588,16 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
     preset_name = f"forge_checkpoint_{preset}" if preset is not None else None
     preset_changed = preset_name is not None and ckpt_name != getattr(shared.opts, preset_name, None)
     if save:
-        saved = local_assets.selection("forge")
-        local_assets.save_selection("forge", {**saved, "checkpoints": {**saved.get("checkpoints", {}), preset or shared.opts.forge_preset: str(Path(ckpt_name).resolve())}})
+        selected_preset = preset or shared.opts.forge_preset
+        checkpoint = str(Path(ckpt_name).resolve())
+
+        def update_checkpoint(saved):
+            saved.setdefault("checkpoints", {})[selected_preset] = checkpoint
+            return saved
+
+        local_assets.update_selection(
+            "forge", update_checkpoint, remember_category="forge_checkpoint", remember_paths=remember_paths
+        )
     if not active_changed and not preset_changed:
         refresh_model_loading_parameters(refresh=refresh)
         return False

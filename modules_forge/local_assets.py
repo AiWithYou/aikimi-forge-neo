@@ -9,7 +9,9 @@ import os
 import struct
 import tempfile
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
@@ -237,15 +239,30 @@ def library() -> dict:
         return {}
 
 
+def _save_library(data: dict) -> None:
+    LIBRARY.parent.mkdir(parents=True, exist_ok=True)
+    temporary = LIBRARY.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, LIBRARY)
+
+
+def _remember_paths(data: dict, category: str, paths) -> bool:
+    if not paths:
+        return False
+    previous = data.get(category, [])
+    merged = list(dict.fromkeys([*previous, *paths]))
+    if merged == previous:
+        return False
+    data[category] = merged
+    return True
+
+
 def remember(category: str, paths: list[str]) -> None:
     """Remember only explicitly selected references, never copy or modify weights."""
     with _LOCK:
         data = library()
-        data[category] = list(dict.fromkeys([*data.get(category, []), *paths]))
-        LIBRARY.parent.mkdir(parents=True, exist_ok=True)
-        temporary = LIBRARY.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, LIBRARY)
+        if _remember_paths(data, category, paths):
+            _save_library(data)
 
 
 def selection(engine: str) -> dict:
@@ -253,14 +270,23 @@ def selection(engine: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def save_selection(engine: str, value: dict) -> None:
+def update_selection(engine: str, updater: Callable[[dict], dict], *, remember_category=None, remember_paths=()) -> None:
+    """Update a selection and its optional paths under one lock, saving only changes."""
     with _LOCK:
         data = library()
-        data["selected_" + engine] = value
-        LIBRARY.parent.mkdir(parents=True, exist_ok=True)
-        temporary = LIBRARY.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, LIBRARY)
+        key = "selected_" + engine
+        previous = data.get(key, {})
+        value = updater(deepcopy(previous) if isinstance(previous, dict) else {})
+        changed = remember_category is not None and _remember_paths(data, remember_category, remember_paths)
+        if value != previous:
+            data[key] = value
+            changed = True
+        if changed:
+            _save_library(data)
+
+
+def save_selection(engine: str, value: dict) -> None:
+    update_selection(engine, lambda _: value)
 
 
 def choices(category: str, roots=(), *, folders: bool = False, suffixes=(".safetensors", ".gguf")) -> list:
