@@ -38,6 +38,16 @@ def process_batch(p, input, output_dir, inpaint_mask_dir, args, to_scale=False, 
         inpaint_masks = shared.listfiles(inpaint_mask_dir)
         is_inpaint_batch = bool(inpaint_masks)
 
+        if is_inpaint_batch and len(inpaint_masks) > 1:
+            inpaint_mask_index = {}
+            for mask_path in inpaint_masks:
+                # A mask like foo.bar.mask.png can match both foo and foo.bar.
+                name = os.path.basename(mask_path)
+                dot = name.find(".")
+                while dot > 0:
+                    inpaint_mask_index.setdefault(os.path.normcase(name[:dot]), mask_path)
+                    dot = name.find(".", dot + 1)
+
         if is_inpaint_batch:
             print(f"\nInpaint batch is enabled. {len(inpaint_masks)} masks found.")
 
@@ -84,21 +94,13 @@ def process_batch(p, input, output_dir, inpaint_mask_dir, args, to_scale=False, 
 
         image_path = Path(image)
         if is_inpaint_batch:
-            # try to find corresponding mask for an image using simple filename matching
             if len(inpaint_masks) == 1:
                 mask_image_path = inpaint_masks[0]
             else:
-                # try to find corresponding mask for an image using simple filename matching
-                mask_image_dir = Path(inpaint_mask_dir)
-                masks_found = list(mask_image_dir.glob(f"{image_path.stem}.*"))
-
-                if len(masks_found) == 0:
-                    print(f"Warning: mask is not found for {image_path} in {mask_image_dir}. Skipping it.")
+                mask_image_path = inpaint_mask_index.get(os.path.normcase(image_path.stem))
+                if mask_image_path is None:
+                    print(f"Warning: mask is not found for {image_path} in {inpaint_mask_dir}. Skipping it.")
                     continue
-
-                # it should contain only 1 matching mask
-                # otherwise user has many masks with the same name but different extensions
-                mask_image_path = masks_found[0]
 
             mask_image = images.read(mask_image_path)
             p.image_mask = mask_image
