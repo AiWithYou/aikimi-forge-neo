@@ -42,10 +42,31 @@ class ContractTests(unittest.TestCase):
         ui = self.load_module()
         official = ("標準モデル", "official")
         custom = "local.safetensors"
-        with patch.object(ui.checkpoints, "inventory", side_effect=[(official, (custom, custom)), (official,)]):
+        grouped = {"dit": [official, (custom, custom)], "text": [official]}
+        with patch.object(ui.checkpoints, "inventories", return_value=grouped) as inventories:
             dit, text = ui.refresh_checkpoints(custom, "deleted.safetensors")
+        inventories.assert_called_once_with(ui.core.MODEL_ROOT)
+        self.assertEqual(dit["choices"], grouped["dit"])
+        self.assertEqual(text["choices"], grouped["text"])
         self.assertEqual(dit["value"], custom)
         self.assertEqual(text["value"], "official")
+
+    def test_tab_loads_both_checkpoint_lists_once(self):
+        from unittest.mock import patch
+
+        ui = self.load_module()
+        official = ("標準モデル", "official")
+        grouped = {
+            "dit": [official, ("model.safetensors", "model.safetensors")],
+            "text": [official, ("encoder.safetensors", "encoder.safetensors")],
+        }
+        with patch.object(ui.checkpoints, "inventories", return_value=grouped) as inventories:
+            blocks, _, _ = ui.on_ui_tabs()[0]
+        self.addCleanup(blocks.close)
+        inventories.assert_called_once_with(ui.core.MODEL_ROOT)
+        choices = {item.label: item.choices for item in blocks.blocks.values() if isinstance(item, ui.gr.Dropdown)}
+        self.assertEqual(choices["DiT"], grouped["dit"])
+        self.assertEqual(choices["テキストエンコーダー"], grouped["text"])
 
     def test_shared_job_status(self):
         from unittest.mock import patch

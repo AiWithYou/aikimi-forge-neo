@@ -1,7 +1,7 @@
 """Identify native Ming weights from safetensors headers."""
 
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from modules_forge import local_assets, studio_checkpoints
 
@@ -50,13 +50,23 @@ def validate_name(name):
     return name
 
 
-def resolve(root, name):
+def _resolve_in(directory: Path, name: str) -> Path:
     validate_name(name)
-    directory = safe_model_root(Path(root) / "checkpoints")
-    path = safe_model_root(directory / name)
+    candidate = directory
+    for part in PurePosixPath(name).parts:
+        candidate = candidate / part
+        if candidate.is_symlink() or candidate.is_junction():
+            raise MingImageError("Ming Imageの保存先にリンクやジャンクションは使用できません。")
+    path = candidate.resolve()
     if not path.is_relative_to(directory) or not path.is_file():
         raise MingImageError("選択したモデルが見つかりません。一覧を更新してください。")
     return path
+
+
+def resolve(root, name):
+    validate_name(name)
+    directory = safe_model_root(Path(root) / "checkpoints")
+    return _resolve_in(directory, name)
 
 
 def bind(root, request):
@@ -74,14 +84,25 @@ def bind(root, request):
         request[field] = identity
 
 
-def inventory(root, expected):
-    choices = [("標準モデル", "official")]
-    directory = Path(root) / "checkpoints"
+def inventories(root):
+    groups = {"dit": [("標準モデル", "official")], "text": [("標準モデル", "official")]}
+    try:
+        directory = safe_model_root(Path(root) / "checkpoints")
+        if not directory.is_dir():
+            return groups
+    except (OSError, ValueError):
+        return groups
+
     for path in sorted(directory.rglob("*.safetensors")):
-        name = path.relative_to(directory).as_posix()
         try:
-            if role(resolve(root, name)) == expected:
-                choices.append((name, name))
+            name = path.relative_to(directory).as_posix()
+            resolved = _resolve_in(directory, name)
+            detected = role(resolved)
+            groups[detected].append((name, name))
         except (OSError, ValueError, KeyError, AttributeError):
             continue
-    return choices
+    return groups
+
+
+def inventory(root, expected):
+    return inventories(root).get(expected, [("標準モデル", "official")])

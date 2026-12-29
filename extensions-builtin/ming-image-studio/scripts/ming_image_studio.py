@@ -43,11 +43,12 @@ def readiness(profile):
 
 
 def refresh_checkpoints(dit, text):
-    def refresh(role, current):
-        choices = checkpoints.inventory(core.MODEL_ROOT, role)
+    grouped = checkpoints.inventories(core.MODEL_ROOT)
+
+    def refresh(choices, current):
         return gr.update(choices=choices, value=current if any(v == current for _, v in choices) else "official")
 
-    return refresh("dit", dit), refresh("text", text)
+    return refresh(grouped["dit"], dit), refresh(grouped["text"], text)
 
 
 def swap_dimensions(width, height):
@@ -129,10 +130,9 @@ def on_ui_tabs():
             ready = gr.Markdown(readiness(core.PROFILES[0]), min_width=150)
             setup = gr.Button("モデルを準備", scale=0, min_width=120)
         with gr.Row(elem_id="ming-image-checkpoints") as checkpoints_row:
-            dit = gr.Dropdown(checkpoints.inventory(core.MODEL_ROOT, "dit"), value="official", label="DiT", min_width=190)
-            text = gr.Dropdown(
-                checkpoints.inventory(core.MODEL_ROOT, "text"), value="official", label="テキストエンコーダー", min_width=190
-            )
+            grouped = checkpoints.inventories(core.MODEL_ROOT)
+            dit = gr.Dropdown(grouped["dit"], value="official", label="DiT", min_width=190)
+            text = gr.Dropdown(grouped["text"], value="official", label="テキストエンコーダー", min_width=190)
             refresh = gr.Button("モデル一覧を更新", scale=0, min_width=144)
         prompt = gr.Textbox(label="プロンプト", lines=4, elem_id="ming-image-prompt")
         negative = gr.Textbox(
