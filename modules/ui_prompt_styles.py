@@ -25,11 +25,23 @@ def save_style(name, prompt, negative_prompt):
         return gr.update(visible=False)
 
     existing_style = shared.prompt_styles.styles.get(name)
-    path = existing_style.path if existing_style is not None else None
+    target_path = (
+        existing_style.path
+        if existing_style is not None and existing_style.path
+        else str(shared.prompt_styles.default_path)
+    )
 
-    style = styles.PromptStyle(name, prompt, negative_prompt, path)
+    style = styles.PromptStyle(name, prompt, negative_prompt, target_path)
     shared.prompt_styles.styles[style.name] = style
-    shared.prompt_styles.save_styles()
+    try:
+        if target_path != "do_not_save":
+            shared.prompt_styles.save_styles(paths=[target_path])
+    except Exception:
+        if existing_style is None:
+            shared.prompt_styles.styles.pop(name, None)
+        else:
+            shared.prompt_styles.styles[name] = existing_style
+        raise
 
     return gr.update(visible=True)
 
@@ -39,8 +51,17 @@ def delete_style(name):
     if name == "":
         return
 
-    shared.prompt_styles.styles.pop(name, None)
-    shared.prompt_styles.save_styles()
+    removed = shared.prompt_styles.styles.pop(name, None)
+    if removed is None:
+        return "", "", ""
+
+    target_path = removed.path or str(shared.prompt_styles.default_path)
+    try:
+        if target_path != "do_not_save":
+            shared.prompt_styles.save_styles(paths=[target_path])
+    except Exception:
+        shared.prompt_styles.styles[name] = removed
+        raise
 
     return "", "", ""
 
