@@ -110,8 +110,22 @@ Use this setting to load different LoRAs between the normal pass and the refiner
         p.refiner_checkpoint = refiner_checkpoint
         p.refiner_switch_at = refiner_switch_at
         p.refiner_cfg = None if (refiner_cfg < 1.0) else refiner_cfg
-        shared.opts.set("refiner_lora_replacement", replacements.strip())
-        shared.opts.save(shared.config_filename)
+
+        opts = shared.opts
+        key = "refiner_lora_replacement"
+        had_value = key in opts.data
+        old_value = opts.data.get(key)
+        if not opts.set(key, replacements.strip()):
+            return
+
+        try:
+            opts.save(shared.config_filename)
+        except Exception:
+            if had_value:
+                opts.data[key] = old_value
+            else:
+                opts.data.pop(key, None)
+            raise
 
     @torch.inference_mode()
     def postprocess(self, *args, **kwargs):
