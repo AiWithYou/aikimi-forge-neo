@@ -384,16 +384,17 @@ class UITests(unittest.TestCase):
 
     def test_precision_and_multi_lora_controls_do_not_change_model_or_sampling(self):
         module = self.load_screen()
-        with patch.object(
-            module.local_lora, "inventory", return_value=["first.safetensors", "nested/second.safetensors"]
-        ):
+        choices = ["first.safetensors", "nested/second.safetensors"]
+        with patch.object(module.local_lora, "inventory", return_value=choices) as inventory:
             blocks = module.on_ui_tabs()[0][0]
         self.addCleanup(blocks.close)
+        inventory.assert_called_once_with(module.MODEL_ROOT)
         components = list(blocks.blocks.values())
         precision = next(item for item in components if item.elem_id == "moss-image-precision")
         text = next(item for item in components if item.elem_id == "moss-image-text-precision")
         vae = next(item for item in components if item.elem_id == "moss-image-vae-precision")
         names = next(item for item in components if item.elem_id == "moss-image-loras")
+        edit = next(item for item in components if item.elem_id == "moss-image-edit-lora")
         rows = next(item for item in components if item.elem_id == "moss-image-lora-strengths")
         self.assertEqual(precision.value, "int8")
         self.assertEqual(text.value, "int8")
@@ -402,6 +403,8 @@ class UITests(unittest.TestCase):
         self.assertEqual(vae.value, "FP32")
         self.assertFalse(vae.interactive)
         self.assertEqual(names.value, [])
+        self.assertEqual(names.choices, [(name, name) for name in choices])
+        self.assertEqual(edit.choices, [("選択してください", ""), *names.choices])
         self.assertTrue(names.multiselect)
         self.assertTrue(names.do_not_save_to_config)
         selection = next(event for event in blocks.fns.values() if event.fn is module.select_loras)

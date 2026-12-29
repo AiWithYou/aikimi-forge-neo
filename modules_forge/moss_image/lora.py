@@ -41,14 +41,24 @@ def validate_name(name):
     return name
 
 
+def _resolve_in(directory: Path, name: str) -> Path:
+    validate_name(name)
+    candidate = directory
+    for part in PurePosixPath(name).parts:
+        candidate = candidate / part
+        if candidate.is_symlink() or candidate.is_junction():
+            raise MossImageError("MOSS Imageの保存先にリンクやジャンクションは使用できません。")
+    path = candidate.resolve()
+    if not path.is_relative_to(directory) or not path.is_file():
+        raise ValueError("missing")
+    return path
+
+
 def resolve(root, name):
     validate_name(name)
     try:
         directory = safe_model_root(Path(root) / "loras")
-        path = safe_model_root(directory / name)
-        if not path.is_relative_to(directory) or not path.is_file():
-            raise ValueError("missing")
-        return path
+        return _resolve_in(directory, name)
     except (OSError, ValueError) as error:
         raise MossImageError(
             "LoRAが見つからないか、管理フォルダー外を参照しています。一覧を更新してください。"
@@ -58,12 +68,14 @@ def resolve(root, name):
 def inventory(root):
     try:
         directory = safe_model_root(Path(root) / "loras")
+        if not directory.is_dir():
+            return []
         names = []
         for path in directory.rglob("*.safetensors"):
             name = path.relative_to(directory).as_posix()
             try:
-                resolve(root, name)
-            except ValueError:
+                _resolve_in(directory, name)
+            except (OSError, ValueError):
                 continue
             names.append(name)
         return sorted(names, key=str.casefold)

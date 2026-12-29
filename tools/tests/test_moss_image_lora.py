@@ -201,7 +201,7 @@ class LoraTests(unittest.TestCase):
 
     def test_inventory_nested_names_and_path_free_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             adapter(root / "loras/portraits/style.safetensors")
             adapter(root / "loras/.hidden.safetensors")
             self.assertEqual(self.lora().inventory(root), ["portraits/style.safetensors"])
@@ -213,9 +213,38 @@ class LoraTests(unittest.TestCase):
             self.assertNotIn("path", identity)
             self.assertNotIn(str(root), json.dumps(identity))
 
+    def test_inventory_checks_the_managed_directory_once_and_sorts_visible_files(self):
+        lora = self.lora()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            directory = root / "loras"
+            self.assertEqual(lora.inventory(root), [])
+            self.assertFalse(directory.exists())
+            adapter(directory / "Zebra.safetensors")
+            adapter(directory / "a/b/style.safetensors")
+            adapter(directory / ".hidden/style.safetensors")
+            (directory / ".safetensors").mkdir()
+            (directory / "folder.safetensors").mkdir()
+            with patch.object(lora, "safe_model_root", wraps=lora.safe_model_root) as check:
+                self.assertEqual(lora.inventory(root), ["a/b/style.safetensors", "Zebra.safetensors"])
+            check.assert_called_once_with(directory)
+
+    def test_inventory_and_resolution_reject_links_at_every_level(self):
+        lora = self.lora()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / "models/moss"
+            directory = root / "loras"
+            file = adapter(directory / "nested/style.safetensors")
+            for link in (root.parent, root, directory, file.parent, file):
+                method = "is_symlink" if link == file else "is_junction"
+                with self.subTest(link=link), patch.object(Path, method, lambda path, link=link: path == link):
+                    self.assertEqual(lora.inventory(root), [])
+                    with self.assertRaisesRegex(lora.MossImageError, "LoRAが見つからない"):
+                        lora.resolve(root, "nested/style.safetensors")
+
     def test_paths_and_redirecting_files_are_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             for name in (
                 "../private.safetensors",
                 "C:/private.safetensors",
@@ -233,6 +262,7 @@ class LoraTests(unittest.TestCase):
                 self.skipTest("symlinks unavailable")
             with self.assertRaises(ValueError):
                 self.lora().resolve(root, "link.safetensors")
+            self.assertEqual(self.lora().inventory(root), [])
 
     def test_bind_detects_same_size_same_timestamp_replacement(self):
         lora = self.lora()
