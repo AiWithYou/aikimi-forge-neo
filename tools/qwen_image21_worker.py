@@ -56,15 +56,15 @@ class GenerationCancelled(RuntimeError):
     """A cooperative cancellation invalidates any partially used model cache."""
 
 
-def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_json(path: Path, payload: dict[str, Any], *, fsync: bool = True) -> None:
     from modules_forge.yue2_studio.core import atomic_json
 
-    atomic_json(path, payload)
+    atomic_json(path, payload, fsync=fsync)
 
 
 def _progress(job: Path, stage: str, message: str, progress: float, **extra: Any) -> None:
     event = {"stage": stage, "message": message, "progress": max(0.0, min(1.0, progress)), **extra}
-    _atomic_json(job / "progress.json", event)
+    _atomic_json(job / "progress.json", event, fsync=(stage == "complete"))
     if _PROGRESS_STDOUT.get():
         sys.stdout.write(EVENT_PREFIX + json.dumps(event, ensure_ascii=False) + "\n")
         sys.stdout.flush()

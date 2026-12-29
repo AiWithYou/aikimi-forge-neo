@@ -158,6 +158,14 @@ class WorkerJobTests(unittest.TestCase):
             result = worker.resident_run(self.payload)
         return result, loader
 
+    def test_progress_only_fsyncs_on_completion(self):
+        with mock.patch.object(os, "fsync") as fsync:
+            worker._progress(self.job, "loading", "loading model", 0.05)
+            worker._progress(self.job, "sampling", "sampling", 0.5)
+            fsync.assert_not_called()
+            worker._progress(self.job, "complete", "done", 1.0)
+            fsync.assert_called_once()
+
     def test_resident_progress_is_file_only_unless_debug_and_cli_still_emits_events(self):
         self.request["steps"] = 50
         self.pipe.timesteps = list(range(50))
@@ -170,6 +178,7 @@ class WorkerJobTests(unittest.TestCase):
                 self.subTest(mode=mode),
                 mock.patch.object(worker, "_load_runtime", return_value=self.runtime),
                 mock.patch.object(worker, "_atomic_json", wraps=worker._atomic_json) as write,
+                mock.patch.object(os, "fsync", wraps=os.fsync) as fsync,
                 redirect_stdout(io.StringIO()) as output,
                 mock.patch.object(output, "flush", wraps=output.flush) as flush,
             ):
@@ -178,6 +187,7 @@ class WorkerJobTests(unittest.TestCase):
                         self.assertEqual(worker.main(), 0)
                 else:
                     worker.resident_run({**self.payload, "verbose_progress": mode == "debug"})
+                self.assertEqual(fsync.call_count, 3)  # metadata.json, result.json and complete progress
                 events = [event for (path, event), _ in write.call_args_list if path.name == "progress.json"]
                 self.assertEqual(sum(e["stage"] == "sampling" for e in events), 50)
                 self.assertEqual(events[-1]["stage"], "complete")
