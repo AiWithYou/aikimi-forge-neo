@@ -10,10 +10,11 @@ import stat
 import threading
 import uuid
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
 from functools import lru_cache, partial
 from itertools import islice
 from pathlib import Path
+from sys import getsizeof
 
 from PIL import Image, ImageOps
 
@@ -194,12 +195,63 @@ def _png_text(stream):
         yield key.decode("latin1"), value.decode("utf-8" if kind == b"iTXt" else "latin1", errors="replace")
 
 
-@lru_cache(maxsize=256)
+class _MetadataCache:
+    """Shared LRU for public PNG and JSON fields. File I/O stays outside the lock."""
+
+    def __init__(self, max_entries=8192, max_bytes=16 * 1024 * 1024):
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._entries = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            return entry[0].copy()
+
+    def put(self, key, fields):
+        # Charge the key and fields, including the larger of native and UTF-8 text sizes.
+        size = getsizeof(key) + sum(map(getsizeof, key)) + getsizeof(fields)
+        for name, value in fields.items():
+            size += getsizeof(name) + max(getsizeof(value), len(value.encode("utf-8", "surrogatepass")))
+        size += getsizeof((fields, size)) + getsizeof(size)
+        if size > min(64 * 1024, self._max_bytes):
+            return
+        with self._lock:
+            if key in self._entries:  # Another reader filled the same version.
+                self._entries.move_to_end(key)
+                return
+            self._entries[key] = fields.copy(), size
+            self._bytes += size
+            while self._entries and (
+                len(self._entries) > self._max_entries or self._bytes + getsizeof(self._entries) > self._max_bytes
+            ):
+                _, (_, removed) = self._entries.popitem(last=False)
+                self._bytes -= removed
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
+
+_METADATA_CACHE = _MetadataCache()
+
+
 def _png_fields(path, size, modified):
+    key = ("png", os.path.normcase(str(path)), size, modified)
+    cached = _METADATA_CACHE.get(key)
+    if cached is not None:
+        return cached
     fields = {}
     with open_regular(path) as stream:
-        for key, data in _png_text(stream):
-            if key == "parameters":
+        info = os.fstat(stream.fileno())
+        for name, data in _png_text(stream):
+            if name == "parameters":
                 text, _, options = data.rpartition("\nSteps:")
                 prompt, _, negative = (text if options else data).partition("\nNegative prompt:")
                 fields.update(prompt=_public(prompt.strip()), negative_prompt=_public(negative.strip()))
@@ -208,22 +260,30 @@ def _png_fields(path, size, modified):
                         dict(pair.split(": ", 1) for pair in ("Steps:" + options).strip().split(", ") if ": " in pair),
                         fields,
                     )
-            elif key in {"hyperweave", "ming_image", "moss_image", "qwen", "qwen_image21", "prompt", "flux3_klein"}:
+            elif name in {"hyperweave", "ming_image", "moss_image", "qwen", "qwen_image21", "prompt", "flux3_klein"}:
                 try:
                     parsed = json.loads(data)
                 except (ValueError, RecursionError):
                     continue
-                if key == "prompt":
+                if name == "prompt":
                     _comfy(parsed, fields)
                 else:
                     _collect(parsed, fields)
+    if (info.st_size, info.st_mtime_ns) == (size, modified):
+        _METADATA_CACHE.put(key, fields)
     return fields
 
 
-@lru_cache(maxsize=256)
 def _sidecar_fields(path, identity):
+    key = ("sidecar", os.path.normcase(str(path)), identity)
+    cached = _METADATA_CACHE.get(key)
+    if cached is not None:
+        return cached
     fields = {}
     _collect(read_json(path, 262144), fields)
+    info = path.stat()
+    if (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino) == identity:
+        _METADATA_CACHE.put(key, fields)
     return fields
 
 
@@ -336,7 +396,11 @@ class Gallery:
                 sidecar = path.parent / name
                 safe = managed_path(self.root, sidecar.relative_to(self.root).as_posix())
                 info_json = safe.stat()
-                fields.update(_sidecar_fields(safe, (info_json.st_mtime_ns, info_json.st_ctime_ns, info_json.st_size, info_json.st_ino)))
+                fields.update(
+                    _sidecar_fields(
+                        safe, (info_json.st_mtime_ns, info_json.st_ctime_ns, info_json.st_size, info_json.st_ino)
+                    )
+                )
             except (OSError, ValueError):
                 continue
         if path.suffix.lower() == ".png":

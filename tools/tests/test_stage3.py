@@ -31,6 +31,184 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(file.exists())
         self.assertEqual(gallery.list_items()["total"], 0)
 
+    def test_gallery_reuses_metadata_across_large_searches(self):
+        from modules_forge import aikimi_gallery as gallery
+
+        folder = self.root / "outputs"
+        folder.mkdir()
+        resolved_folder = folder.resolve()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("parameters", "ocean\nSteps: 20")
+        image = folder / "0.png"
+        Image.new("RGB", (1, 1)).save(image, pnginfo=metadata)
+        png = image.read_bytes()
+        for index in range(300):
+            (folder / f"{index}.png").write_bytes(png)
+            (folder / f"{index}.json").write_text(json.dumps({"model": f"coral-{index}", "seed": index}))
+        gallery._METADATA_CACHE.clear()
+        with (
+            mock.patch.object(gallery, "open_regular", wraps=gallery.open_regular) as opened,
+            mock.patch.object(gallery, "read_json", wraps=gallery.read_json) as read,
+        ):
+            first = gallery.Gallery(self.root).list_items(query="ocean", limit=40)
+            self.assertEqual(first["total"], 300)
+            first_opens = sum(call.args[0].parent == resolved_folder for call in opened.call_args_list)
+            first_reads = sum(call.args[0].parent == resolved_folder for call in read.call_args_list)
+            self.assertEqual((first_opens, first_reads), (300, 300))
+            opened.reset_mock()
+            read.reset_mock()
+            second = gallery.Gallery(self.root).list_items(query="ocean", limit=40)
+            second_opens = sum(call.args[0].parent == resolved_folder for call in opened.call_args_list)
+            second_reads = sum(call.args[0].parent == resolved_folder for call in read.call_args_list)
+        self.assertEqual((second_opens, second_reads), (0, 0))
+        self.assertEqual(second, first)
+
+    def test_gallery_metadata_cache_bounds_and_copies(self):
+        from modules_forge.aikimi_gallery import _MetadataCache
+
+        cache = _MetadataCache(max_entries=2)
+        fields = {"prompt": "ocean"}
+        cache.put(("a",), fields)
+        fields.clear()
+        cache.put(("b",), {})
+        cached = cache.get(("a",))
+        self.assertEqual(cached, {"prompt": "ocean"})
+        cached.clear()
+        cache.put(("c",), {})
+        self.assertIsNone(cache.get(("b",)))
+        self.assertEqual(cache.get(("a",)), {"prompt": "ocean"})
+        self.assertEqual(cache.get(("c",)), {})
+
+        cache = _MetadataCache(max_bytes=3000)
+        for key in ("a", "b", "b"):
+            cache.put((key,), {"prompt": "x" * 1500})
+        self.assertIsNone(cache.get(("a",)))
+        self.assertIsNotNone(cache.get(("b",)))
+        self.assertLessEqual(cache._bytes, 3000)
+        cache = _MetadataCache()
+        cache.put(("large",), {"prompt": "x" * (64 * 1024 + 1)})
+        cache.put(("utf8",), {"prompt": "海" * 12000, "negative_prompt": "空" * 12000})
+        self.assertIsNone(cache.get(("large",)))
+        self.assertIsNone(cache.get(("utf8",)))
+        self.assertEqual(cache._bytes, 0)
+
+    def test_gallery_refreshes_modified_and_replaced_metadata(self):
+        import os
+
+        from modules_forge import aikimi_gallery as gallery
+
+        image = self.root / "outputs/scene.png"
+        image.parent.mkdir()
+        sidecar = image.with_suffix(".json")
+        gallery._METADATA_CACHE.clear()
+        instance = gallery.Gallery(self.root)
+        for change, prompt, seed in (("initial", "sky", 1), ("modify", "sea cloud", 2), ("replace", "golden sunrise", 3)):
+            metadata = PngImagePlugin.PngInfo()
+            metadata.add_text("parameters", prompt + "\nSteps: 20")
+            for path in (image, sidecar):
+                previous = path.stat() if path.exists() else None
+                target = path.with_stem("new") if change == "replace" else path
+                if path == image:
+                    Image.new("RGB", (1, 1)).save(target, pnginfo=metadata)
+                else:
+                    target.write_text(json.dumps({"seed": seed}))
+                if change == "modify" and previous:
+                    os.utime(target, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000_000))
+                elif change == "replace" and previous:
+                    os.utime(target, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                if target != path:
+                    target.replace(path)
+            with self.subTest(change=change):
+                fields = instance.list_items()["items"][0]["metadata"]
+                self.assertEqual((fields["prompt"], fields["seed"]), (prompt, str(seed)))
+
+    def test_gallery_caches_only_sanitized_public_fields(self):
+        from modules_forge import aikimi_gallery as gallery
+
+        path = self.root / "outputs/scene.png"
+        path.parent.mkdir()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("parameters", "ocean token=hidden\nSteps: 20")
+        Image.new("RGB", (1, 1)).save(path, pnginfo=metadata)
+        path.with_suffix(".json").write_text('{"model":"coral","text":"/opt/private","other":"hidden"}')
+        gallery._METADATA_CACHE.clear()
+        instance = gallery.Gallery(self.root)
+        with mock.patch.object(gallery._METADATA_CACHE, "put", wraps=gallery._METADATA_CACHE.put) as put:
+            self.assertEqual(instance.list_items(query="coral")["total"], 1)
+            self.assertCountEqual(
+                [call.args[1] for call in put.call_args_list],
+                [
+                    {"model": "coral", "text": ""},
+                    {"prompt": "ocean token=<redacted>", "negative_prompt": "", "steps": "20"},
+                ],
+            )
+        sidecar = path.with_suffix(".json").resolve()
+        original_read_json = gallery.read_json
+
+        def forbid_sidecar(target, *args, **kwargs):
+            if target == sidecar:
+                raise PermissionError
+            return original_read_json(target, *args, **kwargs)
+
+        with (
+            mock.patch.object(gallery, "managed_path", wraps=gallery.managed_path) as validate,
+            mock.patch.object(gallery, "open_regular", side_effect=PermissionError),
+            mock.patch.object(gallery, "read_json", side_effect=forbid_sidecar),
+        ):
+            self.assertEqual(instance.list_items(query="ocean")["total"], 1)
+            validate.assert_any_call(instance.root, "outputs/scene.json")
+
+    def test_gallery_metadata_cache_handles_concurrent_searches(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from modules_forge import aikimi_gallery as gallery
+
+        folder = self.root / "outputs"
+        folder.mkdir()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("parameters", "horizon\nSteps: 10")
+        image = folder / "0.png"
+        Image.new("RGB", (1, 1)).save(image, pnginfo=metadata)
+        png = image.read_bytes()
+        for index in range(80):
+            (folder / f"{index}.png").write_bytes(png)
+            (folder / f"{index}.json").write_text(json.dumps({"seed": index}))
+        gallery._METADATA_CACHE.clear()
+        instance = gallery.Gallery(self.root)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: instance.list_items(query="horizon", limit=10), range(16)))
+        expected = results[0]
+        self.assertEqual(expected["total"], 80)
+        for result in results[1:]:
+            self.assertEqual(result, expected)
+        self.assertLessEqual(len(gallery._METADATA_CACHE._entries), gallery._METADATA_CACHE._max_entries)
+        self.assertLessEqual(
+            gallery._METADATA_CACHE._bytes + __import__("sys").getsizeof(gallery._METADATA_CACHE._entries),
+            gallery._METADATA_CACHE._max_bytes,
+        )
+
+    def test_gallery_skips_caching_when_file_changes_during_read(self):
+        from modules_forge import aikimi_gallery as gallery
+
+        path = self.root / "outputs/scene.png"
+        path.parent.mkdir()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("parameters", "ocean\nSteps: 20")
+        Image.new("RGB", (1, 1)).save(path, pnginfo=metadata)
+        sidecar = path.with_suffix(".json")
+        sidecar.write_text('{"prompt":"coral"}')
+        path = path.resolve()
+        sidecar = sidecar.resolve()
+        gallery._METADATA_CACHE.clear()
+        info_png = path.stat()
+        info_json = sidecar.stat()
+        with mock.patch.object(gallery._METADATA_CACHE, "put", wraps=gallery._METADATA_CACHE.put) as put:
+            gallery._png_fields(path, info_png.st_size + 1, info_png.st_mtime_ns)
+            gallery._sidecar_fields(
+                sidecar, (info_json.st_mtime_ns, info_json.st_ctime_ns, info_json.st_size + 1, info_json.st_ino)
+            )
+        put.assert_not_called()
+
     def test_gallery_validates_only_page_files_and_existing_sidecars(self):
         from unittest.mock import patch
 
