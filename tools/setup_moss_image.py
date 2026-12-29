@@ -214,9 +214,7 @@ def run(
     with_dmd=False,
 ):
     value = manifest()
-    request = core.validate_request(
-        {"prompt": "setup", "seed": 0, "precision": precision, "text_precision": text_precision}
-    )
+    core.validate_request({"prompt": "setup", "seed": 0, "precision": precision, "text_precision": text_precision})
     root = core.safe_model_root(root)
     plan = download_plan(precision=precision, text_precision=text_precision, with_dmd=with_dmd)
     targets = [(spec, target_path(root, spec["path"])) for spec in plan]
@@ -235,7 +233,7 @@ def run(
     if not core.runtime_ready(root):
         raise MossImageSetupError("MOSS Imageの実行環境を検証できませんでした。")
     if runtime_only:
-        return {**result, "ok": True, "runtime_ready": True, "model_ready": core.model_ready(root, request)}
+        return {**result, "ok": True, "runtime_ready": True, "model_ready": None}
     if download is None:
         from huggingface_hub import hf_hub_download
 

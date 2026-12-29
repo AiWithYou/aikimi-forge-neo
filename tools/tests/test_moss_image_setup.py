@@ -14,7 +14,7 @@ class MossImageSetupTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name) / "model"
+        self.root = Path(temporary.name).resolve() / "model"
         self.data = b"verified model"
         self.spec = {
             "path": "transformer/model.safetensors",
@@ -119,10 +119,14 @@ class MossImageSetupTests(unittest.TestCase):
             self.assertGreater(item["size"], 0)
 
     def test_runtime_only_skips_weights_without_reporting_the_model_ready(self):
-        with patch.object(setup.core, "model_ready", return_value=False):
-            value = setup.run(root=self.root, runtime_only=True, download=Mock())
+        download = Mock()
+        with patch.object(setup.core, "model_ready") as model_ready:
+            value = setup.run(root=self.root, runtime_only=True, download=download)
+        self.assertTrue(value["ok"])
         self.assertTrue(value["runtime_ready"])
-        self.assertFalse(value["model_ready"])
+        model_ready.assert_not_called()
+        self.assertIsNone(value["model_ready"])
+        download.assert_not_called()
         self.assertFalse((self.root / ".forge-moss-image.json").exists())
 
     def test_selected_precision_is_passed_to_download_plan(self):

@@ -344,8 +344,16 @@ def run(
                 download_asset(root, spec)
         prepare_runtime(root, report=report)
         ready = runtime_ready(root)
-        models = core.model_ready(root, {"model": model, "precision": precision, "pup": with_pup})
-        components = core.components_ready(root, {"model": model, "precision": precision, "pup": with_pup})
+        request = {"model": model, "precision": precision, "pup": with_pup}
+        if runtime_only:
+            components = None
+            models = None
+        elif components_only:
+            components = core.components_ready(root, request)
+            models = None
+        else:
+            models = core.model_ready(root, request)
+            components = True if models else core.components_ready(root, request)
         return {
             "ok": bool(ready and (runtime_only or (components if components_only else models))),
             "runtime_ready": ready,

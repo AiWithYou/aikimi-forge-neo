@@ -9,6 +9,23 @@ from tools import setup_ming_image as setup
 
 
 class SetupTests(unittest.TestCase):
+    def test_runtime_only_skips_model_verification(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(setup, "prepare_runtime"),
+            patch.object(setup.core, "runtime_ready", return_value=True) as runtime_ready,
+            patch.object(setup.core, "model_ready") as model_ready,
+            patch.object(setup, "install_models") as install_models,
+        ):
+            root = Path(folder).resolve()
+            result = setup.run(root=root, runtime_only=True)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["runtime_ready"])
+        runtime_ready.assert_called_once_with(root)
+        model_ready.assert_not_called()
+        self.assertIsNone(result["model_ready"])
+        install_models.assert_not_called()
+
     def test_verified_plan(self):
         files = setup.download_plan(profile="comfy_org_w4a8")
         self.assertEqual(len(files), 3)
