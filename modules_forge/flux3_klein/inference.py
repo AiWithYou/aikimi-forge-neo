@@ -2,13 +2,14 @@
 
 import hashlib
 import importlib
+import io
 import json
 import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-from PIL import Image, PngImagePlugin
+from PIL import Image, PngImagePlugin, UnidentifiedImageError
 
 from . import checkpoints, conditioning, lora
 from .paths import canonical_path
@@ -146,13 +147,18 @@ class Runner:
         for index, path in enumerate(request.get("images") or []):
             check()
             path = Path(path)
-            with Image.open(path) as opened:
-                image = opened.copy()
-                image.info = opened.info.copy()
+            data = path.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            try:
+                with Image.open(io.BytesIO(data)) as opened:
+                    image = opened.copy()
+                    image.info = opened.info.copy()
+            except UnidentifiedImageError as exc:
+                raise UnidentifiedImageError(f"cannot identify image file {str(path)!r}") from exc
+            # Pillow can retain the BytesIO on the source image after the context exits.
+            del opened, data
             images.append(image)
-            references.append(
-                {"index": index, "name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-            )
+            references.append({"index": index, "name": path.name, "sha256": digest})
         prepared = conditioning.prepare_images(images, request.get("width"), request.get("height"))
         if self._runtime is None:
             progress("initializing")
