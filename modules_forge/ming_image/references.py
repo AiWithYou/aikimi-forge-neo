@@ -8,6 +8,8 @@ import hashlib
 import io
 import re
 
+from modules_forge.local_assets import save_png_with_sha256
+
 from .core import MingImageError, safe_model_root
 
 
@@ -71,10 +73,8 @@ def snapshot(directory, request):
         image.info.clear()
         name = f"reference-{index}.png"
         path = safe_model_root(directory / name)
-        image.save(path, format="PNG")
+        hashes.append(save_png_with_sha256(image, path))
         names.append(name)
-        with path.open("rb") as stream:
-            hashes.append(hashlib.file_digest(stream, "sha256").hexdigest())
     request.update(images=names, reference_sha256=hashes)
 
 

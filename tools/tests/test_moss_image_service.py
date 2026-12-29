@@ -1,6 +1,7 @@
 """MOSS jobs publish validated PNGs and hold the GPU until the worker is idle."""
 
 import hashlib
+import io
 import json
 import os
 import stat
@@ -43,6 +44,27 @@ def mock_lease():
     lease = Mock()
     lease.release.side_effect = lambda **kwargs: kwargs.get("before_unlock", lambda: None)()
     return lease
+
+
+def forbid_snapshot_reads():
+    """Path.read_bytes() also goes through Path.open("rb")."""
+    original_open = Path.open
+
+    def checked_open(path, mode="r", *args, **kwargs):
+        if path.match("reference-*.png") and "r" in mode:
+            raise AssertionError(f"snapshot reread: {path.name}")
+        return original_open(path, mode, *args, **kwargs)
+
+    return patch.object(Path, "open", checked_open)
+
+
+def check_snapshot_files(test, root, request, expected):
+    for name, digest, image in zip(request["images"], request["reference_sha256"], expected, strict=True):
+        baseline = io.BytesIO()
+        image.save(baseline, format="PNG")
+        data = (root / name).read_bytes()
+        test.assertEqual(data, baseline.getvalue())
+        test.assertEqual(digest, hashlib.sha256(data).hexdigest())
 
 
 def guard_reference_reads(test, opened):
@@ -159,7 +181,8 @@ class ServiceTests(unittest.TestCase):
                 result = service.poll(job_id)
                 with self.subTest(job=index):
                     self.assertEqual(
-                        result["status"], "error" if index == 3 else "complete",
+                        result["status"],
+                        "error" if index == 3 else "complete",
                         (directory / "run.log").read_text(encoding="utf-8"),
                     )
                     self.assertNotIn("verified_hashes", result)
@@ -168,6 +191,46 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(reads, 1 if index == 3 else 0)
             self.assertEqual(parent.call_count, 2)
         self.assertEqual(launches, [False, True, False, True])
+
+    def test_snapshot_hashes_white_composited_rgb_in_order_without_rereading(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = Image.new("RGBA", (32, 16), (255, 0, 0, 128))
+        source.putpixel((0, 0), (0, 0, 0, 0))
+        source.getexif()[274] = 6
+        expected = Image.new("RGB", (16, 32), (255, 127, 127))
+        expected.putpixel((15, 0), (255, 255, 255))
+        second = Image.new("RGB", (16, 16), "blue")
+        request = {"images": [source, second]}
+        with forbid_snapshot_reads():
+            references.snapshot(root, request)
+        self.assertEqual(request["images"], ["reference-0.png", "reference-1.png"])
+        check_snapshot_files(self, root, request, [expected, second])
+        self.assertEqual(source.getpixel((0, 0)), (0, 0, 0, 0))
+
+    def test_snapshot_removes_partial_png_on_write_failure(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = Image.new("RGB", (16, 16), "blue")
+        request = {"images": [source]}
+
+        def fail_save(image, destination, **kwargs):
+            if isinstance(destination, Path):
+                destination.write_bytes(b"partial")
+            else:
+                destination.write(b"partial")
+            raise OSError("write failed")
+
+        with patch.object(Image.Image, "save", fail_save), self.assertRaisesRegex(OSError, "write failed"):
+            references.snapshot(root, request)
+        self.assertFalse((root / "reference-0.png").exists())
+        self.assertEqual(request, {"images": [source]})
+        self.assertEqual(source.getpixel((0, 0)), (0, 0, 255))
+
+    def test_failed_open_keeps_existing_file(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "reference-0.png"
+        path.write_bytes(b"original")
+        with patch.object(Path, "open", side_effect=PermissionError), self.assertRaises(PermissionError):
+            local_assets.save_png_with_sha256(Image.new("RGB", (16, 16)), path)
+        self.assertEqual(path.read_bytes(), b"original")
 
     def test_reference_pixels_are_loaded_only_before_generation(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -306,7 +369,10 @@ class ServiceTests(unittest.TestCase):
                 path.write_bytes(b"other")
                 with patch("modules_forge.gpu_ownership.GPUOwnership") as ownership:
                     with self.assertRaisesRegex(ValueError, "変更"):
-                        service.start({"prompt": "cat", "checkpoint": path.name, "precision": "bf16"}, checkpoint_identity=identity)
+                        service.start(
+                            {"prompt": "cat", "checkpoint": path.name, "precision": "bf16"},
+                            checkpoint_identity=identity,
+                        )
                     ownership.assert_not_called()
 
     def test_redirected_output_ancestor_is_rejected_before_gpu(self):
@@ -385,7 +451,10 @@ class ServiceTests(unittest.TestCase):
             service.worker = Mock()
             service.worker.result.side_effect = lambda: events.append("idle") or {"ok": True}
             lease = mock_lease()
-            lease.release.side_effect = lambda **kwargs: (events.append("released"), kwargs.get("before_unlock", lambda: None)())
+            lease.release.side_effect = lambda **kwargs: (
+                events.append("released"),
+                kwargs.get("before_unlock", lambda: None)(),
+            )
             job = {"id": "job", "directory": temporary, "status": "running", "error": ""}
             service.jobs["job"] = job
             with patch("modules_forge.gpu_ownership.release_forge_vram"), patch("modules_forge.gpu_residency.register"):
@@ -404,7 +473,10 @@ class ServiceTests(unittest.TestCase):
             service.worker.start.side_effect = RuntimeError("spawn failed")
             service.worker.close.side_effect = lambda: events.append("stopped")
             lease = mock_lease()
-            lease.release.side_effect = lambda **kwargs: (events.append("released"), kwargs.get("before_unlock", lambda: None)())
+            lease.release.side_effect = lambda **kwargs: (
+                events.append("released"),
+                kwargs.get("before_unlock", lambda: None)(),
+            )
             job = {"id": "job", "directory": temporary, "status": "running", "error": ""}
             with patch("modules_forge.gpu_ownership.release_forge_vram"), patch("modules_forge.gpu_residency.register"):
                 service.execute(job, lease)
@@ -447,7 +519,10 @@ class ServiceTests(unittest.TestCase):
 
             service.worker.close.side_effect = stop
             lease = mock_lease()
-            lease.release.side_effect = lambda **kwargs: (events.append("released"), kwargs.get("before_unlock", lambda: None)())
+            lease.release.side_effect = lambda **kwargs: (
+                events.append("released"),
+                kwargs.get("before_unlock", lambda: None)(),
+            )
             job = {"id": "job", "directory": temporary, "status": "running", "error": ""}
             with (
                 patch("modules_forge.gpu_ownership.release_forge_vram"),
@@ -491,7 +566,10 @@ class ServiceTests(unittest.TestCase):
 
             service.worker.close.side_effect = stop
             lease = mock_lease()
-            lease.release.side_effect = lambda **kwargs: (events.append("released"), kwargs.get("before_unlock", lambda: None)())
+            lease.release.side_effect = lambda **kwargs: (
+                events.append("released"),
+                kwargs.get("before_unlock", lambda: None)(),
+            )
 
             def validate(_directory):
                 self.assertIn("中断", service.cancel("job"))
@@ -507,7 +585,9 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(events, ["stopped", "released"])
             self.assertFalse((root / "output.png").exists())
             self.assertFalse((root / ".output.png.tmp").exists())
-            self.assertEqual(json.loads((root / "result.json").read_text(encoding="utf-8")), {"status": "cancelled", "error": ""})
+            self.assertEqual(
+                json.loads((root / "result.json").read_text(encoding="utf-8")), {"status": "cancelled", "error": ""}
+            )
             service.worker.close.assert_called_once()
 
     def test_worker_failure_after_png_save_removes_output_only_after_stop(self):

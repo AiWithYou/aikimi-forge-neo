@@ -9,6 +9,8 @@ import io
 import math
 import re
 
+from modules_forge.local_assets import save_png_with_sha256
+
 from .core import MossImageError, safe_model_root
 
 
@@ -73,10 +75,8 @@ def snapshot(directory, request):
         image.alpha_composite(rgba)
         name = f"reference-{index}.png"
         path = safe_model_root(directory / name)
-        image.convert("RGB").save(path, format="PNG")
+        hashes.append(save_png_with_sha256(image.convert("RGB"), path))
         names.append(name)
-        with path.open("rb") as stream:
-            hashes.append(hashlib.file_digest(stream, "sha256").hexdigest())
     request.update(images=names, reference_sha256=hashes)
 
 
