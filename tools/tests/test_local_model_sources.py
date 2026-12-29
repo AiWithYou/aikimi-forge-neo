@@ -7,13 +7,15 @@ import json
 import os
 import struct
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from modules_forge import local_assets
+from modules_forge.clef import local_source as clef_source
 from modules_forge.qwen_image21 import core, local_source, quantized_cache, style_lora
 from tools.tests.test_additional_module_identity import load_main_entry, stub_modules
 
@@ -59,6 +61,151 @@ def qwen_transformer(root):
     keys.update({"img_in.weight": [1, 1], "txt_in.in_layer.weight": [1, 1]})
     tensor_file(root / "diffusion_pytorch_model.safetensors", keys)
     return root
+
+
+class HashCacheBatchTests(unittest.TestCase):
+    """One snapshot per model, one merged save for verified hashes, even on early exit."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.cache = self.root / "hashes.json"
+        self.enterContext(patch.object(local_assets, "HASH_CACHE", self.cache))
+        self.addCleanup(local_assets._digest.cache_clear)
+        self.model = self.root / "model"
+        self.a = tensor_file(self.model / "a.safetensors")
+        self.b = tensor_file(self.model / "b.safetensors", value=2)
+
+    def records(self):
+        return json.loads(self.cache.read_text(encoding="utf-8"))
+
+    def test_directory_reads_full_cache_once_then_skips_disk_on_lru_hits(self):
+        expected = local_assets.identity(self.model)
+        json_file(self.cache, {**dict.fromkeys(map(str, range(1022)), {}), **self.records()})
+        local_assets._digest.cache_clear()
+        with (
+            patch.object(local_assets, "_hash_cache_records", wraps=local_assets._hash_cache_records) as read,
+            patch.object(local_assets.hashlib, "file_digest", side_effect=AssertionError("unexpected rehash")),
+            patch.object(os, "replace", wraps=os.replace) as replace,
+        ):
+            self.assertEqual(local_assets.identity(self.model), expected)
+            read.assert_called_once_with()
+            self.assertEqual(local_assets.identity(self.model), expected)
+            read.assert_called_once_with()
+            replace.assert_not_called()
+
+    def test_directory_merges_once_and_keeps_last_1024_records(self):
+        # A refreshed record at the front should survive eviction alongside the new file.
+        old = {str(self.a): {"version": [0, 0, 0, 0], "sha256": "0" * 64}, **dict.fromkeys(map(str, range(1023)), {})}
+        json_file(self.cache, old)
+        with (
+            patch.object(local_assets, "_hash_cache_records", wraps=local_assets._hash_cache_records) as read,
+            patch.object(json, "dump", wraps=json.dump) as write,
+            patch.object(os, "replace", wraps=os.replace) as replace,
+        ):
+            local_assets.identity(self.model)
+            self.assertEqual(read.call_count, 2)  # Initial snapshot and merge before replacement.
+            write.assert_called_once()
+            replace.assert_called_once()
+        keys = list(self.records())
+        self.assertEqual(len(keys), 1024)
+        self.assertEqual(keys[-2:], [str(self.a), str(self.b)])
+        self.assertEqual(keys[0], "1")
+
+    def test_nested_batches_share_pending_hashes_with_cancellable_lookups(self):
+        with local_assets.hash_cache_batch():
+            with local_assets.hash_cache_batch():
+                first = local_assets.file_identity(self.a)
+            self.assertFalse(self.cache.exists())
+            with patch.object(local_assets.hashlib, "sha256", side_effect=AssertionError("unexpected rehash")):
+                self.assertEqual(local_assets.file_identity(self.a, check_cancel=lambda: None), first)
+        self.assertEqual(self.records()[str(self.a)]["sha256"], first["sha256"])
+
+    def test_cancellable_hits_share_a_snapshot_and_still_check_cancellation(self):
+        local_assets.identity(self.model)
+        with (
+            patch.object(local_assets, "_hash_cache_records", wraps=local_assets._hash_cache_records) as read,
+            local_assets.hash_cache_batch(),
+        ):
+            local_assets.file_identity(self.a, check_cancel=lambda: None)
+            with self.assertRaises(InterruptedError):
+                local_assets.file_identity(self.b, check_cancel=Mock(side_effect=[None, InterruptedError]))
+            read.assert_called_once_with()
+
+    def test_cancel_flushes_completed_hashes_and_restores_standalone_saves(self):
+        with self.assertRaises(InterruptedError), local_assets.hash_cache_batch():
+            local_assets.file_identity(self.a)
+            local_assets.file_identity(self.b, check_cancel=Mock(side_effect=[None, None, InterruptedError]))
+        self.assertEqual(set(self.records()), {str(self.a)})
+        local_assets.file_identity(self.b)
+        self.assertEqual(set(self.records()), {str(self.a), str(self.b)})
+
+    def test_change_during_hash_raises_and_flushes_only_verified_files(self):
+        digest = local_assets.hashlib.file_digest
+
+        def change_file(stream, algorithm):
+            result = digest(stream, algorithm)
+            self.b.write_bytes(b"replaced")
+            return result
+
+        with self.assertRaisesRegex(ValueError, "変更"), local_assets.hash_cache_batch():
+            local_assets.file_identity(self.a)
+            with patch.object(local_assets.hashlib, "file_digest", change_file):
+                local_assets.file_identity(self.b)
+        self.assertEqual(set(self.records()), {str(self.a)})
+
+    def test_missing_change_counter_bypasses_both_caches(self):
+        with (
+            patch.object(local_assets, "file_version", return_value=(self.a.stat().st_size, 0, None, 0)),
+            patch.object(local_assets, "_hash_cache_records", side_effect=AssertionError("unreliable version")),
+            local_assets.hash_cache_batch(),
+        ):
+            first = local_assets.file_identity(self.a)
+            tensor_file(self.a, value=3)
+            self.assertNotEqual(local_assets.file_identity(self.a), first)
+        self.assertFalse(self.cache.exists())
+
+    def test_read_only_cache_does_not_break_identity_or_leave_temporary_files(self):
+        with patch.object(os, "replace", side_effect=PermissionError) as replace:
+            self.assertEqual(len(local_assets.identity(self.model)["files"]), 2)
+            replace.assert_called_once()
+        self.assertEqual(list(self.root.iterdir()), [self.model])
+
+    def test_thread_batches_flush_independently_and_preserve_intervening_writes(self):
+        def other_batch():
+            with local_assets.hash_cache_batch():
+                local_assets.file_identity(self.b)
+
+        with ThreadPoolExecutor(max_workers=1) as pool, local_assets.hash_cache_batch():
+            local_assets.file_identity(self.a)
+            pool.submit(other_batch).result(timeout=5)
+            self.assertEqual(set(self.records()), {str(self.b)})
+        self.assertEqual(set(self.records()), {str(self.a), str(self.b)})
+
+    def test_late_flush_does_not_overwrite_a_newer_version_of_the_same_path(self):
+        with ThreadPoolExecutor(max_workers=1) as pool, local_assets.hash_cache_batch():
+            local_assets.file_identity(self.a)
+            self.a.write_bytes(b"replacement")
+            current = pool.submit(local_assets.file_identity, self.a).result(timeout=5)
+        self.assertEqual(self.records()[str(self.a)]["sha256"], current["sha256"])
+
+    def test_clef_includes_official_manifest_in_one_save(self):
+        manifest = {"source": "official", "files": [{"path": self.a.name}, {"path": self.b.name}]}
+        json_file(self.model / "complete.json", manifest)
+        with (
+            patch.object(clef_source, "checkpoint_manifest", return_value=(self.model, manifest)),
+            patch.object(os, "replace", wraps=os.replace) as replace,
+        ):
+            result = clef_source.checkpoint_identity(self.root, "flash-int8")
+            replace.assert_called_once()
+        self.assertEqual([item["path"] for item in result["files"]], [self.a.name, self.b.name, "complete.json"])
+
+    def test_qwen_shares_one_save_across_transformer_and_components(self):
+        pipeline = qwen_fixture(self.root / "pipeline")
+        with patch.object(os, "replace", wraps=os.replace) as replace:
+            result = local_source.resolve(self.root, str(pipeline), "", "bf16")
+            replace.assert_called_once()
+        self.assertEqual(set(result["components"]), {"text_encoder", "vae", "processor", "scheduler"})
+        self.assertEqual(len(self.records()), 8)
 
 
 class LocalAssetsTests(unittest.TestCase):

@@ -136,15 +136,16 @@ def resolve(runtime: Path, model: str, components: str, precision: str) -> dict:
     format_name = validate_transformer(transformer)
     if transformer.is_file() and not gguf and format_name == "int8_convrot" and precision != "int8":
         raise ValueError("INT8 ConvRot本体はINT8設定で使用してください。再量子化には対応しません。")
-    return {
-        "model": str(base),
-        "transformer": str(transformer),
-        "format": format_name,
-        "identity": local_assets.identity(transformer),
-        "components": {
-            name: local_assets.identity(base / name) for name in ("text_encoder", "vae", "processor", "scheduler")
-        },
-    }
+    with local_assets.hash_cache_batch():
+        return {
+            "model": str(base),
+            "transformer": str(transformer),
+            "format": format_name,
+            "identity": local_assets.identity(transformer),
+            "components": {
+                name: local_assets.identity(base / name) for name in ("text_encoder", "vae", "processor", "scheduler")
+            },
+        }
 
 
 def runtime_root(model_path: Path, request: dict) -> Path:
