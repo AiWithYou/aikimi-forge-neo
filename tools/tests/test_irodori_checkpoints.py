@@ -1,4 +1,4 @@
-"""Irodori full checkpoint selection and quantization metadata contracts."""
+"""Reuse validated Irodori headers while checking checkpoint identity on every bind."""
 
 import copy
 import hashlib
@@ -11,6 +11,9 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
+
+from modules_forge import local_assets
+from modules_forge.irodori import checkpoints
 
 CONFIG = {
     "flow_parameterization": "rf_velocity", "latent_dim": 32, "latent_patch_size": 1,
@@ -69,13 +72,123 @@ def header(quant=None):
     return result
 
 
-class CheckpointTests(unittest.TestCase):
+class CheckpointTestCase(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(checkpoints._HEADER_CACHE, clear=True))
+
+
+class HeaderCacheTests(CheckpointTestCase):
+    def setUp(self):
+        super().setUp()
+        self.models = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = self.models / "v4-Large/checkpoints/Voice.safetensors"
+        self.path.parent.mkdir(parents=True)
+        self.path.write_bytes(b"first")
+        self.request = {"checkpoint": self.path.name, "precision": "bf16"}
+        self.enterContext(patch.object(local_assets, "HASH_CACHE", self.models / "hashes.json"))
+        self.enterContext(patch.object(checkpoints, "V4_LARGE_SCHEMA_SHA256", SCHEMA))
+        self.read = self.enterContext(patch.object(local_assets, "read_header", return_value=header("int8_weight_only")))
+        self.inspect = self.enterContext(patch.object(checkpoints, "inspect_header", wraps=checkpoints.inspect_header))
+
+    def test_bind_and_inventory_share_validated_kind_but_check_identity_each_time(self):
+        with patch.object(local_assets, "file_identity", wraps=local_assets.file_identity) as identify:
+            record = checkpoints.bind(self.models, self.request)
+            choices = checkpoints.inventory(self.models)
+            self.assertEqual(checkpoints.bind(self.models, self.request), record)
+            self.assertEqual(checkpoints.inventory(self.models), choices)
+            self.assertEqual(identify.call_count, 2)
+        self.assertEqual(record["format"], "int8_weight_only")
+        self.assertIn(("Voice · int8_weight_only", self.path.name), choices)
+        with self.assertRaisesRegex(ValueError, "BF16"):
+            checkpoints.bind(self.models, {**self.request, "precision": "fp16"})
+        self.read.assert_called_once_with(self.path)
+        self.inspect.assert_called_once_with(self.read.return_value)
+
+    def test_rewrite_and_replacement_revalidate_and_reject_old_identity(self):
+        checkpoints.bind(self.models, self.request)
+        self.path.write_bytes(b"updated")
+        with self.assertRaisesRegex(ValueError, "選び直し"):
+            checkpoints.bind(self.models, self.request)
+        self.assertEqual(self.read.call_count, 2)
+        self.request.pop("checkpoint_identity")
+        checkpoints.bind(self.models, self.request)
+        replacement = self.path.with_suffix(".new")
+        replacement.write_bytes(b"another")
+        replacement.replace(self.path)
+        with self.assertRaisesRegex(ValueError, "選び直し"):
+            checkpoints.bind(self.models, self.request)
+        self.assertEqual(self.read.call_count, 3)
+
+    def test_official_digest_is_checked_even_on_a_cache_hit(self):
+        name = "v4-Large/model.safetensors"
+        self.path.replace(self.models / name)
+        self.read.return_value = header()
+        manifest = self.models / "model-files.json"
+        record = {"file": name, "sha256": hashlib.sha256(b"first").hexdigest()}
+        manifest.write_text(json.dumps([record]), encoding="utf-8")
+        checkpoints.bind(self.models, {}, runtime=self.models)
+        record["sha256"] = "0" * 64
+        manifest.write_text(json.dumps([record]), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "公式本体が変更"):
+            checkpoints.bind(self.models, {}, runtime=self.models)
+        self.read.assert_called_once()
+
+    def test_missing_change_time_bypasses_cache(self):
+        size, modified, _, inode = local_assets.file_version(self.path)
+        with patch.object(local_assets, "file_version", return_value=(size, modified, None, inode)):
+            checkpoints.bind(self.models, self.request)
+            checkpoints.inventory(self.models)
+        self.assertEqual(self.read.call_count, 2)
+        self.assertFalse(checkpoints._HEADER_CACHE)
+
+    def test_change_during_read_does_not_cache_the_kind(self):
+        def change_during_read(path):
+            path.write_bytes(b"changed")
+            return header("int8_weight_only")
+
+        self.read.side_effect = change_during_read
+        with self.assertRaisesRegex(ValueError, "確認中に本体が変更"):
+            checkpoints.bind(self.models, self.request)
+        self.assertFalse(checkpoints._HEADER_CACHE)
+        self.read.side_effect = None
+        checkpoints.bind(self.models, self.request)
+        self.assertEqual(self.read.call_count, 2)
+
+    def test_invalid_header_is_retried(self):
+        self.read.return_value = {}
+        self.assertEqual(checkpoints.inventory(self.models), [("公式 v4-Large", "official")])
+        with self.assertRaisesRegex(ValueError, "メタデータ"):
+            checkpoints.bind(self.models, self.request)
+        self.assertEqual(self.inspect.call_count, 2)
+        self.assertFalse(checkpoints._HEADER_CACHE)
+
+    def test_least_recently_used_header_is_evicted_at_32(self):
+        paths = [self.path.with_name(f"{i}.safetensors") for i in range(33)]
+        with patch.object(local_assets, "file_version", return_value=local_assets.file_version(self.path)):
+            for path in paths[:32]:
+                checkpoints._cached_kind(path)
+            checkpoints._cached_kind(paths[0])
+            checkpoints._cached_kind(paths[32])
+            self.assertEqual(len(checkpoints._HEADER_CACHE), 32)
+            self.read.reset_mock()
+            checkpoints._cached_kind(paths[0])
+            checkpoints._cached_kind(paths[1])
+            self.read.assert_called_once_with(paths[1])
+
+    def test_schema_change_revalidates_the_same_file(self):
+        checkpoints.inventory(self.models)
+        with patch.object(checkpoints, "V4_LARGE_SCHEMA_SHA256", "0" * 64), self.assertRaisesRegex(ValueError, "本体構造"):
+            checkpoints.bind(self.models, self.request)
+        self.assertEqual(self.read.call_count, 2)
+
+
+class CheckpointTests(CheckpointTestCase):
     def test_status_accepts_custom_only_without_claiming_unready_models(self):
         from modules import aikimi_capabilities
         from modules.aikimi_diagnostics import DiagnosticPaths
 
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             paths = DiagnosticPaths(root=root, models_root=root / "models", output_root=root / "output")
             choices = [("公式", "official"), ("Voice", "Voice.safetensors")]
             with (
@@ -99,10 +212,11 @@ class CheckpointTests(unittest.TestCase):
         self.assertTrue({"refresh_models", "select_model"} <= functions)
 
     def test_common_tokenizer_and_codec_are_hash_checked(self):
-        from modules_forge.irodori import checkpoints, core
+        from modules_forge.irodori import core
 
         with tempfile.TemporaryDirectory() as folder:
-            root, models = Path(folder) / "runtime", Path(folder) / "models"
+            base = Path(folder).resolve()
+            root, models = base / "runtime", base / "models"
             root.mkdir()
             records = []
             for name in core.REQUIRED_FILES[1:]:
@@ -117,8 +231,6 @@ class CheckpointTests(unittest.TestCase):
                 checkpoints.verify_components(models, runtime=root)
 
     def test_quantized_gpu_requirements_distinguish_fp8_weight_only_and_dynamic(self):
-        from modules_forge.irodori import checkpoints
-
         for kind in ("float", "int8_weight_only", "int8_dynamic_activation_int8_weight"):
             checkpoints.ensure_gpu_compatibility(kind, (8, 6))
         checkpoints.ensure_gpu_compatibility("int4_weight_only", (8, 0))
@@ -133,7 +245,6 @@ class CheckpointTests(unittest.TestCase):
         checkpoints.ensure_gpu_compatibility("float8_dynamic_activation_float8_weight", (8, 9))
 
     def test_fp8_weight_only_still_requires_the_worker_bf16_check(self):
-        from modules_forge.irodori import checkpoints
         from tools import irodori_worker
 
         # Keep the worker's imports outside the sys.modules patch, so later tests can reuse them.
@@ -147,7 +258,7 @@ class CheckpointTests(unittest.TestCase):
         package.inference_runtime = upstream
         identity = {"name": "Voice.safetensors", "format": "float8_weight_only"}
         with tempfile.TemporaryDirectory() as folder:
-            directory = Path(folder)
+            directory = Path(folder).resolve()
             (directory / "request.json").write_text(json.dumps({
                 "text": "文", "precision": "bf16", "checkpoint": identity["name"], "checkpoint_identity": identity,
             }), encoding="utf-8")
@@ -168,7 +279,6 @@ class CheckpointTests(unittest.TestCase):
             capability.assert_not_called()
 
     def test_fp8_weight_only_reaches_runtime_on_bf16_capable_sm86(self):
-        from modules_forge.irodori import checkpoints
         from tools import irodori_worker
 
         class ReachedRuntime(Exception):
@@ -188,7 +298,7 @@ class CheckpointTests(unittest.TestCase):
         package.inference_runtime = upstream
         identity = {"name": "Voice.safetensors", "format": "float8_weight_only"}
         with tempfile.TemporaryDirectory() as folder:
-            directory = Path(folder)
+            directory = Path(folder).resolve()
             (directory / "request.json").write_text(json.dumps({
                 "text": "文", "precision": "bf16", "checkpoint": identity["name"], "checkpoint_identity": identity,
             }), encoding="utf-8")
@@ -209,8 +319,6 @@ class CheckpointTests(unittest.TestCase):
             capability.assert_called_once_with()
 
     def test_int4_supports_upstream_padding_of_input_dimension(self):
-        from modules_forge.irodori import checkpoints
-
         model = header("int4_weight_only")
         entry = json.loads(model["__metadata__"][WEIGHT])
         entry["_data"]["shape"] = [1024, 1152]
@@ -223,8 +331,6 @@ class CheckpointTests(unittest.TestCase):
             self.assertEqual(checkpoints.inspect_header(model), "int4_weight_only")
 
     def test_all_upstream_precisions_use_the_same_logical_model_structure(self):
-        from modules_forge.irodori import checkpoints
-
         quantizations = (None, "int8_weight_only", "int8_dynamic_activation_int8_weight", "int4_weight_only",
                          "float8_weight_only", "float8_dynamic_activation_float8_weight")
         with patch.object(checkpoints, "V4_LARGE_SCHEMA_SHA256", SCHEMA):
@@ -233,8 +339,6 @@ class CheckpointTests(unittest.TestCase):
                     self.assertEqual(checkpoints.inspect_header(header(quant)), quant or "float")
 
     def test_missing_metadata_wrong_tokenizer_codec_and_unknown_quantization_are_rejected(self):
-        from modules_forge.irodori import checkpoints
-
         bad = []
         missing = header()
         missing["__metadata__"].pop("config_json")
@@ -268,10 +372,8 @@ class CheckpointTests(unittest.TestCase):
                 checkpoints.inspect_header(invalid)
 
     def test_custom_path_is_confined_and_bound_to_content(self):
-        from modules_forge.irodori import checkpoints
-
         with tempfile.TemporaryDirectory() as folder:
-            models = Path(folder)
+            models = Path(folder).resolve()
             directory = models / "v4-Large/checkpoints"
             directory.mkdir(parents=True)
             path = directory / "MyVoice.safetensors"
@@ -290,11 +392,10 @@ class CheckpointTests(unittest.TestCase):
                     checkpoints.resolve(models, name)
 
     def test_replaced_after_selection_is_rejected_before_gpu_ownership(self):
-        from modules_forge.irodori import checkpoints
         from modules_forge.irodori.service import Service
 
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             directory = root / "models/v4-Large/checkpoints"
             directory.mkdir(parents=True)
             path = directory / "MyVoice.safetensors"

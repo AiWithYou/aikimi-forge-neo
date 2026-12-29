@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from modules_forge import local_assets
@@ -27,6 +30,9 @@ QUANTIZATION_TYPES = {
     "int8_weight_only", "int8_dynamic_activation_int8_weight", "int4_weight_only",
     "float8_weight_only", "float8_dynamic_activation_float8_weight",
 }
+_HEADER_CACHE = OrderedDict()
+_HEADER_LOCK = threading.Lock()
+_MAX_HEADER_CACHE = 32
 
 
 def _mapping(value, label):
@@ -170,6 +176,27 @@ def inspect_header(header):
     return qtype
 
 
+def _cached_kind(path, before=None):
+    if before is None:
+        before = local_assets.file_version(path)
+    key = (os.fspath(path), before, V4_LARGE_SCHEMA_SHA256) if before[2] is not None else None
+    if key is not None:
+        with _HEADER_LOCK:
+            kind = _HEADER_CACHE.get(key)
+            if kind is not None:
+                _HEADER_CACHE.move_to_end(key)
+                return kind
+
+    kind = inspect_header(local_assets.read_header(path))
+    if key is not None and local_assets.file_version(path) == before:
+        with _HEADER_LOCK:
+            _HEADER_CACHE[key] = kind
+            _HEADER_CACHE.move_to_end(key)
+            if len(_HEADER_CACHE) > _MAX_HEADER_CACHE:
+                _HEADER_CACHE.popitem(last=False)
+    return kind
+
+
 def _no_links(path):
     path = Path(path).absolute()
     for part in (path, *path.parents):
@@ -231,7 +258,7 @@ def inventory(models=MODELS):
     for candidate in sorted(directory.glob("*.safetensors"), key=lambda x: x.name.casefold()):
         try:
             path = resolve(models, candidate.name)
-            kind = inspect_header(local_assets.read_header(path))
+            kind = _cached_kind(path)
         except (OSError, ValueError, TypeError, KeyError):
             continue
         choices.append((f"{candidate.stem} · {kind}", candidate.name))
@@ -242,7 +269,7 @@ def bind(models, request, *, runtime=RUNTIME):
     name = request.get("checkpoint", "official")
     path = resolve(models, name)
     before = local_assets.file_version(path)
-    kind = inspect_header(local_assets.read_header(path))
+    kind = _cached_kind(path, before)
     identity = local_assets.file_identity(path)
     after = local_assets.file_version(path)
     if before != after:
