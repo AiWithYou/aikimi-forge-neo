@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import csv
+import io
 import json
 import os
 import tempfile
@@ -110,6 +112,38 @@ class SettingsPersistenceTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 save(SimpleNamespace(filename=path), {"invalid": object()})
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"old": True})
+
+
+class LogfileTests(unittest.TestCase):
+    def test_empty_or_synced_log_stops_after_header(self):
+        cases = [
+            ("", ""),
+            ("prompt,seed,steps\r\n", "cat,42,20\r\n" * 25_000),
+            ('"multi\nline",seed,steps\r\n', "cat,42,20\r\n"),
+        ]
+        for header, body in cases:
+            with self.subTest(header=header):
+                stream = io.StringIO(header + body, newline="")
+                open_log = Mock(return_value=contextlib.nullcontext(stream))
+                update = source_functions(
+                    "modules/ui_common.py", {"update_logfile"}, {"csv": csv, "open": open_log}
+                )["update_logfile"]
+                update("log.csv", ["prompt", "seed", "steps"])
+                open_log.assert_called_once()
+                self.assertEqual(stream.tell(), len(header))
+                self.assertEqual(stream.getvalue(), header + body)
+
+    def test_legacy_log_replaces_header_and_pads_short_rows(self):
+        update = source_functions("modules/ui_common.py", {"update_logfile"}, {"csv": csv})["update_logfile"]
+        for header in (b"prompt,seed\r\n", b"\r\n"):
+            with self.subTest(header=header), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "log.csv"
+                path.write_bytes(header + b'"cat,\ndog",42\nbird\nfish,7,30,extra\n')
+                update(path, ["prompt", "seed", "steps"])
+                self.assertEqual(
+                    path.read_bytes(),
+                    b'prompt,seed,steps\r\n"cat,\ndog",42,\r\nbird,,\r\nfish,7,30,extra\r\n',
+                )
 
 
 class VideoSaveRegressionTests(unittest.TestCase):
