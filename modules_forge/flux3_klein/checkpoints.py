@@ -1,8 +1,12 @@
 """FLUX 3 Full FT files: exact architecture, format and content identities."""
 
+import hashlib
 import json
 import math
+import os
 import struct
+import threading
+from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 
 from modules_forge import local_assets
@@ -11,6 +15,8 @@ from .core import MODEL_REVISION, Flux3Error
 from .paths import canonical_path
 
 W4_CONFIG = {"format": "asym_w4a8_int8", "group_size": 16, "convrot_groupsize": 256}
+_HEADER_CACHE = OrderedDict()
+_HEADER_LOCK = threading.Lock()
 
 
 def expected_shapes(model):
@@ -266,12 +272,32 @@ def inventory(root):
         return []
 
 
+def _file_identity(path, version):
+    if version is not None:
+        return local_assets.file_identity(path)
+    # file_identity requires a version tuple, even for an uncached digest.
+    with path.open("rb") as stream:
+        return {"size": os.fstat(stream.fileno()).st_size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+
+
 def inspect(root, name):
     path = resolve(root, name)
-    before = local_assets.file_identity(path)
-    info = header_info(path)
-    if before != local_assets.file_identity(path):
+    version = local_assets.file_version(path)
+    before = _file_identity(path, version)
+    # Use the same change-time requirement as the SHA-256 cache.
+    key = (path, version, before["sha256"]) if version is not None and version[2] is not None else None
+    with _HEADER_LOCK:
+        info = _HEADER_CACHE.get(key)
+    if info is None:
+        info = header_info(path)
+    if before != _file_identity(path, version) or version != local_assets.file_version(path):
         raise Flux3Error("確認中に本体が変更されました。再選択してください。")
+    if key is not None:
+        with _HEADER_LOCK:
+            _HEADER_CACHE[key] = info
+            _HEADER_CACHE.move_to_end(key)
+            if len(_HEADER_CACHE) > 32:
+                _HEADER_CACHE.popitem(last=False)
     return {"name": name, "sha256": before["sha256"], "size": before["size"], **info}
 
 
@@ -286,7 +312,7 @@ def bind(root, request):
     if previous is not None and previous != current:
         raise Flux3Error("選択した本体が変更されました。選び直してください。")
     request["checkpoint_identity"] = current
-    return current
+    return current.copy()
 
 
 def record(request):

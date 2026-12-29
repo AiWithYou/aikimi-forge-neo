@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import torch
 from safetensors.torch import save_file
 
+from modules_forge import local_assets
 from modules_forge.flux3_klein import checkpoints, core, lora
 from modules_forge.flux3_klein.inference import Runner
 from tools.tests import test_flux3_klein_inference as inference_tests
@@ -78,6 +79,89 @@ class Flux3W4A8Tests(unittest.TestCase):
                     self.save(layout_tensors(model=model, fused=fused))
                     self.assertEqual(checkpoints.header_info(self.path), {"model": model, "precision": "w4a8"})
                     self.assertEqual(checkpoints.inspect(self.root, self.path.name)["precision"], "w4a8")
+
+    def test_repeated_binds_validate_each_w4_tensor_once_but_always_check_identity(self):
+        tensors = layout_tensors()
+        self.save(tensors)
+        request = {"checkpoint": self.path.name, "model": "base", "precision": "w4a8"}
+        with (
+            patch.object(checkpoints, "_validate_w4_values", wraps=checkpoints._validate_w4_values) as validate,
+            patch.object(local_assets, "file_identity", wraps=local_assets.file_identity) as identify,
+        ):
+            expected = checkpoints.inspect(self.root, self.path.name)
+            for _ in range(4):
+                self.assertEqual(checkpoints.bind(self.root, request), expected)
+        self.assertEqual(identify.call_count, 10)
+        self.assertCountEqual(
+            [call.args[2] for call in validate.call_args_list],
+            [key for key in tensors if key.endswith((".weight_s_rel", ".weight_s_channel", ".weight_codebook"))],
+        )
+
+    def test_replacement_revalidates_identical_bytes_and_rejects_nonfinite_scales(self):
+        tensors = layout_tensors()
+        self.save(tensors)
+        request = {"checkpoint": self.path.name, "model": "base", "precision": "w4a8"}
+        expected = checkpoints.bind(self.root, request)
+        replacement = self.path.with_suffix(".new")
+        replacement.write_bytes(self.path.read_bytes())
+        replacement.replace(self.path)
+        with patch.object(checkpoints, "header_info", wraps=checkpoints.header_info) as validate:
+            self.assertEqual(checkpoints.bind(self.root, request), expected)
+            validate.assert_called_once()
+        tensors["single_blocks.0.qkv.weight_s_rel"].view(torch.uint8)[0, 0] = 0xFF
+        self.save(tensors)
+        with self.assertRaisesRegex(ValueError, "スケール"):
+            checkpoints.bind(self.root, request)
+
+    def test_same_version_with_different_sha256_requires_validation(self):
+        self.save(layout_tensors())
+        identity = local_assets.file_identity(self.path)
+        changed = {**identity, "sha256": "0" * 64}
+        checkpoints.inspect(self.root, self.path.name)
+        with (
+            patch.object(local_assets, "file_identity", side_effect=[changed, identity, changed, changed]),
+            patch.object(checkpoints, "header_info", wraps=checkpoints.header_info) as validate,
+        ):
+            with self.assertRaisesRegex(ValueError, "変更"):
+                checkpoints.inspect(self.root, self.path.name)
+            checkpoints.inspect(self.root, self.path.name)
+            self.assertEqual(validate.call_count, 2)
+
+    def test_replacement_during_header_validation_is_rejected_even_with_same_sha256(self):
+        self.save(layout_tensors())
+        replacement = self.path.with_suffix(".new")
+        replacement.write_bytes(self.path.read_bytes())
+        original = checkpoints.header_info
+
+        def replace_after_read(path):
+            info = original(path)
+            replacement.replace(path)
+            return info
+
+        with patch.object(checkpoints, "header_info", replace_after_read), self.assertRaisesRegex(ValueError, "変更"):
+            checkpoints.inspect(self.root, self.path.name)
+
+    def test_missing_change_stamp_never_reuses_validation(self):
+        self.save(layout_tensors())
+        size, mtime, _, inode = local_assets.file_version(self.path)
+        for version in ((size, mtime, None, inode), None):
+            with (
+                self.subTest(version=version),
+                patch.object(local_assets, "file_version", return_value=version),
+                patch.object(checkpoints, "header_info", wraps=checkpoints.header_info) as validate,
+            ):
+                for _ in range(3):
+                    checkpoints.inspect(self.root, self.path.name)
+                self.assertEqual(validate.call_count, 3)
+
+    def test_returned_identity_cannot_mutate_binding_or_cached_header(self):
+        self.save(layout_tensors())
+        request = {"checkpoint": self.path.name, "model": "base", "precision": "w4a8"}
+        expected = checkpoints.inspect(self.root, self.path.name)
+        checkpoints.bind(self.root, request).clear()
+        self.assertEqual(request["checkpoint_identity"], expected)
+        checkpoints.inspect(self.root, self.path.name).clear()
+        self.assertEqual(checkpoints.bind(self.root, request), expected)
 
     def test_w4a8_accepts_finite_signed_channel_and_relative_scales(self):
         for fused in (True, False):
