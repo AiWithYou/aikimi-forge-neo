@@ -13,6 +13,110 @@ class WorkspaceTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    def test_managed_path_resolves_root_and_target_once(self):
+        from modules_forge.workspace_store import managed_path
+
+        root = self.root.resolve()
+        target = root / "outputs/clip.wav"
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+            self.assertEqual(managed_path(root, "outputs/clip.wav"), target)
+        self.assertEqual(resolve.call_args_list, [mock.call(root), mock.call(target)])
+
+    def test_gallery_resolves_root_once_through_page_revalidation(self):
+        from modules_forge.aikimi_gallery import Gallery
+
+        gallery = Gallery(self.root)
+        key = "outputs/album/clip.wav"
+        target = gallery.root / key
+        target.parent.mkdir(parents=True)
+        target.touch()
+        target.with_name("project.json").write_text('{"prompt":"ocean"}')
+        gallery.favorite(key, True)
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+            (item,) = gallery.list_items(query="ocean", favorites=True)["items"]
+        self.assertEqual(item["id"], key)
+        self.assertTrue(item["favorite"])
+        self.assertEqual(item["metadata"]["prompt"], "ocean")
+        self.assertEqual(sum(call.args[0] == gallery.root for call in resolve.call_args_list), 1)
+
+    def test_resolved_root_is_local_to_each_thread(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        from modules_forge.workspace_store import managed_path, resolved_root
+
+        roots = [self.root.resolve() / name for name in ("east", "west")]
+        for root in roots:
+            root.mkdir()
+        barrier = Barrier(2, timeout=5)
+
+        def check(root):
+            with resolved_root(root):
+                barrier.wait()
+                path = managed_path(root, "clip.wav")
+                barrier.wait()
+                return path
+
+        with (
+            mock.patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            paths = list(pool.map(check, roots))
+        self.assertEqual(paths, [root / "clip.wav" for root in roots])
+        self.assertCountEqual([call.args[0] for call in resolve.call_args_list], roots + paths)
+
+    def test_gallery_rejects_replaced_root_before_reading_favorites(self):
+        from modules_forge import aikimi_gallery
+
+        root = self.root / "gallery"
+        root.mkdir()
+        gallery = aikimi_gallery.Gallery(root)
+        moved = root.rename(self.root / "moved")
+        self._link_directory(moved, root)
+        with mock.patch.object(aikimi_gallery, "read_json") as read, self.assertRaises(ValueError):
+            gallery.list_items()
+        read.assert_not_called()
+
+    def test_gallery_rechecks_root_when_it_becomes_a_link_during_listing(self):
+        from modules_forge.aikimi_gallery import Gallery
+        from modules_forge.workspace_store import managed_path
+
+        root = self.root / "gallery"
+        (root / "outputs").mkdir(parents=True)
+        (root / "outputs/clip.wav").touch()
+        gallery = Gallery(root)
+        scan = gallery._scan
+
+        def replace_after_scan():
+            yield from scan()
+            moved = root.rename(self.root / "moved")
+            self._link_directory(moved, root)
+            with self.assertRaises(ValueError):
+                managed_path(gallery.root, "outputs/clip.wav")
+
+        with mock.patch.object(gallery, "_scan", replace_after_scan):
+            self.assertEqual(gallery.list_items()["items"], [])
+
+    def test_managed_path_rejects_linked_segments_with_resolved_root(self):
+        from modules_forge.workspace_store import managed_path, resolved_root
+
+        with resolved_root(self.root) as root:
+            folder = root / "album"
+            folder.mkdir()
+            target = folder / "clip.wav"
+            target.touch()
+            self._link_directory(folder, root / "redirect")
+            with self.assertRaises(ValueError):
+                managed_path(root, "redirect/clip.wav")
+            try:
+                (root / "link.wav").symlink_to(target)
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Windows symlink privilege is unavailable")
+                raise
+            with self.assertRaises(ValueError):
+                managed_path(root, "link.wav")
+
     def test_gallery_actions_and_metadata(self):
         from modules_forge.aikimi_gallery import Gallery
 

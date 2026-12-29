@@ -5,6 +5,7 @@ import os
 import stat
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PureWindowsPath
 
 from modules_forge.yue2_studio.core import atomic_json
@@ -21,6 +22,18 @@ _DEVICES = {
 LOCK = threading.RLock()
 MAX_BYTES = 2 * 1024 * 1024
 STATE_DIRECTORY = "config_states/aikimi_workspace"
+_RESOLVED_ROOT: ContextVar[Path | None] = ContextVar("_RESOLVED_ROOT", default=None)
+
+
+@contextmanager
+def resolved_root(root):
+    """Reuse the resolved root for this scan while checking each target afresh."""
+    base = Path(root).resolve()
+    token = _RESOLVED_ROOT.set(base)
+    try:
+        yield base
+    finally:
+        _RESOLVED_ROOT.reset(token)
 
 
 @contextmanager
@@ -46,7 +59,9 @@ def state_transaction(root):
 def managed_path(root, relative):
     if not isinstance(relative, str) or len(relative) > 2048:
         raise ValueError("無効な識別子です。")
-    path = Path(root).resolve()
+    pinned = _RESOLVED_ROOT.get()
+    base = pinned if pinned is not None and isinstance(root, Path) and str(root) == str(pinned) else Path(root).resolve()
+    path = base
     for part in relative.split("/"):
         if (
             part in {"", ".", ".."}
@@ -63,7 +78,7 @@ def managed_path(root, relative):
             continue
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError("リンクは使用できません。")
-    if path.resolve() != path or not path.is_relative_to(Path(root).resolve()):
+    if path.resolve() != path or not path.is_relative_to(base):
         raise ValueError("管理対象外です。")
     return path
 
