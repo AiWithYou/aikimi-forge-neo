@@ -11,7 +11,6 @@ import threading
 import uuid
 import zlib
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache, partial
 from itertools import islice
 from pathlib import Path
@@ -19,7 +18,6 @@ from sys import getsizeof
 
 from PIL import Image, ImageOps
 
-from modules import file_identity
 from modules.aikimi_security.redaction import redact_text
 from modules_forge.p_h3_image import H3_IMAGE_OUTPUTS, OFFICIAL_H3_OUTPUT, P_H3_OUTPUT
 from modules_forge.workspace_store import (
@@ -197,36 +195,6 @@ def _png_text(stream):
         yield key.decode("latin1"), value.decode("utf-8" if kind == b"iTXt" else "latin1", errors="replace")
 
 
-def _png_fields(stream):
-    fields = {}
-    for key, data in _png_text(stream):
-        if key == "parameters":
-            text, _, options = data.rpartition("\nSteps:")
-            prompt, _, negative = (text if options else data).partition("\nNegative prompt:")
-            fields.update(prompt=_public(prompt.strip()), negative_prompt=_public(negative.strip()))
-            if options:
-                _collect(
-                    dict(pair.split(": ", 1) for pair in ("Steps:" + options).strip().split(", ") if ": " in pair),
-                    fields,
-                )
-        elif key in {"hyperweave", "ming_image", "moss_image", "qwen", "qwen_image21", "prompt", "flux3_klein"}:
-            try:
-                parsed = json.loads(data)
-            except (ValueError, RecursionError):
-                continue
-            if key == "prompt":
-                _comfy(parsed, fields)
-            else:
-                _collect(parsed, fields)
-    return fields
-
-
-def _sidecar_fields(path):
-    fields = {}
-    _collect(read_json(path, 262144), fields)
-    return fields
-
-
 class _MetadataCache:
     """Shared LRU for public PNG and JSON fields. File I/O stays outside the lock."""
 
@@ -246,7 +214,7 @@ class _MetadataCache:
             return entry[0].copy()
 
     def put(self, key, fields):
-        # Charge the flat key and fields, including the larger of native and UTF-8 text sizes.
+        # Charge the key and fields, including the larger of native and UTF-8 text sizes.
         size = getsizeof(key) + sum(map(getsizeof, key)) + getsizeof(fields)
         for name, value in fields.items():
             size += getsizeof(name) + max(getsizeof(value), len(value.encode("utf-8", "surrogatepass")))
@@ -265,28 +233,68 @@ class _MetadataCache:
                 _, (_, removed) = self._entries.popitem(last=False)
                 self._bytes -= removed
 
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
 
 _METADATA_CACHE = _MetadataCache()
-_METADATA_READERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="gallery-metadata")
 
 
-def _metadata_fields(root, path):
-    safe = managed_path(root, path.relative_to(root).as_posix())
-    with open_regular(safe) as stream:
-        identity = file_identity.cache_file_identity(safe)
-        _, modified, size, _, inode, device, changed = identity
+def _png_fields(path, size, modified):
+    key = ("png", os.path.normcase(str(path)), size, modified)
+    cached = _METADATA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    fields = {}
+    with open_regular(path) as stream:
         info = os.fstat(stream.fileno())
-        if (modified, size, inode, device) != (info.st_mtime_ns, info.st_size, info.st_ino, info.st_dev):
-            raise ValueError("ファイルが変更されました。")
-        cacheable = bool(changed and inode)
-        if cacheable:
-            cached = _METADATA_CACHE.get(identity)
-            if cached is not None:
-                return cached
-        fields = _png_fields(stream) if safe.suffix.lower() == ".png" else _sidecar_fields(safe)
-        if cacheable and file_identity.cache_file_identity(safe) == identity:
-            _METADATA_CACHE.put(identity, fields)
-        return fields
+        for name, data in _png_text(stream):
+            if name == "parameters":
+                text, _, options = data.rpartition("\nSteps:")
+                prompt, _, negative = (text if options else data).partition("\nNegative prompt:")
+                fields.update(prompt=_public(prompt.strip()), negative_prompt=_public(negative.strip()))
+                if options:
+                    _collect(
+                        dict(pair.split(": ", 1) for pair in ("Steps:" + options).strip().split(", ") if ": " in pair),
+                        fields,
+                    )
+            elif name in {"hyperweave", "ming_image", "moss_image", "qwen", "qwen_image21", "prompt", "flux3_klein"}:
+                try:
+                    parsed = json.loads(data)
+                except (ValueError, RecursionError):
+                    continue
+                if name == "prompt":
+                    _comfy(parsed, fields)
+                else:
+                    _collect(parsed, fields)
+    if (info.st_size, info.st_mtime_ns) == (size, modified):
+        _METADATA_CACHE.put(key, fields)
+    return fields
+
+
+def _sidecar_fields(path, identity):
+    key = ("sidecar", os.path.normcase(str(path)), identity)
+    cached = _METADATA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with open_regular(path) as stream:
+        info = os.fstat(stream.fileno())
+        raw = stream.read(262145)
+    if len(raw) > 262144:
+        raise ValueError("ファイル容量の上限を超えています。")
+    try:
+        parsed = json.loads(raw)
+    except (RecursionError, UnicodeError, ValueError):
+        raise ValueError("JSON の形式が不正です。") from None
+    fields = {}
+    _collect(parsed, fields)
+    if (info.st_mtime_ns, info.st_size, info.st_ino) == (identity[0], identity[2], identity[3]) and (
+        os.name == "nt" or info.st_ctime_ns == identity[1]
+    ):
+        _METADATA_CACHE.put(key, fields)
+    return fields
 
 
 def _sidecar_lookup(parent, entries, remaining):
@@ -389,23 +397,25 @@ class Gallery:
                     destination.rename(path)
                     raise
 
-    def _metadata(self, path, has_sidecar):
+    def _metadata(self, path, info, has_sidecar):
         fields = {}
-        png = path.suffix.lower() == ".png"
-        pending = None
         for name in (*_SHARED_SIDECARS, path.stem + ".json"):
             try:
                 if not has_sidecar(name):
                     continue
-                # Overlap per-file checks, with at most one pending read per search.
-                if png and pending is None:
-                    pending = _METADATA_READERS.submit(_metadata_fields, self.root, path)
-                fields.update(_metadata_fields(self.root, path.parent / name))
+                sidecar = path.parent / name
+                safe = managed_path(self.root, sidecar.relative_to(self.root).as_posix())
+                info_json = safe.stat()
+                fields.update(
+                    _sidecar_fields(
+                        safe, (info_json.st_mtime_ns, info_json.st_ctime_ns, info_json.st_size, info_json.st_ino)
+                    )
+                )
             except (OSError, ValueError):
                 continue
-        if png:
+        if path.suffix.lower() == ".png":
             try:
-                fields.update(pending.result() if pending is not None else _metadata_fields(self.root, path))
+                fields.update(_png_fields(path, info.st_size, info.st_mtime_ns))
             except (OSError, ValueError):
                 pass
         if not fields.get("prompt"):
@@ -480,7 +490,7 @@ class Gallery:
                 if (studio and studio != owner) or (media and media != kind) or (favorites and identifier not in starred):
                     continue
                 if keyword and keyword not in name.casefold():
-                    fields = self._metadata(self.root / relative, has_sidecar)
+                    fields = self._metadata(self.root / relative, info, has_sidecar)
                     if keyword not in " ".join((name, *fields.values())).casefold():
                         continue
                 total += 1
@@ -494,7 +504,7 @@ class Gallery:
                 # Revalidate the entire path in case it changed after scandir.
                 path = self.media_path(identifier)
                 info = path.stat()
-                fields = self._metadata(path, has_sidecar)
+                fields = self._metadata(path, info, has_sidecar)
             except (OSError, ValueError):
                 continue
             subtab = None
