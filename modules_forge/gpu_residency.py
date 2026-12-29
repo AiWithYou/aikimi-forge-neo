@@ -132,10 +132,9 @@ def expire_idle():
         return
     with engine_scope(None):
         try:
-            acquired = queue_lock.acquire(False)
+            # Read-only holders do not rearm this one-shot timer. Wait and recheck the deadline.
+            queue_lock.acquire()
         except gpu_fault.GPUFaultError:
-            return
-        if not acquired:
             return
         try:
             if policy() == AUTO and not _active and _idle_since is not None:

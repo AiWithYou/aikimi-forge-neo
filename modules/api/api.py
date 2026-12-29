@@ -912,11 +912,12 @@ class Api:
         return models.MemoryResponse(ram=ram, cuda=cuda)
 
     def get_forge_model_status(self):
-        from modules_forge.model_runtime_status import describe_loaded_model
         from modules_forge import main_entry
+        from modules_forge.gpu_residency import engine_scope
+        from modules_forge.model_runtime_status import describe_loaded_model
 
         main_entry.ensure_module_registry()
-        with self.queue_lock:
+        with engine_scope(None), self.queue_lock:
             return _public_forge_model_status(
                 describe_loaded_model(
                     sd_models.model_data.sd_model,
