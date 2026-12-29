@@ -51,7 +51,8 @@ def submit(
         value = dict(zip(FIELDS, values, strict=True))
         value["checkpoint_identity"] = selection
         identifier = SERVICE.start(value, references, owner(request))
-        return identifier, "生成中…", assistant_state(identifier, {"status": "running", "error": ""})
+        assistant = assistant_state(identifier, {"status": "running", "error": ""})
+        return identifier, "生成中…", assistant, gr.Timer(active=True)
     except (IrodoriError, OSError) as exc:
         raise gr.Error(str(exc)) from exc
 
@@ -140,11 +141,11 @@ def assistant_state(identifier, state):
 
 def poll(identifier, request: gr.Request):
     if not identifier:
-        return (gr.skip(),) * 6
+        return (*((gr.skip(),) * 6), gr.Timer(active=False))
     try:
         state = SERVICE.poll(identifier, owner(request))
     except IrodoriError as exc:
-        return "", str(exc), gr.skip(), gr.skip(), gr.skip(), gr.skip()
+        return "", str(exc), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.Timer(active=False)
     complete = state["status"] == "complete"
     finished = state["status"] in {"complete", "error", "cancelled"}
     return (
@@ -154,6 +155,7 @@ def poll(identifier, request: gr.Request):
         state["files"] if complete else gr.skip(),
         gr.update(choices=choices(request), value=identifier if complete else None) if finished else gr.skip(),
         assistant_state(identifier, state),
+        gr.Timer(active=False) if finished else gr.skip(),
     )
 
 
@@ -249,6 +251,7 @@ def build_ui():
                 audio = gr.Audio(label="生成音声", type="filepath", interactive=False, elem_id="irodori-audio")
                 files = gr.File(label="音声と生成条件", file_count="multiple", interactive=False)
                 previous = gr.Dropdown(label="このセッションの履歴", choices=[], value=None)
+        timer = gr.Timer(0.75, active=False)
         inputs = [
             text,
             caption,
@@ -267,7 +270,7 @@ def build_ui():
         generate.click(
             submit,
             inputs,
-            [identifier, status, assistant],
+            [identifier, status, assistant, timer],
             concurrency_limit=1,
             concurrency_id="irodori-events",
             **PRIVATE,
@@ -280,11 +283,10 @@ def build_ui():
         tab.load(restore_model, [selection, checkpoint], [checkpoint, precision, model_notice],
                  concurrency_limit=1, concurrency_id="irodori-model-selection", **PRIVATE)
         stop.click(cancel, [identifier], [status], queue=False, **PRIVATE)
-        timer = gr.Timer(0.75)
         timer.tick(
             poll,
             [identifier],
-            [identifier, status, audio, files, previous, assistant],
+            [identifier, status, audio, files, previous, assistant, timer],
             concurrency_limit=1,
             concurrency_id="irodori-events",
             **PRIVATE,

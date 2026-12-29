@@ -137,8 +137,93 @@ class UITests(unittest.TestCase):
             start.assert_not_called()
 
             identity = {"name": "official", "sha256": "a" * 64, "format": "float", "size": 10}
-            ui.submit(*args[:3], identity, *args[4:])
+            confirmed = (*args[:3], identity, *args[4:])
+            identifier, message, assistant, timer = ui.submit(*confirmed)
             self.assertEqual(start.call_args.args[0]["checkpoint_identity"], identity)
+            self.assertEqual(start.call_args.args[2], "session")
+            self.assertEqual((identifier, message), ("job", "生成中…"))
+            self.assertEqual(assistant, ui.assistant_state("job", {"status": "running"}))
+            self.assertIsInstance(timer, ui.gr.Timer)
+            # Only explicit constructor arguments update the existing timer in Gradio.
+            self.assertEqual(timer.constructor_args, {"active": True})
+
+            start.side_effect = ui.IrodoriError("busy")
+            with self.assertRaisesRegex(ui.gr.Error, "busy"):
+                ui.submit(*confirmed)
+
+    def test_poll_timer_starts_inactive_and_is_updated_by_generate_and_tick(self):
+        from modules_forge.irodori import ui
+
+        with patch.object(ui.checkpoints, "inventory", return_value=[]), patch.object(ui, "ready", return_value=True):
+            blocks = ui.build_ui()
+        self.addCleanup(blocks.close)
+        config = blocks.get_config_file()
+        (timer,) = (item for item in config["components"] if item["type"] == "timer")
+        names = {item["id"]: item["props"].get("elem_id") or item["type"] for item in config["components"]}
+        outputs = {
+            (names.get(component), event): [names[i] for i in dependency["outputs"]]
+            for dependency in config["dependencies"]
+            for component, event in dependency["targets"]
+        }
+        with self.subTest("initial"):
+            self.assertEqual(timer["props"]["value"], 0.75)
+            self.assertFalse(timer["props"]["active"])
+        with self.subTest("generate"):
+            self.assertEqual(outputs["irodori-generate", "click"], ["state", "textbox", "irodori-assistant-state", "timer"])
+        with self.subTest("tick"):
+            self.assertEqual(
+                outputs["timer", "tick"],
+                ["state", "textbox", "irodori-audio", "file", "dropdown", "irodori-assistant-state", "timer"],
+            )
+
+    def test_poll_stops_on_empty_or_inaccessible_job(self):
+        from modules_forge.irodori import ui
+
+        request = types.SimpleNamespace(session_hash="session")
+        with patch.object(ui.SERVICE, "poll", side_effect=ui.IrodoriError("missing")) as poll:
+            empty = ui.poll("", request)
+            poll.assert_not_called()
+            missing = ui.poll("job", request)
+            poll.assert_called_once_with("job", "session")
+        self.assertEqual(empty[:6], (ui.gr.skip(),) * 6)
+        self.assertEqual(missing[:6], ("", "missing") + (ui.gr.skip(),) * 4)
+        for reason, result in (("empty", empty), ("missing", missing)):
+            with self.subTest(reason):
+                self.assertEqual(len(result), 7)
+                self.assertIsInstance(result[6], ui.gr.Timer)
+                self.assertFalse(result[6].active)
+
+    def test_poll_keeps_running_until_the_job_reaches_a_terminal_state(self):
+        from modules_forge.irodori import ui
+
+        request = types.SimpleNamespace(session_hash="session")
+        skip = ui.gr.skip()
+        for status in ("running", "stopping", "complete", "error", "cancelled"):
+            state = {"status": status, "error": ""}
+            if status == "complete":
+                state.update(
+                    audio="audio.wav", files=["audio.wav"], result={"seconds": 1, "seed": 7, "watermarked": True}
+                )
+            jobs = {"job": {"owner": "session", "status": status}, "other": {"owner": "other", "status": "complete"}}
+            with (
+                self.subTest(status=status),
+                patch.object(ui.SERVICE, "jobs", jobs),
+                patch.object(ui.SERVICE, "poll", return_value=state) as poll,
+            ):
+                result = ui.poll("job", request)
+                poll.assert_called_once_with("job", "session")
+                identifier, message, audio, files, previous, assistant, timer = result
+                self.assertEqual(message, ui.status_message(state))
+                self.assertEqual(assistant, ui.assistant_state("job", state))
+                self.assertEqual((audio, files), (state.get("audio", skip), state.get("files", skip)))
+                if status in ("running", "stopping"):
+                    self.assertEqual((identifier, previous, timer), ("job", skip, skip))
+                else:
+                    self.assertEqual(identifier, "")
+                    choices = [("job", "job")] if status == "complete" else []
+                    self.assertEqual(previous, ui.gr.update(choices=choices, value="job" if choices else None))
+                    self.assertIsInstance(timer, ui.gr.Timer)
+                    self.assertFalse(timer.active)
 
     def test_missing_official_requires_explicit_custom_selection(self):
         from modules_forge.irodori import ui
