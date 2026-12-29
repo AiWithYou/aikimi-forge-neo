@@ -5,10 +5,14 @@ from __future__ import annotations
 import html
 import json
 import re
+import threading
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
 import gradio as gr
+
+from modules_forge import local_assets
 
 from .bundle import bundle_manifest
 from .core import (
@@ -33,6 +37,9 @@ STATUS = {"done": "完了", "pending": "未処理", "cancelled": "停止", "erro
 TYPE_LABELS = [("選択肢から選ぶ", "choice"), ("低い順の段階評価", "score"), ("命題の真偽", "noul")]
 NEW_ITEM = "__clef_new_question__"
 COMPARISON_NOTE = "差は **比較対象 − 表示中の判定**。最大確率差は絶対値です。"
+_HISTORY_LABEL_CACHE = OrderedDict()
+_HISTORY_LABEL_LOCK = threading.Lock()
+_HISTORY_LABEL_MAX = 256
 
 
 @lru_cache(maxsize=256)
@@ -206,16 +213,39 @@ def _read_run(key):
 def _history():
     result = []
     if OUTPUTS.is_dir():
+        outputs_root = OUTPUTS.resolve()
         for path in sorted(OUTPUTS.glob("*/result.json"), reverse=True)[:40]:
             try:
-                run = _read_run(path.parent.name)
+                key = path.parent.name
+                if not re.fullmatch(r"\d{8}T\d{6}-[a-f0-9]{8}", key):
+                    continue
+                directory = (OUTPUTS / key).resolve()
+                if not directory.is_relative_to(outputs_root):
+                    continue
+                result_file = directory / "result.json"
+                before = local_assets.file_version(result_file)
+                cache_key = (str(result_file), before) if before[2] is not None else None
+                if cache_key is not None:
+                    with _HISTORY_LABEL_LOCK:
+                        cached_label = _HISTORY_LABEL_CACHE.get(cache_key)
+                        if cached_label is not None:
+                            _HISTORY_LABEL_CACHE.move_to_end(cache_key)
+                            result.append((cached_label, key))
+                            continue
+
+                run = _read_run(key)
                 if not run["items"]:
                     continue
                 source = "画像" if run["items"][0].get("kind", "image") == "image" else "文章・JSON"
-                label = f"{source} · {path.parent.name} · {PROFILES[run['request']['profile']]['label']}"
+                label = f"{source} · {key} · {PROFILES[run['request']['profile']]['label']}"
                 if run["status"] == "running":
                     label += " · 処理中・中断記録"
-                result.append((label, path.parent.name))
+                elif cache_key is not None and local_assets.file_version(result_file) == before:
+                    with _HISTORY_LABEL_LOCK:
+                        _HISTORY_LABEL_CACHE[cache_key] = label
+                        if len(_HISTORY_LABEL_CACHE) > _HISTORY_LABEL_MAX:
+                            _HISTORY_LABEL_CACHE.popitem(last=False)
+                result.append((label, key))
             except (OSError, ValueError, KeyError):
                 continue
     return result
