@@ -1,11 +1,17 @@
 """Use-case views use stable displayed records, without exposing source folders."""
 
 import copy
+import os
+from collections import OrderedDict
+from unittest.mock import patch
 
 import gradio as gr
 import pytest
 
-from modules_forge.clef.core import ClefError
+from modules_forge import local_assets
+from modules_forge.clef import ui
+from modules_forge.clef import workspace_ui as workspace
+from modules_forge.clef.core import ClefError, atomic_json
 from modules_forge.clef.ui import build_conditions, gallery_token, selected_token, table_view
 
 
@@ -109,11 +115,9 @@ def test_selected_item_cannot_survive_outside_the_visible_results():
 
 
 def test_app_has_working_use_case_tabs_and_all_session_values_are_excluded(tmp_path, monkeypatch):
-    import modules_forge.clef.ui as ui
-
     monkeypatch.setattr(ui, "OUTPUTS", tmp_path / "outputs")
-    monkeypatch.setattr(ui, "_history", lambda *args: [])
-    monkeypatch.setattr(ui, "environment_status", lambda: "test")
+    monkeypatch.setattr(workspace, "history_for", lambda: [])
+    monkeypatch.setattr(workspace, "environment_status", lambda: "test")
     with gr.Blocks() as app:
         ui.build_ui()
     labels = {getattr(component, "label", "") for component in app.blocks.values()}
@@ -210,7 +214,6 @@ def test_app_has_working_use_case_tabs_and_all_session_values_are_excluded(tmp_p
 def test_rendering_reads_latest_result_and_table_selection_changes_page(tmp_path, monkeypatch):
     from PIL import Image
 
-    import modules_forge.clef.workspace_ui as workspace
     from modules_forge.clef.core import TEMPLATES, sha256
 
     path = tmp_path / "input.png"
@@ -299,8 +302,6 @@ def test_rendering_reads_latest_result_and_table_selection_changes_page(tmp_path
 
 
 def test_return_to_current_clears_history_so_the_same_run_can_be_reopened(tmp_path, monkeypatch):
-    import modules_forge.clef.workspace_ui as workspace
-
     monkeypatch.setattr(workspace, "history_for", lambda: [])
     monkeypatch.setattr(workspace, "environment_status", lambda: "test")
     with gr.Blocks() as app:
@@ -327,17 +328,26 @@ def test_return_to_current_clears_history_so_the_same_run_can_be_reopened(tmp_pa
         assert result[callback.outputs.index(history[0])]["value"] is None
 
 
-def test_history_labels_read_each_saved_run_once(tmp_path, monkeypatch):
-    import modules_forge.clef.ui as ui
-    import modules_forge.clef.workspace_ui as workspace
-    from modules_forge.clef.core import atomic_json
+@pytest.fixture
+def history_dir(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    monkeypatch.setattr(ui, "OUTPUTS", root)
+    monkeypatch.setattr(ui, "_HISTORY_LABEL_CACHE", OrderedDict())
+    return root
 
-    identifier = "20261011T120000-12345678"
+
+def _save_run(root, key="20261011T120000-12345678", *, status="complete", kind="image"):
+    path = root / key / "result.json"
     atomic_json(
-        tmp_path / identifier / "result.json",
-        {"status": "complete", "request": {"profile": "flash-int8"}, "items": [{"id": "0", "kind": "record"}]},
+        path,
+        {"status": status, "request": {"profile": "clef-16gb"}, "items": [{"id": "0", "kind": kind}]},
     )
-    monkeypatch.setattr(ui, "OUTPUTS", tmp_path)
+    return path
+
+
+def test_history_labels_read_each_saved_run_once(history_dir, monkeypatch):
+    image = _save_run(history_dir).parent.name
+    record = _save_run(history_dir, "20261011T120001-12345678", kind="record").parent.name
     calls = []
     original = ui._read_run
 
@@ -348,14 +358,110 @@ def test_history_labels_read_each_saved_run_once(tmp_path, monkeypatch):
     monkeypatch.setattr(ui, "_read_run", read)
     monkeypatch.setattr(workspace, "_read_run", read)
     choices = workspace.history_for()
-    assert len(choices) == 1 and choices[0][0].startswith("文章・JSON · ")
-    assert calls == [identifier]
+    assert choices == [
+        (f"文章・JSON · {record} · {ui.PROFILES['clef-16gb']['label']}", record),
+        (f"画像 · {image} · {ui.PROFILES['clef-16gb']['label']}", image),
+    ]
+    assert calls == [record, image]
+    calls.clear()
+    assert workspace.history_for() == ui._history() == choices
+    assert calls == []
+
+
+def test_running_history_reads_new_journal_entries_each_time(history_dir):
+    path = _save_run(history_dir, status="running")
+    with patch.object(ui, "_read_run", wraps=ui._read_run) as read:
+        first = ui._history()[0][0]
+        path.with_name("results.jsonl").write_text(
+            '{"item":{"id":"0","kind":"record"},"seconds":1}\n', encoding="utf-8"
+        )
+        second = ui._history()[0][0]
+        assert read.call_count == 2
+    assert first.startswith("画像 · ") and second.startswith("文章・JSON · ")
+    assert second.endswith(" · 処理中・中断記録")
+    assert not ui._HISTORY_LABEL_CACHE
+
+
+def test_history_invalidates_same_size_replacement_with_restored_mtime(history_dir):
+    path = _save_run(history_dir)
+    assert ui._history()[0][0].endswith(ui.PROFILES["clef-16gb"]["label"])
+    before = local_assets.file_version(path)
+    replacement = path.with_name("replacement.json")
+    replacement.write_bytes(path.read_bytes().replace(b"clef-16gb", b"clef-24gb"))
+    os.utime(replacement, ns=(before[1], before[1]))
+    replacement.replace(path)
+    assert local_assets.file_version(path)[:2] == before[:2]
+    with patch.object(ui, "_read_run", wraps=ui._read_run) as read:
+        updated = ui._history()
+        assert updated[0][0].endswith(ui.PROFILES["clef-24gb"]["label"])
+        assert ui._history() == updated
+        read.assert_called_once_with(path.parent.name)
+
+
+def test_history_bypasses_cache_without_change_time(history_dir):
+    path = _save_run(history_dir)
+    choices = ui._history()
+    size, modified, _, inode = local_assets.file_version(path)
+    with (
+        patch.object(local_assets, "file_version", return_value=(size, modified, None, inode)),
+        patch.object(ui, "_read_run", wraps=ui._read_run) as read,
+    ):
+        assert ui._history() == choices
+        ui._HISTORY_LABEL_CACHE.clear()
+        assert ui._history() == choices
+        assert read.call_count == 2
+        assert not ui._HISTORY_LABEL_CACHE
+
+
+def test_history_does_not_cache_a_result_changed_during_read(history_dir, monkeypatch):
+    _save_run(history_dir)
+    original = ui._read_run
+
+    def replace_after_read(key):
+        saved = original(key)
+        _save_run(history_dir, key, kind="record")
+        return saved
+
+    monkeypatch.setattr(ui, "_read_run", replace_after_read)
+    assert ui._history()[0][0].startswith("画像 · ")
+    assert not ui._HISTORY_LABEL_CACHE
+    monkeypatch.setattr(ui, "_read_run", original)
+    assert ui._history()[0][0].startswith("文章・JSON · ")
+
+
+def test_history_evicts_least_recently_used_label_at_256(history_dir, monkeypatch):
+    def visit(number):
+        root = history_dir / str(number)
+        monkeypatch.setattr(ui, "OUTPUTS", root)
+        assert len(ui._history()) == 1
+
+    for number in range(257):
+        _save_run(history_dir / str(number))
+    for number in range(256):
+        visit(number)
+    assert len(ui._HISTORY_LABEL_CACHE) == 256
+    visit(0)
+    visit(256)
+    assert len(ui._HISTORY_LABEL_CACHE) == 256
+    with patch.object(ui, "_read_run", wraps=ui._read_run) as read:
+        visit(0)
+        read.assert_not_called()
+        visit(1)
+        read.assert_called_once()
+
+
+def test_read_run_always_reads_latest_result_after_listing(history_dir):
+    key = _save_run(history_dir).parent.name
+    assert ui._history()
+    with patch.object(ui, "read_result", wraps=ui.read_result) as read:
+        assert ui._read_run(key)["items"][0]["kind"] == "image"
+        _save_run(history_dir, key, kind="record")
+        assert ui._read_run(key)["items"][0]["kind"] == "record"
+        assert read.call_count == 2
 
 
 def test_history_is_scanned_once_at_build_and_only_on_poll_completion(tmp_path, monkeypatch):
     from types import SimpleNamespace
-
-    import modules_forge.clef.workspace_ui as workspace
 
     calls = []
     monkeypatch.setattr(workspace, "history_for", lambda: calls.append(True) or [])
@@ -383,8 +489,6 @@ def test_history_is_scanned_once_at_build_and_only_on_poll_completion(tmp_path, 
 
 def test_result_downloads_aggregate_the_latest_running_decisions_on_click(tmp_path, monkeypatch):
     import json
-
-    import modules_forge.clef.workspace_ui as workspace
 
     monkeypatch.setattr(workspace, "history_for", lambda: [])
     monkeypatch.setattr(workspace, "environment_status", lambda: "test")
