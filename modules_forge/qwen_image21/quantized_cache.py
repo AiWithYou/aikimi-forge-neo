@@ -10,6 +10,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from .capabilities import quantization_precision
+
 FORMAT_VERSION = 1
 INT8_SKIP_MODULES = ("img_in", "txt_in", "modulation", "norm_out", "proj_out", "time_text_embed")
 W4A8_SETTINGS = {"group_size": 16, "convrot_groupsize": 256, "symmetric": True,
@@ -29,6 +31,11 @@ def file_hash(path, check_cancel=lambda: None):
     return digest.hexdigest()
 
 
+def _required_packages(precision):
+    names = ("torch", "diffusers", "transformers", "bitsandbytes", "accelerate", "safetensors")
+    return names + ("comfy-kitchen",) if precision == "w4a8" else names
+
+
 def component_identity(
     model_path, component, precision, *, skip_modules=(), versions=None, source_path=None, source_record=None,
     source_transform=None, check_cancel=lambda: None,
@@ -38,9 +45,7 @@ def component_identity(
     folder = Path(source_path).resolve() if source_path else model_path / component
     inventory = model_path.parent / "model-files.json"
     record = json.loads(inventory.read_text(encoding="utf-8")) if inventory.is_file() else {}
-    names = ("torch", "diffusers", "transformers", "bitsandbytes", "accelerate", "safetensors")
-    if precision == "w4a8":
-        names += ("comfy-kitchen",)
+    names = _required_packages(precision)
     versions = {name: versions[name] if versions is not None else importlib.metadata.version(name) for name in names}
     result = {
         "schema": FORMAT_VERSION,
@@ -89,7 +94,6 @@ def cache_path(model_path, identity):
 
 def saved_components(model_path, precision, *, versions=None, verify_hashes=False, check_cancel=lambda: None):
     """Validate both components using the same identity as the inference loader."""
-    from .capabilities import quantization_precision
     from .turbo import OFFICIAL_PRECISIONS, transformer_directory, turbo_manifest
 
     source = {}
@@ -116,6 +120,17 @@ def saved_components(model_path, precision, *, versions=None, verify_hashes=Fals
     return result
 
 
+def _worker_distributions(paths, package):
+    for site in paths:
+        matches = list(importlib.metadata.distributions(name=package, path=[str(site)]))
+        if not matches and "-" in package:
+            # importlib indexes an unescaped comfy-kitchen-*.dist-info under "comfy".
+            for folder in site.glob(f"{package}-*.dist-info", case_sensitive=False):
+                if folder.stem.rpartition("-")[0].lower() == package:
+                    yield importlib.metadata.Distribution.at(folder)
+        yield from matches
+
+
 def saved_status(runtime, precision):
     """Inspect the dedicated runtime without importing its GPU libraries."""
     from .core import precision_label
@@ -138,11 +153,13 @@ def saved_status(runtime, precision):
             if os.name == "nt"
             else list((environment / "lib").glob("python*/site-packages"))
         )
-        versions = {
-            item.metadata["Name"].lower().replace("_", "-"): item.version
-            for item in importlib.metadata.distributions(path=[str(path) for path in paths])
-            if item.metadata["Name"]
-        }
+        versions = {}
+        for package in _required_packages(quantization_precision(precision)):
+            for item in _worker_distributions(paths, package):
+                metadata = item.metadata
+                name = metadata["Name"]
+                if name and name.lower().replace("_", "-") == package:
+                    versions[package] = metadata["Version"]
         saved_components(Path(runtime) / "model", precision, versions=versions)
     except (OSError, ValueError, KeyError, TypeError):
         return f"{label} · 未保存。生成時にも自動保存します。"
