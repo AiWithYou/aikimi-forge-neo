@@ -72,6 +72,19 @@ class CanvasTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cache file"):
             other.preprocess(payload)
 
+    def test_reemitting_cached_png_uses_a_distinct_url_for_the_same_file(self):
+        path = self.root / "preview.png"
+        self.image.save(path)
+        first = self.component.postprocess(CachedCanvasFile(path))
+        second = self.component.postprocess(CachedCanvasFile(path))
+        first_ref = json.loads(first.removeprefix("forge-file:"))
+        second_ref = json.loads(second.removeprefix("forge-file:"))
+        self.assertEqual(first_ref["path"], second_ref["path"])
+        self.assertNotEqual(first_ref["url"], second_ref["url"])
+        for payload in (first, second):
+            with self.component.preprocess(payload) as actual:
+                self.assertEqual(actual.tobytes(), self.image.tobytes())
+
     def test_cached_png_requires_an_existing_file_and_explicit_wrapper(self):
         path = self.root / "preview.png"
         for invalid in (path, self.root):

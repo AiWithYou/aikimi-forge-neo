@@ -38,6 +38,18 @@ class CanvasPreviewTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="qwen-preview-"))).resolve()
         self.enterContext(patch.dict(os.environ, GRADIO_TEMP_DIR=str(self.root / "cache")))
+        self.shared_opts = SimpleNamespace(
+            temp_dir="",
+            forge_canvas_plain=False,
+            forge_canvas_plain_color="#808080",
+            forge_canvas_toolbar_always=False,
+            forge_canvas_height=512,
+            forge_canvas_consistent_brush=False,
+        )
+        shared_stub = SimpleNamespace(opts=self.shared_opts, demo=None)
+        self.enterContext(patch.dict(sys.modules, {"modules.shared": shared_stub}))
+        if (ui_tempdir := sys.modules.get("modules.ui_tempdir")) is not None:
+            self.enterContext(patch.object(ui_tempdir, "_shared_module", return_value=shared_stub))
         isolate_local_assets(self, self.root)
         self.ui = load_ui()
         self.source = self.root / "source.png"
@@ -85,7 +97,13 @@ class CanvasPreviewTests(unittest.TestCase):
         self.assertNotEqual(select(1, gallery[0])[0], first)
         self.preview.reset_mock()
         self.save.reset_mock()
-        self.assertEqual(select(0, gallery[1]), (first, first))
+        reselected_guide, reselected_mask = select(0, gallery[1])
+        self.assertEqual(reselected_guide, reselected_mask)
+        self.assertNotEqual(reselected_guide, first)
+        self.assertEqual(
+            json.loads(reselected_guide.removeprefix("forge-file:"))["path"],
+            json.loads(first.removeprefix("forge-file:"))["path"],
+        )
         self.preview.assert_not_called()
         self.save.assert_not_called()
 
@@ -174,17 +192,15 @@ class CanvasPreviewTests(unittest.TestCase):
         self.assertEqual(self.save.call_count, 2)
 
     def test_cache_directory_follows_forge_settings_and_gradio_environment(self):
-        opts = SimpleNamespace(temp_dir="")
-        with patch.dict(sys.modules, {"modules.shared": SimpleNamespace(opts=opts)}):
-            original = self.background()
-            self.assertTrue(original.path.is_relative_to(self.root / "cache"))
-            os.environ["GRADIO_TEMP_DIR"] = str(self.root / "gradio")
-            self.assertTrue(self.background().path.is_relative_to(self.root / "gradio"))
-            opts.temp_dir = str(self.root / "forge")
-            self.assertTrue(self.background().path.is_relative_to(self.root / "forge"))
-            opts.temp_dir = ""
-            os.environ["GRADIO_TEMP_DIR"] = str(self.root / "cache")
-            self.assertEqual(self.background(), original)
+        original = self.background()
+        self.assertTrue(original.path.is_relative_to(self.root / "cache"))
+        os.environ["GRADIO_TEMP_DIR"] = str(self.root / "gradio")
+        self.assertTrue(self.background().path.is_relative_to(self.root / "gradio"))
+        self.shared_opts.temp_dir = str(self.root / "forge")
+        self.assertTrue(self.background().path.is_relative_to(self.root / "forge"))
+        self.shared_opts.temp_dir = ""
+        os.environ["GRADIO_TEMP_DIR"] = str(self.root / "cache")
+        self.assertEqual(self.background(), original)
         self.assertEqual(self.save.call_count, 3)
 
     def test_lru_retains_the_16_most_recently_used_backgrounds(self):

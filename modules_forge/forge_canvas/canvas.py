@@ -14,6 +14,7 @@ GNU Affero General Public License for more details.
 """
 
 import base64
+import itertools
 import json
 import os
 import sys
@@ -100,6 +101,7 @@ class LogicalImage(gr.Textbox):
         self.file_transport = file_transport
         self.infotext = dict()
         self._file_paths: set[Path] = set()
+        self._emissions = itertools.count(1)
 
         # Textbox calls this component's postprocess for the initial value too.
         super().__init__(*args, **kwargs)
@@ -137,7 +139,10 @@ class LogicalImage(gr.Textbox):
     def _file_payload(self, path: Path):
         # Forge can redirect Gradio's cache. Only issue paths for this component.
         self._file_paths.add(path)
-        return "forge-file:" + json.dumps({"path": str(path), "url": gradio_file_url(path)}, ensure_ascii=False)
+        # Distinguish each emitted background so ForgeCanvas clears Undo history
+        # even when reopening or reusing a cached preview PNG.
+        url = gradio_file_url(path, cache_key=next(self._emissions))
+        return "forge-file:" + json.dumps({"path": str(path), "url": url}, ensure_ascii=False)
 
     def postprocess(self, value):
         if value is None:

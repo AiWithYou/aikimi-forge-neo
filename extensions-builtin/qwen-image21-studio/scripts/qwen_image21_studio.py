@@ -526,13 +526,21 @@ def _save_canvas_preview(path, cache_dir):
     return Path(saved).resolve()
 
 
+def _canvas_cache_dir():
+    ui_tempdir = sys.modules.get("modules.ui_tempdir")
+    if ui_tempdir is not None and gr.processing_utils.save_pil_to_cache is ui_tempdir.save_pil_to_file:
+        opts = getattr(ui_tempdir._shared_module(), "opts", None)
+    else:
+        opts = getattr(sys.modules.get("modules.shared"), "opts", None)
+    return getattr(opts, "temp_dir", "") or gr.utils.get_upload_folder()
+
+
 def cached_canvas_preview(path):
     """Share the opaque PNG between guide and mask, never the live PIL buffer."""
     from modules.file_identity import cache_file_identity
     from modules_forge.forge_canvas.canvas import CachedCanvasFile
 
-    opts = getattr(sys.modules.get("modules.shared"), "opts", None)
-    cache_dir = getattr(opts, "temp_dir", "") or gr.utils.get_upload_folder()
+    cache_dir = _canvas_cache_dir()
     # Serialize the miss as well so simultaneous callbacks write just one PNG.
     with _CANVAS_PREVIEW_LOCK:
         try:
