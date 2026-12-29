@@ -4,13 +4,21 @@ import builtins
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
-from modules_forge.clef.collection import generation_metadata, inspect_image, parse_records, scan_folder
+from modules_forge.clef.collection import (
+    generation_metadata,
+    inspect_image,
+    parse_records,
+    scan_folder,
+    thumbnail_from_bytes,
+    thumbnails,
+)
 from modules_forge.clef.core import ClefError, canonical_hash, sha256
 from modules_forge.clef.service import snapshot_inputs
 
@@ -246,6 +254,38 @@ def test_bulk_json_boundaries_are_explicit_and_invalid_data_is_rejected():
             parse_records(invalid, "json")
     with pytest.raises(ClefError, match="60,000"):
         parse_records("a" * 60_001, "text")
+
+
+@pytest.mark.parametrize("suffix", [".png", ".jpg"])
+def test_generation_metadata_and_preview_match_the_original_file(tmp_path, suffix):
+    path = tmp_path / f"settings{suffix}"
+    prompt = {"12": {"inputs": {"seed": 42, "steps": 20}}}
+    workflow = {"nodes": [{"id": 12}]}
+    original = Image.new("RGBA", (640, 320), "blue")
+    original.paste("red", (0, 0, 160, 320))
+    exif = Image.Exif()
+    exif[274] = 6
+    if suffix == ".png":
+        info = PngImagePlugin.PngInfo()
+        info.add_text("prompt", json.dumps(prompt))
+        info.add_text("workflow", json.dumps(workflow))
+        original.save(path, pnginfo=info, exif=exif)
+    else:
+        exif[272] = "prompt:" + json.dumps(prompt)
+        exif[271] = "workflow:" + json.dumps(workflow)
+        original.convert("RGB").save(path, exif=exif)
+
+    data = path.read_bytes()
+    expected = generation_metadata(path=path)
+    assert expected == {"prompt": prompt, "workflow": workflow, "settings": {"seed": "42", "steps": "20"}, "errors": []}
+    assert generation_metadata(os.fsencode(path)) == expected
+    assert generation_metadata(io.BytesIO(data)) == expected
+    assert generation_metadata(data) == expected
+    reference = thumbnails({"items": [{"path": str(path), "name": path.name}]})[0][0]
+    preview = thumbnail_from_bytes(data)
+    assert preview.mode == reference.mode == "RGB"
+    assert preview.size == reference.size == (150, 300)
+    assert preview.tobytes() == reference.tobytes()
 
 
 def test_webp_comfyui_metadata_keeps_workflow_and_api_prompt_separate(tmp_path):

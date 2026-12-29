@@ -166,14 +166,22 @@ def merge_images(folder, files):
     return {**folder, "items": items, "bytes": sum(item["bytes"] for item in items)}
 
 
+def _thumbnail(source):
+    with Image.open(source) as image:
+        preview = ImageOps.exif_transpose(image).convert("RGB")
+        preview.thumbnail((300, 300))
+    return preview
+
+
+def thumbnail_from_bytes(data):
+    return _thumbnail(io.BytesIO(data))
+
+
 def thumbnails(collection, page=1, per_page=12):
     values = []
     start = (int(page) - 1) * per_page
     for item in (collection or {}).get("items", [])[start : start + per_page]:
-        with Image.open(item["path"]) as image:
-            preview = ImageOps.exif_transpose(image).convert("RGB")
-            preview.thumbnail((300, 300))
-        values.append((preview, item["name"]))
+        values.append((_thumbnail(item["path"]), item["name"]))
     return values
 
 
@@ -226,6 +234,10 @@ def parse_records(value, format):
 
 
 def generation_metadata(path):
+    """Read ComfyUI settings from a path, a binary stream or encoded image bytes."""
+    # Pillow also accepts byte paths, which cannot contain a NUL.
+    if isinstance(path, bytes) and b"\0" in path:
+        path = io.BytesIO(path)
     values = {}
     with Image.open(path) as image:
         for key in ("prompt", "workflow"):

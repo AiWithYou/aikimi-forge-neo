@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import io
 import json
 import math
 import os
@@ -18,7 +20,16 @@ from PIL import Image, ImageOps
 
 from modules_forge.model_catalog import configure_component
 
-from .collection import generation_metadata, merge_images, parse_records, scan_files, scan_folder, thumbnails
+from .collection import (
+    generation_metadata,
+    merge_images,
+    parse_records,
+    read_image_bytes,
+    scan_files,
+    scan_folder,
+    thumbnail_from_bytes,
+    thumbnails,
+)
 from .core import (
     OUTPUTS,
     PROFILES,
@@ -29,7 +40,6 @@ from .core import (
     canonical_hash,
     export_csv,
     parse_schema,
-    sha256,
 )
 from .curation import REVIEW_LABELS, copy_accepted, latest_export, matching_ids, read_review, set_decision
 from .filters import active_rules, apply_filter_event, filter_payload, filter_state
@@ -154,16 +164,29 @@ def same_input(run, collection):
     return identity(run["items"]) == identity((collection or {}).get("items", []))
 
 
+def _checked_image_bytes(path, digest, message="選択した画像が変更されています。読み直してください。"):
+    data = read_image_bytes(Path(path))
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ClefError(message)
+    return data
+
+
 @lru_cache(maxsize=128)
-def saved_metadata(path, directory, item_id, digest):
-    if sha256(path) != digest:
-        raise ClefError("選択した画像が変更されています。読み直してください。")
-    metadata = generation_metadata(path)
+def saved_metadata(path, directory, item_id, digest, *, verified_stream=None):
+    if verified_stream is None:
+        metadata = generation_metadata(io.BytesIO(_checked_image_bytes(path, digest)))
+    else:
+        metadata = generation_metadata(verified_stream)
+    return _write_metadata_files(metadata, directory, item_id, reuse=verified_stream is not None)
+
+
+def _write_metadata_files(metadata, directory, item_id, *, reuse=False):
     files = {}
     for kind in ("workflow", "prompt"):
         if metadata[kind] is not None:
             target = Path(directory) / "metadata" / f"{item_id}.{kind}.json"
-            atomic_json(target, metadata[kind])
+            if not reuse or not target.is_file():
+                atomic_json(target, metadata[kind])
             files[kind] = str(target)
     text = "\n".join(f"{key}: {value}" for key, value in metadata["settings"].items())
     if not files:
@@ -1405,9 +1428,11 @@ def metadata_tab(collection, outputs_root):
         target = outputs_root / "metadata" / uuid.uuid4().hex[:12]
         items, rows = [], []
         for index, item in enumerate(collection["items"]):
-            if sha256(item["path"]) != item["sha256"]:
-                raise ClefError("読み込み後に画像が変更されています。フォルダを読み直してください。")
-            metadata = generation_metadata(item["path"])
+            data = _checked_image_bytes(
+                item["path"], item["sha256"], "読み込み後に画像が変更されています。フォルダを読み直してください。"
+            )
+            metadata = generation_metadata(io.BytesIO(data))
+            del data
             settings = metadata["settings"]
             present = [key for key in ("workflow", "prompt") if metadata[key] is not None]
             items.append({**item, "metadata": metadata})
@@ -1437,8 +1462,18 @@ def metadata_tab(collection, outputs_root):
         if not 0 <= index < len(items):
             raise ClefError("現在の一覧から選択してください。")
         item = items[index]
-        text, files = saved_metadata(item["path"], directory, item["id"], item["sha256"])
-        preview = thumbnails({"items": [item]}, per_page=1)[0][0]
+        data = _checked_image_bytes(item["path"], item["sha256"])
+        preview = thumbnail_from_bytes(data)
+        if item.get("metadata") is None:
+            # Bypass the path cache so the in-memory image never becomes a cache key.
+            with io.BytesIO(data) as stream:
+                text, files = saved_metadata.__wrapped__(
+                    item["path"], directory, item["id"], item["sha256"], verified_stream=stream
+                )
+        else:
+            del data
+            # Each inspection gets a fresh directory, so its exports belong to this snapshot.
+            text, files = _write_metadata_files(item["metadata"], directory, item["id"], reuse=True)
         return (
             gr.update(value=preview, visible=True),
             text,
