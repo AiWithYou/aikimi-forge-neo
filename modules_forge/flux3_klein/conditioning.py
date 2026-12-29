@@ -215,6 +215,14 @@ class PreparedImages:
     crop: tuple[int, int, int, int] | None
 
 
+def exif_transposed_size(image: Image.Image) -> tuple[int, int]:
+    """Read the oriented size without decoding the reference pixels."""
+    width, height = image.size
+    # PNG's getexif() loads pixels to look for trailing chunks if the header has no EXIF.
+    exif = Image.Image.getexif(image) if image.format == "PNG" else image.getexif()
+    return (height, width) if exif.get(274) in {5, 6, 7, 8} else (width, height)
+
+
 def reference_canvas(width: int, height: int):
     """Fit one reference without stretching, counting its 16px padding in the budget."""
     scale = min(1.0, math.sqrt(MAX_SINGLE_PIXELS / (width * height)), MAX_SIDE / max(width, height))
@@ -240,23 +248,65 @@ def prepare_reference(image: Image.Image):
     return canvas, (left, top, left + image.width, top + image.height)
 
 
-def prepare_multi_reference(image: Image.Image):
-    image = ImageOps.exif_transpose(image).convert("RGB")
-    width, height = image.size
+def _multi_reference_fit(width, height):
     if width * height > MAX_MULTI_PIXELS:
         scale = math.sqrt(MAX_MULTI_PIXELS / (width * height))
         width, height = max(1, int(width * scale)), max(1, int(height * scale))
-        image = image.resize((width, height), Image.Resampling.LANCZOS)
+    return width, height
+
+
+def multi_reference_size(width: int, height: int) -> tuple[int, int]:
+    width, height = _multi_reference_fit(width, height)
     width, height = width // 16 * 16, height // 16 * 16
     if min(width, height) < 16:
         raise ValueError("each multi-reference image must retain at least 16 pixels per side")
+    return width, height
+
+
+def prepare_multi_reference(image: Image.Image):
+    image = ImageOps.exif_transpose(image).convert("RGB")
+    fit = _multi_reference_fit(*image.size)
+    if fit != image.size:
+        image = image.resize(fit, Image.Resampling.LANCZOS)
+    width, height = multi_reference_size(*image.size)
     left, top = (image.width - width) // 2, (image.height - height) // 2
     return image.crop((left, top, left + width, top + height))
 
 
-def prepare_images(images, width=None, height=None):
-    if len(images) > MAX_REFERENCES:
+def _check_reference_count(count):
+    if count > MAX_REFERENCES:
         raise ValueError("at most 10 reference images are supported")
+
+
+def _output_size(defaults, width, height):
+    width = defaults[0] if width is None else width
+    height = defaults[1] if height is None else height
+    for side in (width, height):
+        if isinstance(side, bool) or not isinstance(side, int) or not MIN_SIDE <= side <= MAX_SIDE or side % 16:
+            raise ValueError("output sides must be 64..4096 and multiples of 16")
+    return width, height
+
+
+def expected_output_size(reference_sizes, width=None, height=None) -> tuple[int, int]:
+    """Predict the final size after any crop from EXIF-oriented reference dimensions."""
+    _check_reference_count(len(reference_sizes))
+    crop_size = None
+    if len(reference_sizes) > 1:
+        defaults = multi_reference_size(*reference_sizes[0])
+        for size in reference_sizes[1:]:
+            multi_reference_size(*size)
+    elif reference_sizes:
+        fit, defaults = reference_canvas(*reference_sizes[0])
+        if width is None and height is None:
+            crop_size = fit
+    else:
+        defaults = (1024, 1024)
+    output = _output_size(defaults, width, height)
+    return crop_size if crop_size is not None else output
+
+
+def prepare_images(images, width=None, height=None):
+    _check_reference_count(len(images))
     crop = None
     if len(images) > 1:
         references = [prepare_multi_reference(image) for image in images]
@@ -268,11 +318,7 @@ def prepare_images(images, width=None, height=None):
     else:
         references = []
     defaults = references[0].size if references else (1024, 1024)
-    width = defaults[0] if width is None else width
-    height = defaults[1] if height is None else height
-    for side in (width, height):
-        if isinstance(side, bool) or not isinstance(side, int) or not MIN_SIDE <= side <= MAX_SIDE or side % 16:
-            raise ValueError("output sides must be 64..4096 and multiples of 16")
+    width, height = _output_size(defaults, width, height)
     return PreparedImages(references, width, height, crop)
 
 
