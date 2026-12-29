@@ -1,4 +1,4 @@
-"""LoRA scans batch SQLite reads while preserving file identity, names and aliases."""
+"""LoRA scans batch SQLite reads and writes while preserving file identity, names and aliases."""
 
 from __future__ import annotations
 
@@ -160,12 +160,86 @@ class LoraMetadataReplacementTests(unittest.TestCase):
             + [self.caches["hashes"].filename],
         )
 
+    def test_listing_batches_misses_and_reuses_them_after_reopen(self):
+        for count, chunks in ((64, 1), (501, 2)):
+            with self.subTest(count=count):
+                self.metadata.clear()
+                expected = {f"adapter-{i}": f"alias-{i}" for i in range(count)}
+                for name, alias in expected.items():
+                    self.write(f"loras/{name}.safetensors", alias)
+                with (
+                    patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect,
+                    patch.object(self.metadata, "set_many", wraps=self.metadata.set_many) as save,
+                ):
+                    self.scan()
+                save.assert_called_once()
+                self.assertEqual(connect.call_count, 3 * chunks)  # Metadata and hash reads, then metadata writes.
+                self.assertEqual(self.reads.call_count, count)
+                self.assertEqual({name: entry.alias for name, entry in self.entries.items()}, expected)
+
+                self.metadata.close()
+                self.metadata = self.caches["safetensors-metadata"] = MetadataCache(self.root / "safetensors-metadata")
+                self.reads.reset_mock()
+                self.scan()
+                self.reads.assert_not_called()
+                self.assertEqual({name: entry.alias for name, entry in self.entries.items()}, expected)
+
+    def test_listing_isolates_metadata_that_cannot_be_encoded(self):
+        for name in ("first", "invalid", "last"):
+            self.write(f"loras/{name}.safetensors")
+        self.reads.side_effect = [{}, {"bad": object()}, {}]
+        self.scan()
+        self.assertEqual(set(self.metadata), {"lora/first", "lora/last"})
+        self.errors.display.assert_called_once()
+        self.assertEqual(self.errors.display.call_args.args[1], "saving metadata for lora/invalid")
+
+    def test_listing_flushes_parsed_metadata_on_interruption(self):
+        for i in range(3):
+            self.write(f"loras/{i}.safetensors")
+        with (
+            patch.object(self.hashes, "sha256_from_cache", side_effect=[None, RuntimeError("interrupted")]),
+            patch.object(self.metadata, "set_many", wraps=self.metadata.set_many) as save,
+            self.assertRaisesRegex(RuntimeError, "interrupted"),
+        ):
+            self.scan()
+        save.assert_called_once()
+        self.assertEqual(set(self.metadata), {"lora/0", "lora/1"})
+
+    def test_listing_cache_write_failure_does_not_mask_interruption(self):
+        self.write("loras/adapter.safetensors")
+        failure = sqlite3.OperationalError("read-only")
+        with (
+            patch.object(self.hashes, "sha256_from_cache", side_effect=RuntimeError("interrupted")),
+            patch.object(self.metadata, "set_many", side_effect=failure),
+            self.assertRaisesRegex(RuntimeError, "interrupted"),
+        ):
+            self.scan()
+        self.errors.display.assert_called_once_with(failure, "saving LoRA metadata")
+        self.assertEqual(len(self.metadata), 0)
+
+    def test_standalone_network_writes_immediately(self):
+        path = self.write("adapter.safetensors", "standalone")
+        entry = self.network("adapter", str(path))
+        reopened = MetadataCache(self.root / "safetensors-metadata")
+        self.assertEqual(reopened["lora/adapter"]["value"], entry.metadata)
+
+    def test_listing_supports_two_argument_constructors(self):
+        path = self.write("loras/adapter.safetensors")
+
+        def build(name, filename):
+            return SimpleNamespace(name=name, filename=filename, alias="custom")
+
+        with patch.object(self.registry["network"], "NetworkOnDisk", build):
+            self.scan()
+        self.assertEqual(Path(self.entries["adapter"].filename), path)
+        self.assertIs(self.registry["available_network_aliases"]["custom"], self.entries["adapter"])
+
     def test_known_misses_and_replacements_recheck_the_current_file(self):
         path = self.write("loras/adapter.safetensors", "old", "a" * 64)
         self.write("loras/missing.safetensors", "unhashed")
         with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
             self.scan()
-        self.assertEqual(connect.call_count, 4)  # Two batch reads and two metadata writes.
+        self.assertEqual(connect.call_count, 3)  # Two batch reads and one metadata write.
         self.assertEqual(self.entries["missing"].hash, "")
         self.write("replacement.safetensors", "new").replace(path)
         self.cache_hash("adapter", path, "b" * 64)
@@ -174,6 +248,7 @@ class LoraMetadataReplacementTests(unittest.TestCase):
             self.scan()
         self.assertCountEqual(batch.call_args.args[0], ["lora/adapter", "lora/missing"])
         self.assertEqual((self.entries["adapter"].alias, self.entries["adapter"].hash), ("new", "b" * 64))
+        self.assertEqual(self.metadata["lora/adapter"]["value"]["ss_output_name"], "new")
         self.write("replacement.safetensors", "final", "c" * 64).replace(path)
         self.scan()
         self.assertEqual((self.entries["adapter"].alias, self.entries["adapter"].hash), ("final", "c" * 64))
