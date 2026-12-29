@@ -4,20 +4,54 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+from collections import OrderedDict
+from contextlib import suppress
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
 from PIL import Image
+
+from modules_forge import local_assets
 
 from .core import Flux3Error, validate_request
 from .paths import canonical_path
 from .service import Service
 
 MAX_RESULTS = 50
+_LIST_CACHE = OrderedDict()
+_LIST_LOCK = threading.Lock()
+_MAX_LIST_CACHE = 256
+_REQUIRED_FILES = ("output.png", "request.json", "result.json", "progress.json")
 
 
 def _linked(path):
     return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def _cancelled(directory):
+    marker = directory / "cancel"
+    return marker.exists() or _linked(marker)
+
+
+def _checked_directory(root, identifier):
+    directory = root / identifier
+    if not canonical_path(directory).is_dir() or directory.resolve().parent != root:
+        raise Flux3Error("履歴の保存場所が一致しません。")
+    for filename in _REQUIRED_FILES:
+        if not canonical_path(directory / filename).is_file():
+            raise Flux3Error("履歴のファイルがありません。")
+    if _cancelled(directory):
+        raise Flux3Error("中断された履歴です。")
+    return directory
+
+
+def _reference_version(directory, value):
+    path = canonical_path(value)
+    if path.parent != directory or not path.is_file():
+        raise Flux3Error("参照画像の保存場所が一致しません。")
+    return local_assets.file_version(path)
 
 
 def _json(path):
@@ -42,19 +76,13 @@ class History:
         return root
 
     def load(self, identifier):
+        return self._load_with_request(identifier)[0]
+
+    def _load_with_request(self, identifier, *, before_refs=None):
         try:
             if not isinstance(identifier, str) or re.fullmatch(r"[0-9a-f]{32}", identifier) is None:
                 raise Flux3Error("履歴を選択してください。")
-            root = self._root()
-            directory = root / identifier
-            if not canonical_path(directory).is_dir() or directory.resolve().parent != root:
-                raise Flux3Error("履歴の保存場所が一致しません。")
-            for filename in ("output.png", "request.json", "result.json", "progress.json"):
-                path = directory / filename
-                if not canonical_path(path).is_file():
-                    raise Flux3Error("履歴のファイルがありません。")
-            if (directory / "cancel").exists() or _linked(directory / "cancel"):
-                raise Flux3Error("中断された履歴です。")
+            directory = _checked_directory(self._root(), identifier)
             if _json(directory / "progress.json").get("stage") != "complete":
                 raise Flux3Error("生成が完了していません。")
             record = _json(directory / "result.json")
@@ -73,19 +101,62 @@ class History:
                     if key not in {"reference_sha256", "lora_identity", "checkpoint_identity"}
                 }
             )
+            # Only listing needs to detect a reference replaced while its hash is checked.
+            if before_refs is not None:
+                for value in request.get("images", []):
+                    before_refs[value] = _reference_version(directory, value)
             result = Service.validate_result(directory)
             return {
                 **result,
                 "id": identifier,
                 "files": [str(directory / "output.png"), str(directory / "result.json")],
-            }
+            }, request
         except (OSError, ValueError, TypeError, KeyError, IndexError, Image.DecompressionBombError) as error:
             raise Flux3Error("この履歴は未完了か、保存した画像・生成条件が一致しません。") from error
+
+    def _list_entry(self, root, identifier):
+        directory = _checked_directory(root, identifier)
+        versions = tuple(local_assets.file_version(directory / name) for name in _REQUIRED_FILES)
+        cacheable = all(version[2] is not None for version in versions)
+        cache_key = (str(directory), versions)
+        if cacheable:
+            with _LIST_LOCK:
+                cached = _LIST_CACHE.get(cache_key)
+                if cached is not None:
+                    _LIST_CACHE.move_to_end(cache_key)
+            if cached is not None:
+                summary, ref_records = cached
+                with suppress(OSError, ValueError):
+                    if all(_reference_version(directory, value) == version for value, version in ref_records):
+                        return deepcopy(summary)
+                with _LIST_LOCK:
+                    if _LIST_CACHE.get(cache_key) is cached:
+                        _LIST_CACHE.pop(cache_key, None)
+
+        before_refs = {} if cacheable else None
+        result, request = self._load_with_request(identifier, before_refs=before_refs)
+        summary = {
+            "model": result["model"],
+            "lora": result.get("lora"),
+            "seed": result["seed"],
+            "input_prompt": result["input_prompt"],
+        }
+        if cacheable:
+            ref_records = tuple((value, _reference_version(directory, value)) for value in request.get("images", []))
+            stable_refs = all(ver[2] is not None and ver == before_refs[value] for value, ver in ref_records)
+            after = tuple(local_assets.file_version(directory / name) for name in _REQUIRED_FILES)
+            if stable_refs and after == versions and not _cancelled(directory):
+                with _LIST_LOCK:
+                    _LIST_CACHE[cache_key] = (deepcopy(summary), ref_records)
+                    if len(_LIST_CACHE) > _MAX_LIST_CACHE:
+                        _LIST_CACHE.popitem(last=False)
+        return summary
 
     def list(self):
         try:
             candidates = []
-            for directory in self._root().iterdir():
+            root = self._root()
+            for directory in root.iterdir():
                 if re.fullmatch(r"[0-9a-f]{32}", directory.name) and not _linked(directory) and directory.is_dir():
                     candidates.append((directory.stat().st_mtime, directory.name))
         except (OSError, ValueError):
@@ -93,8 +164,8 @@ class History:
         choices = []
         for modified, identifier in sorted(candidates, reverse=True):
             try:
-                result = self.load(identifier)
-            except ValueError:
+                result = self._list_entry(root, identifier)
+            except (OSError, ValueError):
                 continue
             stamp = datetime.fromtimestamp(modified).strftime("%Y-%m-%d %H:%M:%S")
             model = "Base" if result["model"] == "base" else "Klein"
