@@ -80,24 +80,37 @@ def sha256(filename: os.PathLike, title: str, use_addnet_hash=False, prefetched_
         return _sha256_locked(filename, title, use_addnet_hash)
 
 
-def _sha256_locked(filename, title, use_addnet_hash):
+def sha256_with_full(filename: os.PathLike, title: str, use_addnet_hash=False):
+    """Return the requested hash plus a file version and full digest only on a fresh read."""
+    sha256_value = sha256_from_cache(filename, title, use_addnet_hash)
+    if sha256_value is not None or shared.cmd_opts.no_hashing:
+        return sha256_value, None, None
+
+    with _hash_request_lock(filename, title, use_addnet_hash):
+        return _sha256_locked(filename, title, use_addnet_hash, with_full=True)
+
+
+def _sha256_locked(filename, title, use_addnet_hash, *, with_full=False):
     hashes = cache("hashes-addnet") if use_addnet_hash else cache("hashes")
 
     # 待機中に完了した計算を再利用する。ファイルの差し替えも再確認する。
     sha256_value = sha256_from_cache(filename, title, use_addnet_hash)
-    if sha256_value is not None:
-        return sha256_value
-
-    if shared.cmd_opts.no_hashing:
-        return None
+    if sha256_value is not None or shared.cmd_opts.no_hashing:
+        return (sha256_value, None, None) if with_full else sha256_value
 
     file_identity = _hash_file_identity(filename)
     print(f"Calculating sha256 for {filename}: ", end="", flush=True)  # noqa: T201 - console progress
     if use_addnet_hash:
         with open(filename, "rb") as file:
-            sha256_value = addnet_hash_safetensors(file)
+            if with_full:
+                full_hasher = hashlib.sha256()
+                sha256_value = addnet_hash_safetensors(file, full_hasher=full_hasher)
+                full_digest = full_hasher.hexdigest()
+            else:
+                sha256_value = addnet_hash_safetensors(file)
     else:
         sha256_value = calculate_sha256_real(filename)
+        full_digest = sha256_value
     after = _hash_file_identity(filename)
     reliable_stamp = file_identity[-1] is not None and after[-1] is not None
     if after[:6] != file_identity[:6] or (reliable_stamp and after[-1] != file_identity[-1]):
@@ -112,10 +125,14 @@ def _sha256_locked(filename, title, use_addnet_hash):
         }
         dump_cache()
 
+    if with_full:
+        # modules_forge.local_assets.file_version: size, mtime_ns, ChangeTime, inode.
+        version = (file_identity[2], file_identity[1], file_identity[6], file_identity[4]) if reliable_stamp else None
+        return sha256_value, version, full_digest
     return sha256_value
 
 
-def addnet_hash_safetensors(b):
+def addnet_hash_safetensors(b, *, full_hasher=None):
     """kohya-ss hash for safetensors from https://github.com/kohya-ss/sd-scripts/blob/main/library/train_util.py"""
     hash_sha256 = hashlib.sha256()
     blksize = 1024 * 1024
@@ -130,8 +147,21 @@ def addnet_hash_safetensors(b):
     b.seek(0, os.SEEK_END)
     if offset > b.tell():
         raise ValueError("Safetensors header extends beyond the file")
-    b.seek(offset)
-    for chunk in iter(lambda: b.read(blksize), b""):
-        hash_sha256.update(chunk)
+    if full_hasher is None:
+        b.seek(offset)
+        for chunk in iter(lambda: b.read(blksize), b""):
+            hash_sha256.update(chunk)
+    else:
+        full_hasher.update(header)
+        b.seek(8)
+        while n:
+            chunk = b.read(min(n, blksize))
+            if not chunk:
+                raise ValueError("Truncated safetensors header")
+            full_hasher.update(chunk)
+            n -= len(chunk)
+        for chunk in iter(lambda: b.read(blksize), b""):
+            hash_sha256.update(chunk)
+            full_hasher.update(chunk)
 
     return hash_sha256.hexdigest()

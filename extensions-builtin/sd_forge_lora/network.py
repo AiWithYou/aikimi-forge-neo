@@ -94,6 +94,15 @@ class NetworkOnDisk:
         if not self.hash:
             self.set_hash(hashes.sha256(self.filename, "lora/" + self.name, use_addnet_hash=self.is_safetensors) or "")
 
+    def read_hash_with_full(self):
+        if self.hash:
+            return None, None
+        digest, version, full_digest = hashes.sha256_with_full(
+            self.filename, "lora/" + self.name, use_addnet_hash=self.is_safetensors
+        )
+        self.set_hash(digest or "")
+        return version, full_digest
+
     def get_alias(self) -> str:
         import networks
 

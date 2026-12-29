@@ -1,4 +1,4 @@
-"""CPU-only regressions for model hashes and live-preview responses."""
+"""Model hash cache, single-pass AddNet and full-file digests, and live-preview responses."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from PIL import Image
+
+from modules_forge.local_assets import file_version
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -51,7 +53,7 @@ class HashCacheTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / "model.safetensors"
+        self.path = Path(directory.name).resolve() / "model.safetensors"
         self.payload = b"tensor-data"
         self.path.write_bytes((2).to_bytes(8, "little") + b"{}" + self.payload)
         self.caches = defaultdict(dict)
@@ -75,6 +77,71 @@ class HashCacheTests(unittest.TestCase):
         self.assertNotEqual(full, addnet)
         self.assertEqual(self.module.sha256_from_cache(self.path, "model"), full)
         self.assertEqual(self.module.sha256_from_cache(self.path, "model", True), addnet)
+
+    def test_dual_hash_matches_independent_hashes_across_chunk_boundaries(self):
+        header = b"{}" + b" " * (1024 * 1024)
+        payload = self.payload * 100000
+        data = len(header).to_bytes(8, "little") + header + payload
+        self.path.write_bytes(data)
+        addnet = self.module.addnet_hash_safetensors(io.BytesIO(data))
+        full = hashlib.sha256(data).hexdigest()
+        self.assertEqual(addnet, hashlib.sha256(payload).hexdigest())
+        result = self.module.sha256_with_full(self.path, "model", use_addnet_hash=True)
+        self.assertEqual(result, (addnet, file_version(self.path), full))
+        self.assertEqual(self.module.sha256_from_cache(self.path, "model", True), addnet)
+        self.assertNotIn("model", self.caches["hashes"])
+
+    def test_dual_hash_rejects_truncated_prefix_and_header(self):
+        for data in (b"short", (100).to_bytes(8, "little") + b"{}"):
+            with self.subTest(data=data):
+                self.path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    self.module.sha256_with_full(self.path, "model", use_addnet_hash=True)
+                self.assertNotIn("model", self.caches["hashes-addnet"])
+                self.assertNotIn("model", self.caches["hashes"])
+
+    def test_dual_hash_skips_reads_on_cache_hit_or_disabled_hashing(self):
+        expected = self.module.sha256(self.path, "cached", use_addnet_hash=True)
+        with patch.object(self.module, "_hash_request_lock", side_effect=AssertionError("unexpected hash request")):
+            self.assertEqual(self.module.sha256_with_full(self.path, "cached", True), (expected, None, None))
+            self.shared.cmd_opts.no_hashing = True
+            self.assertEqual(self.module.sha256_with_full(self.path, "missing", True), (None, None, None))
+            self.assertEqual(self.module.sha256_with_full(self.path, "cached", True), (expected, None, None))
+
+    def test_dual_hash_rechecks_cache_after_waiting_for_lock(self):
+        with (
+            patch.object(self.module, "sha256_from_cache", side_effect=[None, "cached"]),
+            patch.object(self.module, "addnet_hash_safetensors", side_effect=AssertionError("duplicate read")),
+        ):
+            self.assertEqual(self.module.sha256_with_full(self.path, "model", True), ("cached", None, None))
+
+    def test_dual_hash_file_changed_during_read_is_not_cached(self):
+        calculate = self.module.addnet_hash_safetensors
+
+        def change_file(stream, *, full_hasher):
+            digest = calculate(stream, full_hasher=full_hasher)
+            self.path.write_bytes(b"changed-during-read")
+            return digest
+
+        with (
+            patch.object(self.module, "addnet_hash_safetensors", side_effect=change_file),
+            self.assertRaisesRegex(RuntimeError, "changed"),
+        ):
+            self.module.sha256_with_full(self.path, "model", use_addnet_hash=True)
+        self.assertNotIn("model", self.caches["hashes-addnet"])
+        self.assertNotIn("model", self.caches["hashes"])
+        self.module.dump_cache.assert_not_called()
+
+    def test_dual_hash_without_reliable_change_time_is_not_cacheable(self):
+        identity = (*self.module._hash_file_identity(self.path)[:-1], None)
+        full = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        with patch.object(self.module, "_hash_file_identity", return_value=identity):
+            for addnet in (True, False):
+                expected = hashlib.sha256(self.payload).hexdigest() if addnet else full
+                self.assertEqual(self.module.sha256_with_full(self.path, "model", addnet), (expected, None, full))
+        self.assertNotIn("model", self.caches["hashes-addnet"])
+        self.assertNotIn("model", self.caches["hashes"])
+        self.module.dump_cache.assert_not_called()
 
     def test_replacements_with_older_or_preserved_mtime_invalidate(self):
         self.module.sha256(self.path, "model")
