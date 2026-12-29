@@ -9,6 +9,7 @@ import os
 import struct
 import tempfile
 import threading
+from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LIBRARY = ROOT / "models" / ".local-assets" / "library.json"
 HASH_CACHE = LIBRARY.with_name("hashes.json")
 _LOCK = threading.RLock()
+_HASH_BATCH = threading.local()
 
 
 def local_path(value: str, *, directory: bool = False, suffixes=(".safetensors", ".gguf")) -> Path:
@@ -92,14 +94,74 @@ def _hash_cache_records() -> dict:
         return {}
 
 
+def _merge_hash_cache(records: dict, pending: dict, snapshot: dict | None) -> None:
+    for path, entry in pending.items():
+        if snapshot is not None and path in records:
+            # Only recheck the file if another writer saved a different version during this batch.
+            if records[path] not in (snapshot.get(path), entry):
+                try:
+                    if tuple(entry["version"]) != file_version(Path(path)):
+                        continue
+                except OSError:
+                    continue
+            del records[path]  # Keep refreshed entries at the tail when trimming the cache.
+        records[path] = entry
+
+
+def _save_hash_cache(pending: dict, *, snapshot=None, check_cancel=None) -> None:
+    temporary = None
+    try:
+        with _LOCK:
+            if check_cancel is not None:
+                check_cancel()
+            # Other writers may have committed records while we were hashing.
+            records = _hash_cache_records()
+            _merge_hash_cache(records, pending, snapshot)
+            HASH_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=HASH_CACHE.parent, delete=False) as out:
+                temporary = Path(out.name)
+                json.dump(dict(list(records.items())[-1024:]), out)
+            os.replace(temporary, HASH_CACHE)
+    except OSError:
+        pass  # Read-only workspaces still support local models.
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def hash_cache_batch():
+    """Share a lazy snapshot on this thread and save verified hashes on outermost exit."""
+    if hasattr(_HASH_BATCH, "pending"):
+        yield
+        return
+    pending = _HASH_BATCH.pending = {}
+    _HASH_BATCH.snapshot = None
+    try:
+        yield
+    finally:
+        snapshot = _HASH_BATCH.snapshot
+        del _HASH_BATCH.pending, _HASH_BATCH.snapshot
+        if pending:
+            _save_hash_cache(pending, snapshot=snapshot)
+
+
+def _hash_cache_entry(path: str):
+    if not hasattr(_HASH_BATCH, "pending"):
+        with _LOCK:
+            return _hash_cache_records().get(path)
+    if _HASH_BATCH.snapshot is None:
+        with _LOCK:
+            _HASH_BATCH.snapshot = _hash_cache_records()
+    return _HASH_BATCH.pending.get(path, _HASH_BATCH.snapshot.get(path))
+
+
 def _calculate_digest(path: str, *version, check_cancel=None) -> str:
     if check_cancel is not None:
         check_cancel()
-    records = {}
     if version[2] is not None:
-        with _LOCK:
-            records = _hash_cache_records()
-        entry = records.get(path, {})
+        entry = _hash_cache_entry(path)
         if (
             isinstance(entry, dict)
             and entry.get("version") == list(version)
@@ -123,23 +185,13 @@ def _calculate_digest(path: str, *version, check_cancel=None) -> str:
             check_cancel()
             digest = hasher.hexdigest()
     if version[2] is not None and tuple(version) == file_version(Path(path)):
-        temporary = None
-        try:
-            with _LOCK:
-                if check_cancel is not None:
-                    check_cancel()
-                records = _hash_cache_records()
-                records[path] = {"version": list(version), "sha256": digest}
-                HASH_CACHE.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=HASH_CACHE.parent, delete=False) as out:
-                    temporary = Path(out.name)
-                    json.dump(dict(list(records.items())[-1024:]), out)
-                os.replace(temporary, HASH_CACHE)
-        except OSError:
-            pass  # Read-only workspaces still support local models.
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        entry = {"version": list(version), "sha256": digest}
+        if hasattr(_HASH_BATCH, "pending"):
+            if check_cancel is not None:
+                check_cancel()
+            _HASH_BATCH.pending[path] = entry
+        else:
+            _save_hash_cache({path: entry}, check_cancel=check_cancel)
     return digest
 
 
@@ -171,7 +223,8 @@ def identity(path: Path) -> dict:
     files = [p for p in sorted(path.rglob("*")) if p.is_file() and ".cache" not in p.relative_to(path).parts]
     if not files:
         raise ValueError(f"モデルファイルがありません: {path}")
-    records = [{**file_identity(p), "path": p.relative_to(path).as_posix()} for p in files]
+    with hash_cache_batch():
+        records = [{**file_identity(p), "path": p.relative_to(path).as_posix()} for p in files]
     digest = hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest()
     return {"path": str(path), "sha256": digest, "files": records}
 

@@ -108,12 +108,13 @@ def checkpoint_choices(root=RUNTIME, current=""):
 
 def checkpoint_identity(root, profile, checkpoint=""):
     directory, manifest = checkpoint_manifest(root, profile, checkpoint)
-    records = [
-        {**local_assets.file_identity(directory / item["path"]), "path": item["path"]} for item in manifest["files"]
-    ]
-    if manifest.get("source") == "official":
-        manifest_name = "release.json" if PROFILES[profile]["precision"] == "bf16" else "complete.json"
-        records.append({**local_assets.file_identity(directory / manifest_name), "path": manifest_name})
+    with local_assets.hash_cache_batch():
+        records = [
+            {**local_assets.file_identity(directory / item["path"]), "path": item["path"]} for item in manifest["files"]
+        ]
+        if manifest.get("source") == "official":
+            manifest_name = "release.json" if PROFILES[profile]["precision"] == "bf16" else "complete.json"
+            records.append({**local_assets.file_identity(directory / manifest_name), "path": manifest_name})
     records.sort(key=lambda item: item["path"])
     return {
         "path": str(directory.resolve()),
