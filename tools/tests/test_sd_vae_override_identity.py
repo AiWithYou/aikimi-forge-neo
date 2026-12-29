@@ -70,7 +70,7 @@ class VaeOverrideIdentityTests(unittest.TestCase):
         self.assertEqual(self.current_state, {"weight": 2})
         self.assertEqual(self.namespace["get_loaded_vae_name"](), "override.vae.pt")
         self.assertEqual(self.namespace["get_loaded_vae_hash"](), "a" * 10)
-        self.hash_file.assert_called_once_with(self.filename, "vae")
+        self.hash_file.assert_called_once_with(self.filename, "vae/" + os.path.normcase(os.path.abspath(self.filename)))
 
     def test_restoring_base_clears_override_identity_and_recovers_weights(self):
         self.namespace["reload_vae_weights"](self.filename)

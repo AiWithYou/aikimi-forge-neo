@@ -33,7 +33,8 @@ def get_loaded_vae_hash() -> str:
     if loaded_vae_file is None:
         return None
 
-    sha256 = hashes.sha256(loaded_vae_file, "vae")
+    cache_key = "vae/" + os.path.normcase(os.path.abspath(loaded_vae_file))
+    sha256 = hashes.sha256(loaded_vae_file, cache_key)
     return sha256[0:10] if sha256 else None
 
 
