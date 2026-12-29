@@ -40,44 +40,33 @@ def get_tree(paths: str | list[str], items: dict[str, ExtraNetworksItem]) -> dic
         items: A dictionary associating filepaths to an ExtraNetworksItem instance.
 
     Returns:
-        The result directory tree.
+        Roots are always included. Nested directories appear only if they contain a listed item.
     """
     if isinstance(paths, (str,)):
         paths = [paths]
 
-    def _get_tree(_paths: list[str], _root: str):
-        _res = {}
-        for path in _paths:
-            relpath = os.path.relpath(path, _root)
-            if os.path.isdir(path):
-                dir_items = os.listdir(path)
-                # Ignore empty directories.
-                if not dir_items:
-                    continue
-                dir_tree = _get_tree([os.path.join(path, x) for x in dir_items], _root)
-                # We only want to store non-empty folders in the tree.
-                if dir_tree:
-                    _res[relpath] = dir_tree
-            else:
-                if path not in items:
-                    continue
-                # Add the ExtraNetworksItem to the result.
-                _res[relpath] = items[path]
-        return _res
+    def _scan_dir(dir_path: str, _root: str) -> dict:
+        tree = {}
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+
+                if is_dir:
+                    dir_tree = _scan_dir(entry.path, _root)
+                    if dir_tree:
+                        tree[os.path.relpath(entry.path, _root)] = dir_tree
+                elif entry.path in items:
+                    tree[os.path.relpath(entry.path, _root)] = items[entry.path]
+        return tree
 
     res = {}
-    # Handle each root directory separately.
-    # Each root WILL have a key/value at the root of the result dict though
-    # the value can be an empty dict if the directory is empty. We want these
-    # placeholders for empty dirs so we can inform the user later.
     for path in paths:
         root = os.path.dirname(path)
         relpath = os.path.relpath(path, root)
-        # Wrap the path in a list since that is what the `_get_tree` expects.
-        res[relpath] = _get_tree([path], root)
-        if res[relpath]:
-            # We need to pull the inner path out one for these root dirs.
-            res[relpath] = res[relpath][relpath]
+        res[relpath] = _scan_dir(path, root) if os.path.isdir(path) else items.get(path, {})
 
     return res
 
@@ -526,16 +515,27 @@ class ExtraNetworksPage:
         return f"<ul class='tree-list tree-list--tree'>{res}</ul>"
 
     def create_dirs_view_html(self, tabname: str) -> str:
-        """Generates HTML for displaying folders."""
+        """Build directory buttons, keeping a trailing separator for every non-empty folder."""
 
         subdirs = {}
         for parentdir in [os.path.abspath(x) for x in self.allowed_directories_for_previews()]:
-            for root, dirs, _ in sorted(os.walk(parentdir, followlinks=True), key=lambda x: shared.natural_sort_key(x[0])):
+            directories = []
+            has_entries = {}
+            for root, dirs, files in os.walk(parentdir, followlinks=True):
+                has_entries[root] = bool(dirs) or bool(files)
+                directories.append((root, dirs))
+
+            directories.sort(key=lambda x: shared.natural_sort_key(x[0]))
+            for root, dirs in directories:
                 for dirname in sorted(dirs, key=shared.natural_sort_key):
                     x = os.path.join(root, dirname)
-
-                    if not os.path.isdir(x):
-                        continue
+                    if x in has_entries:
+                        is_empty = not has_entries[x]
+                    else:
+                        # A child listed by its parent may have been skipped by os.walk.
+                        if not os.path.isdir(x):
+                            continue
+                        is_empty = len(os.listdir(x)) == 0
 
                     subdir = os.path.abspath(x)[len(parentdir) :]
 
@@ -546,7 +546,6 @@ class ExtraNetworksPage:
                         while subdir.startswith(os.path.sep):
                             subdir = subdir[1:]
 
-                    is_empty = len(os.listdir(x)) == 0
                     if not is_empty and not subdir.endswith(os.path.sep):
                         subdir = subdir + os.path.sep
 
