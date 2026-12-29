@@ -47,7 +47,12 @@ class NetworkOnDisk:
         def read_metadata():
             return sd_models.read_metadata_from_safetensors(filename)
 
-        if self.is_safetensors:
+        # A verified AddNet hit also validates metadata with the same file identity.
+        checked_addnet = self._can_share_identity(prefetched_metadata, prefetched_sha256_entry)
+        digest = self._read_digest(prefetched_sha256_entry) if checked_addnet else None
+        if digest:
+            self.metadata = prefetched_metadata["value"]
+        elif self.is_safetensors:
             try:
                 metadata = cache.cached_data_for_file(
                     "safetensors-metadata",
@@ -57,7 +62,7 @@ class NetworkOnDisk:
                     prefetched_entry=prefetched_metadata,
                     pending_writes=pending_metadata_writes,
                 )
-                if not isinstance(metadata, dict) or not isinstance(metadata.get("ss_output_name", self.name), str):
+                if not self._valid_metadata(metadata):
                     raise ValueError("Invalid LoRA metadata")
                 self.metadata = metadata
             except Exception as e:
@@ -67,19 +72,43 @@ class NetworkOnDisk:
 
         self.hash: bytes = None
         self.shorthash: bytes = None
+        if not digest:
+            digest = self._read_digest(prefetched_sha256_entry, check_cache=not checked_addnet)
+        self.set_hash(digest or "")
+
+    def _valid_metadata(self, value):
+        return isinstance(value, dict) and isinstance(value.get("ss_output_name", self.name), str)
+
+    def _can_share_identity(self, metadata, addnet):
+        if not self.is_safetensors or not isinstance(metadata, dict) or not isinstance(addnet, dict):
+            return False
+        shared_id = metadata.get("file_identity")
+        return (
+            bool(shared_id)
+            and shared_id == addnet.get("file_identity")
+            and "value" in metadata
+            and self._valid_metadata(metadata["value"])
+            and not metadata["value"].get("sshs_model_hash")
+            and isinstance(addnet.get("sha256"), str)
+            and bool(addnet["sha256"])
+        )
+
+    def _read_digest(self, prefetched_entry, *, check_cache=True):
         try:
-            digest = self.metadata.get("sshs_model_hash") or hashes.sha256_from_cache(
-                self.filename,
-                "lora/" + self.name,
-                use_addnet_hash=self.is_safetensors,
-                prefetched_entry=prefetched_sha256_entry,
-            )
+            digest = self.metadata.get("sshs_model_hash")
+            if not digest and check_cache:
+                digest = hashes.sha256_from_cache(
+                    self.filename,
+                    "lora/" + self.name,
+                    use_addnet_hash=self.is_safetensors,
+                    prefetched_entry=prefetched_entry,
+                )
             if digest is not None and not isinstance(digest, str):
                 raise ValueError("Invalid LoRA hash")
+            return digest
         except (ValueError, TypeError, AttributeError) as e:
-            errors.display(e, f'reading cached hash of "{filename}"')
-            digest = None
-        self.set_hash(digest or "")
+            errors.display(e, f'reading cached hash of "{self.filename}"')
+            return None
 
     def set_hash(self, h):
         self.hash = h
