@@ -711,6 +711,55 @@ class ApiEmbeddingTests(unittest.TestCase):
         self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
         self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
 
+    def test_transient_stat_failure_during_enumeration_leaves_snapshot_unset(self):
+        target = self.directory / "first.safetensors"
+        original_stat = os.stat
+        stat_calls = 0
+
+        def flaky_stat(path, *args, **kwargs):
+            nonlocal stat_calls
+            if os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(os.path.abspath(str(target))):
+                stat_calls += 1
+                if stat_calls == 2:
+                    raise OSError("busy")
+            return original_stat(path, *args, **kwargs)
+
+        with patch.object(os, "stat", side_effect=flaky_stat):
+            self.source.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(self.source.word_embeddings, {})
+        self.assertIsNone(self.source.loaded_snapshot)
+        self.read_tensor.reset_mock()
+        self.load.reset_mock()
+        self.connect.reset_mock()
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
+
+    def test_transient_walk_error_during_enumeration_leaves_snapshot_unset(self):
+        original_walk = os.walk
+        walk_calls = 0
+
+        def flaky_walk(top, *args, **kwargs):
+            nonlocal walk_calls
+            walk_calls += 1
+            if walk_calls == 2:
+                onerror = kwargs.get("onerror")
+                if onerror is not None:
+                    onerror(PermissionError("denied"))
+                return iter(())
+            return original_walk(top, *args, **kwargs)
+
+        with patch.object(os, "walk", side_effect=flaky_walk):
+            self.source.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(self.source.word_embeddings, {})
+        self.assertIsNone(self.source.loaded_snapshot)
+        self.read_tensor.reset_mock()
+        self.load.reset_mock()
+        self.connect.reset_mock()
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
+
     def test_none_tensor_load_leaves_snapshot_unset(self):
         import io
         from contextlib import redirect_stdout

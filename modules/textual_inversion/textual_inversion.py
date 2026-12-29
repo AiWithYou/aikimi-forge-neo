@@ -157,12 +157,14 @@ class EmbeddingDatabase:
             return None
         return {key: entries.get(key) for key in keys}
 
-    @staticmethod
-    def _embedding_files(embdir):
+    def _embedding_files(self, embdir):
         if not os.path.isdir(embdir.path):
             return
 
-        for root, _, fns in os.walk(embdir.path, followlinks=True):
+        def on_error(_error):
+            self._load_failed = True
+
+        for root, _, fns in os.walk(embdir.path, followlinks=True, onerror=on_error):
             for fn in fns:
                 try:
                     fullfn = os.path.join(root, fn)
@@ -172,6 +174,7 @@ class EmbeddingDatabase:
 
                     yield fullfn, fn
                 except Exception:
+                    self._load_failed = True
                     errors.report(f"Error loading embedding {fn}", exc_info=True)
 
     def _load_from_dirs(self, embdirs):
