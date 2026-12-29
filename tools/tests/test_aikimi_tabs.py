@@ -1,3 +1,6 @@
+import json
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -117,6 +120,120 @@ class AikimiTabsTests(unittest.TestCase):
         self.assertIn("onUiLoaded(setupInputAccordions)", source)
         self.assertIn("onUiUpdate(function ()", source)
         self.assertIn("setupInputAccordions();", source)
+
+    def run_generation_params(self, scenario):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js is required for the generation parameters regression tests")
+        fixture = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const hooks = {}, clicks = [], timers = [];
+let selected = "txt2img", lookups = 0, now = 0;
+function gallery() {
+    return {nodeType: 1, addEventListener(type, fn) {
+        assert.equal(this[type], undefined, "duplicate " + type);
+        this[type] = fn;
+    }};
+}
+const elements = {
+    txt2img_gallery: gallery(),
+    txt2img_generation_info_button: {click: () => clicks.push("txt2img")},
+    img2img_generation_info_button: {click: () => clicks.push("img2img")},
+};
+const app = {
+    querySelector(selector) { return this.getElementById(selector.slice(1)); },
+    getElementById(id) {
+        if (id === "img2img_gallery") lookups++;
+        return elements[id] ?? null;
+    },
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), {
+    gradioApp: () => app,
+    get_uiCurrentTab: () => ({innerText: selected}),
+    onUiLoaded: fn => { hooks.loaded = fn; },
+    onUiTabChange: fn => { hooks.tab = fn; },
+    onUiUpdate: fn => { hooks.update = fn; },
+    setTimeout(fn, delay) { timers.push({at: now + delay, fn}); },
+    Node: {ELEMENT_NODE: 1},
+    MutationObserver: class {
+        constructor(fn) { this.notify = fn; }
+        observe(target, options) {
+            assert.ok(target, "cannot observe a missing modal");
+            assert.ok(options.attributes && options.attributeFilter.includes("style"));
+            assert.equal(target.notify, undefined, "duplicate observe");
+            target.notify = display => {
+                target.style = {display};
+                this.notify([{target}]);
+            };
+        }
+    },
+});
+"""
+        result = subprocess.run(  # noqa: S603 - fixed local fixture and repository script
+            [node, "-e", fixture + scenario, str(GENERATION_PARAMS_JS)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_generation_params_idle_without_img2img(self):
+        output = self.run_generation_params(r"""
+elements.lightboxModal = {nodeType: 1};
+hooks.loaded();
+while (timers.length && timers[0].at <= 60000) {
+    const timer = timers.shift();
+    now = timer.at;
+    timer.fn();
+}
+console.log(JSON.stringify({lookups, pending: timers.length}));
+""")
+        self.assertEqual(json.loads(output), {"lookups": 1, "pending": 0})
+
+    def test_generation_params_lazy_mount_and_remount(self):
+        self.run_generation_params(r"""
+function checkGallery(tab) {
+    const current = elements[tab + "_gallery"];
+    current.click();
+    assert.deepEqual(clicks.splice(0), [tab]);
+    for (const keyCode of [37, 39, 38]) {
+        current.keydown({keyCode});
+        assert.deepEqual(clicks.splice(0), keyCode === 38 ? [] : [tab]);
+    }
+}
+function checkMount(controls) {
+    Object.assign(elements, controls);
+    const modal = elements.lightboxModal;
+    const records = [{type: "childList", addedNodes: Object.values(controls)}];
+    hooks.update(records);
+    assert.ok(modal.notify && elements.txt2img_gallery.click && elements.img2img_gallery.click);
+    hooks.update(records);
+    hooks.tab();
+    for (const tab of ["txt2img", "img2img"]) {
+        selected = tab;
+        checkGallery(tab);
+        modal.notify("flex");
+        assert.deepEqual(clicks, []);
+        modal.notify("none");
+        assert.deepEqual(clicks.splice(0), [tab]);
+    }
+}
+hooks.loaded();
+checkGallery("txt2img");
+hooks.update([{type: "childList", addedNodes: [{nodeType: 3}]}]);
+assert.equal(lookups, 1, "text changes should not rescan galleries");
+elements.img2img_gallery = gallery();
+hooks.tab();
+checkGallery("img2img");
+checkMount({lightboxModal: {nodeType: 1}});
+const {txt2img_gallery, img2img_gallery, lightboxModal} = elements;
+checkMount({txt2img_gallery: gallery(), img2img_gallery: gallery(), lightboxModal: {nodeType: 1}});
+checkMount({txt2img_gallery, img2img_gallery, lightboxModal});
+""")
 
     def test_controlnet_active_units_waits_for_lazy_panels_once(self):
         source = CONTROLNET_UNITS_JS.read_text(encoding="utf-8")
