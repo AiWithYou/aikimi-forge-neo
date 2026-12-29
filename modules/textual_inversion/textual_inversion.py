@@ -79,6 +79,8 @@ class DirWithTextualInversionEmbeddings:
 
 
 class EmbeddingDatabase:
+    _extensions = (".bin", ".pt", ".safetensors", ".sft")
+
     def __init__(self):
         self.ids_lookup = {}
         self.word_embeddings = {}
@@ -124,18 +126,32 @@ class EmbeddingDatabase:
         vec = shared.sd_model.cond_stage_model.encode_embedding_init_text(",", 1)
         return vec.shape[1]
 
-    def load_from_file(self, path, filename):
+    def load_from_file(self, path, filename, *, prefetched_sha256_entry=...):
         name, ext = os.path.splitext(filename)
-        if ext.lower() not in (".bin", ".pt", ".safetensors", ".sft"):
+        if ext.lower() not in self._extensions:
             return
         data = load_torch_file(path)
         if data is not None:
-            embedding = create_embedding_from_data(data, name, filename=filename, filepath=path)
+            embedding = create_embedding_from_data(
+                data, name, filename=filename, filepath=path, prefetched_sha256_entry=prefetched_sha256_entry
+            )
             self.register_embedding(embedding, None)
         else:
-            print(f'Failed to load Textual Inversion "{name}"')
+            print(f'Failed to load Textual Inversion "{name}"')  # noqa: T201 - console diagnostic
 
-    def load_from_dir(self, embdir):
+    @staticmethod
+    def _prefetch_hashes(keys):
+        if not keys:
+            return {}
+        try:
+            entries = hashes.cache("hashes").get_many(keys)
+        except Exception:
+            # Let individual lookups isolate a record that failed to decode.
+            return None
+        return {key: entries.get(key) for key in keys}
+
+    @staticmethod
+    def _embedding_files(embdir):
         if not os.path.isdir(embdir.path):
             return
 
@@ -147,10 +163,32 @@ class EmbeddingDatabase:
                     if os.stat(fullfn).st_size == 0:
                         continue
 
-                    self.load_from_file(fullfn, fn)
+                    yield fullfn, fn
                 except Exception:
                     errors.report(f"Error loading embedding {fn}", exc_info=True)
+
+    def _load_from_dirs(self, embdirs):
+        prefetch = type(self).load_from_file is EmbeddingDatabase.load_from_file
+        files = []
+        for embdir in embdirs:
+            for path, filename in self._embedding_files(embdir):
+                name, ext = os.path.splitext(filename)
+                if prefetch and ext.lower() not in self._extensions:
                     continue
+                files.append((path, filename, "textual_inversion/" + name))
+
+        entries = self._prefetch_hashes([key for _, _, key in files]) if prefetch else None
+        for path, filename, key in files:
+            try:
+                if entries is None:
+                    self.load_from_file(path, filename)
+                else:
+                    self.load_from_file(path, filename, prefetched_sha256_entry=entries[key])
+            except Exception:
+                errors.report(f"Error loading embedding {filename}", exc_info=True)
+
+    def load_from_dir(self, embdir):
+        self._load_from_dirs([embdir])
 
     def load_textual_inversion_embeddings(self, force_reload=False, sync_with_sd_model=True):
         if not force_reload:
@@ -170,8 +208,12 @@ class EmbeddingDatabase:
         if sync_with_sd_model:
             self.expected_shape = self.get_expected_shape()
 
+        custom_dir_loader = type(self).load_from_dir is not EmbeddingDatabase.load_from_dir
+        if not custom_dir_loader:
+            self._load_from_dirs(self.embedding_dirs.values())
         for embdir in self.embedding_dirs.values():
-            self.load_from_dir(embdir)
+            if custom_dir_loader:
+                self.load_from_dir(embdir)
             embdir.update()
 
         # re-sort word_embeddings because load_from_dir may not load in alphabetic order.
@@ -213,7 +255,7 @@ def create_embedding(name, num_vectors_per_token, overwrite_old, init_text="*"):
     name = "".join(x for x in name if (x.isalnum() or x in "._- "))
     fn = os.path.join(shared.cmd_opts.embeddings_dir, f"{name}.pt")
     if not overwrite_old:
-        assert not os.path.exists(fn), f"file {fn} already exists"
+        assert not os.path.exists(fn), f"file {fn} already exists"  # noqa: S101
 
     embedding = Embedding(vec, name)
     embedding.step = 0
@@ -222,21 +264,23 @@ def create_embedding(name, num_vectors_per_token, overwrite_old, init_text="*"):
     return fn
 
 
-def create_embedding_from_data(data, name, filename="unknown embedding file", filepath=None):
+def create_embedding_from_data(
+    data, name, filename="unknown embedding file", filepath=None, *, prefetched_sha256_entry=...
+):
     if "string_to_param" in data:  # textual inversion embeddings
         param_dict = data["string_to_param"]
         param_dict = getattr(param_dict, "_parameters", param_dict)  # fix for torch 1.12.1 loading saved file from torch 1.11
-        assert len(param_dict) == 1, "embedding file has multiple terms in it"
+        assert len(param_dict) == 1, "embedding file has multiple terms in it"  # noqa: S101
         emb = next(iter(param_dict.items()))[1]
         vec = emb.detach().to(devices.device, dtype=torch.float32)
         shape = vec.shape[-1]
         vectors = vec.shape[0]
-    elif type(data) == dict and "clip_g" in data and "clip_l" in data:  # SDXL embedding
+    elif type(data) is dict and "clip_g" in data and "clip_l" in data:  # SDXL embedding
         vec = {k: v.detach().to(devices.device, dtype=torch.float32) for k, v in data.items()}
         shape = data["clip_g"].shape[-1] + data["clip_l"].shape[-1]
         vectors = data["clip_g"].shape[0]
-    elif type(data) == dict and type(next(iter(data.values()))) == torch.Tensor:  # diffuser concepts
-        assert len(data.keys()) == 1, "embedding file has multiple terms in it"
+    elif type(data) is dict and type(next(iter(data.values()))) is torch.Tensor:  # diffuser concepts
+        assert len(data.keys()) == 1, "embedding file has multiple terms in it"  # noqa: S101
 
         emb = next(iter(data.values()))
         if len(emb.shape) == 1:
@@ -256,6 +300,7 @@ def create_embedding_from_data(data, name, filename="unknown embedding file", fi
 
     if filepath:
         embedding.filename = filepath
-        embedding.set_hash(hashes.sha256(filepath, "textual_inversion/" + name) or "")
+        digest = hashes.sha256(filepath, "textual_inversion/" + name, prefetched_entry=prefetched_sha256_entry)
+        embedding.set_hash(digest or "")
 
     return embedding
