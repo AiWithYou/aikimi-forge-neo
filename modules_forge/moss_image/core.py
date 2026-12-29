@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
+import re
 import secrets
 import shutil
 import subprocess
 from functools import lru_cache
 from pathlib import Path
 
+from modules_forge import local_assets
 from modules_forge.yue2_studio.core import atomic_json as atomic_json
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,6 +24,7 @@ MODEL_REVISION = "daf706d2e1c7a6369c17b6d1658671aee6db1ebe"
 MANIFEST = ROOT / "tools/moss_image_manifest.json"
 RECEIPT = ".forge-moss-image.json"
 LOCK = ROOT / "tools/requirements-moss-image.lock"
+_LOCAL_CACHE = object()
 _KEYS = {
     "prompt",
     "negative_prompt",
@@ -235,10 +239,28 @@ def safe_model_root(root: Path) -> Path:
 
 
 @lru_cache(maxsize=64)
-def _file_hash(path: str, size: int, mtime_ns: int, ctime_ns: int) -> str:
-    del size, mtime_ns, ctime_ns
+def _file_hash(path: str, version: tuple) -> str:
+    del version
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def hash_handoff_mac(key: str, payload: dict) -> str:
+    """Bind the parent verification to this job, even if the control file is edited."""
+    data = [payload["root"], payload["job_dir"], payload["verified_hashes"]]
+    return hmac.digest(key.encode(), json.dumps(data, sort_keys=True).encode(), "sha256").hex()
+
+
+def _matches_verified_hash(hashes, path, version, expected):
+    entry = hashes.get(str(path)) if isinstance(hashes, dict) else None
+    return (
+        isinstance(entry, dict)
+        and entry.get("file_version") == list(version)
+        and all(type(part) is int for part in entry["file_version"])
+        and entry.get("sha256") == expected
+        and isinstance(expected, str)
+        and re.fullmatch(r"[0-9a-f]{64}", expected) is not None
+    )
 
 
 def model_specs(request=None) -> list[dict]:
@@ -335,7 +357,8 @@ def runtime_ready(root=MODEL_ROOT) -> bool:
         return False
 
 
-def model_ready(root: Path = MODEL_ROOT, request=None) -> bool:
+def model_ready(root: Path = MODEL_ROOT, request=None, *, collect_hashes=None, verified_hashes=_LOCAL_CACHE) -> bool:
+    """Only local checks may use the process cache. Workers pass their handoff, even when absent."""
     try:
         from . import checkpoints
 
@@ -355,25 +378,37 @@ def model_ready(root: Path = MODEL_ROOT, request=None) -> bool:
         specifications = model_specs(request)
         if not specifications or not {spec["path"] for spec in specifications} <= set(receipt["files"]):
             return False
+        collected = {}
         for spec in specifications:
             relative = Path(spec["path"])
-            path = root / relative
-            if relative.is_absolute() or not safe_model_root(path).is_relative_to(root):
+            if relative.is_absolute():
                 return False
-            stat = path.stat()
+            path = safe_model_root(root / relative)
+            if not path.is_relative_to(root):
+                return False
+            version = local_assets.file_version(path)
             recorded = receipt["files"][spec["path"]]
-            if recorded != {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": spec["sha256"]}:
-                return False
-            if stat.st_size != spec["size"]:
-                return False
-            # Executable source is always hashed, including after stat-preserving edits.
-            digest = (
-                hashlib.sha256(path.read_bytes()).hexdigest()
-                if path.suffix == ".py"
-                else _file_hash(str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            expected = spec["sha256"]
+            # Only known data formats can use either cache. Scripts and templates always stream.
+            reusable = version[2] is not None and (
+                path.suffix.lower() in {".safetensors", ".json"} or path.name == "LICENSE"
             )
-            if digest != spec["sha256"]:
+            if reusable and verified_hashes is _LOCAL_CACHE:
+                digest = _file_hash(str(path), version)
+            elif reusable and _matches_verified_hash(verified_hashes, path, version, expected):
+                digest = expected
+            else:
+                digest = _file_hash.__wrapped__(str(path), version)
+            if digest != expected or version != local_assets.file_version(path):
                 return False
+            if recorded != {"size": version[0], "mtime_ns": version[1], "sha256": expected}:
+                return False
+            if version[0] != spec["size"]:
+                return False
+            if reusable and collect_hashes is not None:
+                collected[str(path)] = {"sha256": digest, "file_version": list(version)}
+        if collect_hashes is not None:
+            collect_hashes.update(collected)
         return True
     except (OSError, ValueError, TypeError, KeyError):
         return False

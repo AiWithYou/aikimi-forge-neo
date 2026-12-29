@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+_HANDOFF_KEY = os.environ.pop("FORGE_MOSS_HANDOFF_KEY", "")
 _runner = None
 _root = None
 
@@ -16,7 +19,7 @@ _root = None
 def resident_run(payload):
     global _runner, _root
 
-    from modules_forge.moss_image.core import safe_model_root
+    from modules_forge.moss_image.core import hash_handoff_mac, safe_model_root
     from modules_forge.moss_image.inference import Runner
 
     try:
@@ -29,7 +32,17 @@ def resident_run(payload):
         if _runner is None:
             _runner = Runner(root)
             _root = root
-        return _runner.run(directory, request)
+        tag = payload.get("hashes_mac")
+        hashes = payload.get("verified_hashes")
+        if not (
+            _HANDOFF_KEY
+            and isinstance(hashes, dict)
+            and isinstance(tag, str)
+            and tag.isascii()
+            and hmac.compare_digest(tag, hash_handoff_mac(_HANDOFF_KEY, payload))
+        ):
+            hashes = {}
+        return _runner.run(directory, request, hashes)
     except BaseException as exc:
         from modules_forge import gpu_fault
 

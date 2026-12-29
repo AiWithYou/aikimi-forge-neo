@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import stat
 import threading
 import time
@@ -25,6 +26,7 @@ from .core import (
     ROOT,
     MossImageError,
     atomic_json,
+    hash_handoff_mac,
     model_ready,
     python_path,
     validate_request,
@@ -59,6 +61,7 @@ class Service:
         self.root = Path(root)
         self.outputs = Path(outputs) if outputs is not None else studio_output_dir("moss-image")
         self.worker = ResidentWorker("moss-image", ROOT / "cache" / "moss-image-worker", gpu_safety=True)
+        self._handoff_key = secrets.token_hex(32)
         self.jobs = {}
         self._guard = threading.RLock()
 
@@ -78,7 +81,8 @@ class Service:
         checkpoints.bind(self.root, request)
         lora.bind(self.root, request)
         outputs = _managed_path(self.outputs)
-        if not model_ready(self.root, request):
+        verified_hashes = {}
+        if not model_ready(self.root, request, collect_hashes=verified_hashes):
             raise MossImageError(
                 "選択した形式をセットアップしてください: aikimi-moss-image-setup.bat "
                 f"--precision {request['precision']} --text-precision {request['text_precision']}"
@@ -96,7 +100,7 @@ class Service:
             job = {"id": identifier, "directory": str(directory), "status": "running", "error": ""}
             with self._guard:
                 self.jobs[identifier] = job
-            threading.Thread(target=self.execute, args=(job, lease), daemon=True).start()
+            threading.Thread(target=self.execute, args=(job, lease, verified_hashes), daemon=True).start()
         except BaseException:
             with self._guard:
                 self.jobs.pop(identifier, None)
@@ -150,7 +154,7 @@ class Service:
             raise MossImageError("PNG内の生成条件が保存記録と一致しません。")
         return result
 
-    def execute(self, job, lease):
+    def execute(self, job, lease, verified_hashes=None):
         from modules_forge import gpu_residency
         from modules_forge.gpu_ownership import release_forge_vram
 
@@ -161,6 +165,7 @@ class Service:
             TRANSFORMERS_OFFLINE="1",
             PYTHONIOENCODING="utf-8",
             PYTHONDONTWRITEBYTECODE="1",
+            FORGE_MOSS_HANDOFF_KEY=self._handoff_key,
         )
         status = "error"
         pending = False
@@ -172,11 +177,13 @@ class Service:
             gpu_fault.STATE.begin(job["id"])
             pending = True
             release_forge_vram()
+            payload = {"root": str(self.root), "job_dir": str(directory), "verified_hashes": verified_hashes or {}}
+            payload["hashes_mac"] = hash_handoff_mac(self._handoff_key, payload)
             self.worker.start(
                 python_path(self.root),
                 ROOT / "tools" / "moss_image_worker.py",
                 environment,
-                {"root": str(self.root), "job_dir": str(directory)},
+                payload,
                 directory / "run.log",
             )
             gpu_residency.register("moss-image", self.worker.close, "moss-image")
