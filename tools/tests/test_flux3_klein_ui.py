@@ -1,5 +1,6 @@
 """Build and operate the real FLUX 3 Gradio components without inference."""
 
+import asyncio
 import importlib.util
 import sys
 import types
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gradio as gr
+from gradio.state_holder import SessionState
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -341,6 +343,57 @@ class UITests(unittest.TestCase):
         self.assertTrue(any("docs/flux3-klein.md" in str(item.get("value", "")) for item in props))
         choice = next(item for item in blocks.blocks.values() if item.elem_id == "flux3-history-choice")
         self.assertTrue(getattr(choice, "do_not_save_to_config", False))
+
+    def test_history_refreshes_on_open_and_manual_refresh_but_skips_close(self):
+        from modules_forge.image_workspace import Panel, descendants
+
+        module = self.load_screen()
+        blocks = module.on_ui_tabs()[0][0]
+        self.addCleanup(blocks.close)
+        session = SessionState(blocks)
+        button = next(item for item in blocks.blocks.values() if isinstance(item, gr.Button) and item.value == "履歴")
+        choice = next(item for item in blocks.blocks.values() if item.elem_id == "flux3-history-choice")
+
+        def handler(component, event, expected):
+            handlers = [fn for fn in blocks.fns.values() if (component._id, event) in fn.targets]
+            self.assertEqual([fn.fn for fn in handlers], [expected])
+            return handlers[0]
+
+        toggle = handler(button, "click", Panel.toggle)
+        state, group = toggle.outputs
+        change = handler(state, "change", module.refresh_history_if_open)
+        refresh_button = next(item for item in descendants(group) if isinstance(item, gr.Button) and item.value == "更新")
+        refresh = handler(refresh_button, "click", module.refresh_history)
+        self.assertEqual(change.inputs, [state, choice])
+        self.assertEqual(refresh.inputs, [choice])
+        for fn in (change, refresh):
+            self.assertEqual(fn.outputs, [choice])
+            self.assertFalse(fn.queue)
+            self.assertEqual(fn.api_visibility, "private")
+
+        def call(fn, inputs):
+            return asyncio.run(blocks.process_api(fn, inputs, state=session))
+
+        def toggle_history(opened, selected):
+            result = call(toggle, [None])
+            self.assertEqual(result["changed_state_ids"], [state._id])
+            self.assertIs(session[state._id], opened)
+            return call(change, [None, selected])["data"][0]
+
+        selected = "a" * 32
+        with patch.object(module.HISTORY, "list", return_value=[("saved image", selected)]) as listing:
+            self.assertIs(session[state._id], False)
+            self.assertEqual(toggle_history(True, None)["choices"], [["saved image", selected]])
+            listing.assert_called_once_with()
+            listing.reset_mock()
+            self.assertEqual(toggle_history(False, selected), gr.skip())
+            listing.assert_not_called()
+            self.assertEqual(toggle_history(True, selected)["value"], selected)
+            listing.assert_called_once_with()
+            listing.reset_mock()
+            listing.return_value = []
+            self.assertIsNone(call(refresh, [selected])["data"][0]["value"])
+            listing.assert_called_once_with()
 
     def test_history_refresh_and_selection_use_validated_persistent_results(self):
         module = self.load_screen()
