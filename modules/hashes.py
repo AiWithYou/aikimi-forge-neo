@@ -64,8 +64,8 @@ def sha256_from_cache(filename: os.PathLike, title: str, use_addnet_hash=False, 
     return entry.get("sha256")
 
 
-def sha256(filename: os.PathLike, title: str, use_addnet_hash=False):
-    sha256_value = sha256_from_cache(filename, title, use_addnet_hash)
+def sha256(filename: os.PathLike, title: str, use_addnet_hash=False, prefetched_entry=...):
+    sha256_value = sha256_from_cache(filename, title, use_addnet_hash, prefetched_entry=prefetched_entry)
     if sha256_value is not None or shared.cmd_opts.no_hashing:
         return sha256_value
 
@@ -85,7 +85,7 @@ def _sha256_locked(filename, title, use_addnet_hash):
         return None
 
     file_identity = _hash_file_identity(filename)
-    print(f"Calculating sha256 for {filename}: ", end="", flush=True)
+    print(f"Calculating sha256 for {filename}: ", end="", flush=True)  # noqa: T201 - console progress
     if use_addnet_hash:
         with open(filename, "rb") as file:
             sha256_value = addnet_hash_safetensors(file)
@@ -95,7 +95,7 @@ def _sha256_locked(filename, title, use_addnet_hash):
     reliable_stamp = file_identity[-1] is not None and after[-1] is not None
     if after[:6] != file_identity[:6] or (reliable_stamp and after[-1] != file_identity[-1]):
         raise RuntimeError(f"File changed while calculating sha256: {filename}")
-    print(sha256_value)
+    print(sha256_value)  # noqa: T201 - finish the progress line
 
     if reliable_stamp:
         hashes[title] = {

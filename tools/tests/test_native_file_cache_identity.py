@@ -17,7 +17,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
 from safetensors import safe_open
+from safetensors.torch import load_file, save_file
 
 from modules.metadata_cache import MetadataCache
 from modules_forge import local_assets
@@ -116,6 +118,139 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     self.metadata.set_many([*items, invalid])
                 connect.assert_not_called()
+
+    def embedding_module(self):
+        ns = load_definitions(
+            "modules/textual_inversion/textual_inversion.py",
+            {"Embedding", "EmbeddingDatabase", "DirWithTextualInversionEmbeddings", "create_embedding_from_data"},
+            {
+                "os": os,
+                "torch": torch,
+                "devices": SimpleNamespace(device="cpu"),
+                "load_torch_file": load_file,
+                "hashes": self.hashes,
+                "errors": Mock(),
+            },
+        )
+        return SimpleNamespace(**ns)
+
+    def test_embedding_hashes_are_batched_across_directories_per_database(self):
+        ti = self.embedding_module()
+        cache = self.caches["hashes"]
+        for count, connections in ((256, 2), (501, 4)):
+            with self.subTest(count=count):
+                roots = [self.root / str(count) / folder for folder in ("first", "second")]
+                for root in roots:
+                    root.mkdir(parents=True)
+                expected, entries = {}, {}
+                for i in range(count):
+                    path = roots[i % 2] / f"embedding-{i:03}.safetensors"
+                    save_file({"weight": torch.full((1, 8), float(i))}, str(path))
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    expected[path.stem] = digest
+                    entries["textual_inversion/" + path.stem] = {
+                        "file_identity": self.hashes._hash_file_identity(path),
+                        "sha256": digest,
+                    }
+                cache.set_many(entries)
+                batches = []
+                with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                    for _ in range(2):
+                        db = ti.EmbeddingDatabase()
+                        for root in roots:
+                            db.add_embedding_dir(root)
+                        original = db.word_embeddings
+                        with patch.object(cache, "get_many", wraps=cache.get_many) as batch:
+                            db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+                        self.assertIs(db.word_embeddings, original)
+                        self.assertEqual([(e.name, e.hash) for e in original.values()], list(expected.items()))
+                        batches.append(batch.call_count)
+                self.assertEqual(connect.call_count, connections)
+                self.assertEqual(batches, [1, 1])
+
+    def test_embedding_hash_revalidated_after_prefetch(self):
+        db = self.embedding_module().EmbeddingDatabase()
+        db.add_embedding_dir(self.root)
+        key = "textual_inversion/adapter"
+        old = self.hashes.sha256(self.path, key)
+        cache = self.caches["hashes"]
+        get_many = cache.get_many
+
+        def replace(keys):
+            entries = get_many(keys)
+            self.mutate_in_place()
+            return entries
+
+        with patch.object(cache, "get_many", side_effect=replace):
+            db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.assertNotEqual(self.expected_hash(), old)
+        self.assertEqual(db.word_embeddings["adapter"].hash, self.expected_hash())
+        self.assertEqual(cache[key]["sha256"], self.expected_hash())
+
+    def test_embedding_bad_cache_row_is_isolated(self):
+        ti = self.embedding_module()
+        db = ti.EmbeddingDatabase()
+        db.add_embedding_dir(self.root)
+        broken = self.root / "broken.sft"
+        broken.write_bytes(self.path.read_bytes())
+        cache = self.caches["hashes"]
+        self.hashes.sha256(self.path, "textual_inversion/adapter")
+        with closing(sqlite3.connect(cache.filename)) as connection, connection:
+            connection.execute("INSERT INTO metadata VALUES (?, ?)", (cache._key("textual_inversion/broken"), "{"))
+        with patch.object(cache, "get_many", wraps=cache.get_many) as batch:
+            db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        batch.assert_called_once()
+        self.assertEqual({e.name: e.hash for e in db.word_embeddings.values()}, {"adapter": self.expected_hash()})
+        ti.errors.report.assert_called_once_with("Error loading embedding broken.sft", exc_info=True)
+
+    def test_embedding_standalone_directory_keeps_known_misses_without_hashing(self):
+        ti = self.embedding_module()
+        db = ti.EmbeddingDatabase()
+        (self.root / "other.SFT").write_bytes(self.path.read_bytes())
+        (self.root / "empty.pt").touch()
+        (self.root / "ignore.txt").write_bytes(b"ignored")
+        self.hashes.shared.cmd_opts.no_hashing = True
+        cache = self.caches["hashes"]
+        with (
+            patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect,
+            patch.object(cache, "get_many", wraps=cache.get_many) as batch,
+        ):
+            db.load_from_dir(SimpleNamespace(path=self.root))
+        batch.assert_called_once()
+        self.assertCountEqual(batch.call_args.args[0], ["textual_inversion/adapter", "textual_inversion/other"])
+        self.assertEqual(connect.call_count, 1)
+        self.assertEqual({e.name: e.hash for e in db.word_embeddings.values()}, {"adapter": "", "other": ""})
+        ti.errors.report.assert_not_called()
+
+    def test_embedding_two_argument_loader_override(self):
+        ti = self.embedding_module()
+
+        class LegacyDatabase(ti.EmbeddingDatabase):
+            def load_from_file(self, path, filename):
+                super().load_from_file(path, filename)
+
+        db = LegacyDatabase()
+        db.add_embedding_dir(self.root)
+        db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(db.word_embeddings["adapter"].hash, self.expected_hash())
+        ti.errors.report.assert_not_called()
+
+    def test_embedding_custom_directory_loader(self):
+        class CustomDatabase(self.embedding_module().EmbeddingDatabase):
+            def load_from_dir(self, embdir):
+                self.loaded_path = embdir.path
+
+        db = CustomDatabase()
+        db.add_embedding_dir(self.root)
+        db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(db.loaded_path, self.root)
+
+    def test_embedding_prefetched_miss_rechecks_cache_inside_lock(self):
+        key = "textual_inversion/adapter"
+        digest = self.hashes.sha256(self.path, key)
+        with patch.object(self.hashes, "calculate_sha256_real") as calculate:
+            self.assertEqual(self.hashes.sha256(self.path, key, prefetched_entry=None), digest)
+        calculate.assert_not_called()
 
     def listing(self, count, *, cached=True):
         from modules.file_identity import cache_file_identity
