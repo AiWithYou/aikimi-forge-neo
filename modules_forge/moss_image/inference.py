@@ -126,7 +126,7 @@ class Runner:
             self._runtime.close()
             self._runtime = None
 
-    def run(self, directory, request):
+    def run(self, directory, request, verified_hashes=None):
         request = core.validate_request(request, internal=True)
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
@@ -141,7 +141,7 @@ class Runner:
 
         check()
         progress("verifying")
-        if not core.model_ready(self.root, request):
+        if not core.model_ready(self.root, request, verified_hashes=verified_hashes):
             raise core.MossImageError(
                 "選択したMOSS Imageの保存形式が未導入か検証できません。セットアップを実行してください。"
             )

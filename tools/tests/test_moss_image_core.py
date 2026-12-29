@@ -1,6 +1,7 @@
 """MOSS precision selection and verified component/runtime boundaries."""
 
 import hashlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -8,7 +9,137 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from modules_forge import local_assets
 from modules_forge.moss_image import core
+
+WEIGHT = b"verified"
+SHA256 = hashlib.sha256(WEIGHT).hexdigest()
+
+
+def install_model(root, *names):
+    """Tiny pinned model and matching setup receipt for CPU-only verification."""
+    specs, files = [], {}
+    for name in names:
+        relative = "checkpoints/MOSS-Image-SFT/vae/" + name
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(WEIGHT)
+        spec = {"size": len(WEIGHT), "sha256": SHA256}
+        specs.append({"path": relative, **spec})
+        files[relative] = {"mtime_ns": path.stat().st_mtime_ns, **spec}
+    manifest = root / "manifest.json"
+    core.atomic_json(manifest, {"files": specs, "runtime": {"comfy_revision": "fixture"}})
+    receipt = {
+        "schema_version": 2,
+        "model_id": core.MODEL_ID,
+        "model_revision": core.MODEL_REVISION,
+        "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        "files": files,
+    }
+    core.atomic_json(root / core.RECEIPT, receipt)
+    return [root / spec["path"] for spec in specs]
+
+
+class ModelVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(core, "MANIFEST", self.root / "manifest.json"))
+        self.enterContext(patch.object(core, "runtime_ready", return_value=True))
+        self.request = {"precision": "bf16", "text_precision": "bf16"}
+
+    def ready(self, **options):
+        return core.model_ready(self.root, self.request, **options)
+
+    def test_handoff_requires_resolved_path_pinned_hash_and_exact_version(self):
+        (path,) = install_model(self.root, "part.safetensors")
+        hashes = {}
+        self.assertTrue(self.ready(collect_hashes=hashes))
+        version = list(local_assets.file_version(path))
+        entry = {"sha256": SHA256, "file_version": version}
+        self.assertEqual(hashes, {str(path): entry})
+        invalid = [None, {}, "bad", {path.name: entry}, {str(path): []}]
+        for value in (None, "f" * 63, "g" * 64, "0" * 64):
+            invalid.append({str(path): {**entry, "sha256": value}})
+        for stamp in (None, version[:3], [float(version[0]), *version[1:]]):
+            invalid.append({str(path): {**entry, "file_version": stamp}})
+        for index in range(4):
+            changed = version.copy()
+            changed[index] += 1
+            invalid.append({str(path): {**entry, "file_version": changed}})
+        with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+            self.assertTrue(self.ready(verified_hashes=hashes))
+            digest.assert_not_called()
+            for candidate in invalid:
+                with self.subTest(candidate=candidate):
+                    digest.reset_mock()
+                    self.assertTrue(self.ready(verified_hashes=candidate))
+                    digest.assert_called_once()
+
+    def test_changed_file_invalidates_parent_cache_and_handoff_even_with_forged_disk_hash(self):
+        for change in ("overwrite", "replace", "resize", "touch"):
+            with self.subTest(change=change):
+                (path,) = install_model(self.root, "part.safetensors")
+                hashes = {}
+                self.assertTrue(self.ready(collect_hashes=hashes))
+                stat = path.stat()
+                if change == "touch":
+                    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+                else:
+                    target = path.with_suffix(".tmp") if change == "replace" else path
+                    target.write_bytes(b"verifieD" if change != "resize" else b"short")
+                    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    if change == "replace":
+                        target.replace(path)
+                cache = self.root / "hashes.json"
+                forged = {"version": list(local_assets.file_version(path)), "sha256": SHA256}
+                core.atomic_json(cache, {str(path): forged})
+                with (
+                    patch.object(local_assets, "HASH_CACHE", cache),
+                    patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
+                ):
+                    self.assertFalse(self.ready())
+                    digest.assert_called_once()
+                    digest.reset_mock()
+                    self.assertFalse(self.ready(verified_hashes=hashes))
+                    digest.assert_called_once()
+
+    def test_unreliable_change_stamp_disables_both_caches(self):
+        (path,) = install_model(self.root, "part.safetensors")
+        size, mtime, _, inode = local_assets.file_version(path)
+        version = (size, mtime, None, inode)
+        forged = {str(path): {"sha256": SHA256, "file_version": list(version)}}
+        hashes = {}
+        with (
+            patch.object(local_assets, "file_version", return_value=version),
+            patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
+        ):
+            for _ in range(2):
+                self.assertTrue(self.ready(collect_hashes=hashes))
+                self.assertTrue(self.ready(verified_hashes=forged))
+            self.assertEqual(hashes, {})
+            self.assertEqual(digest.call_count, 4)
+
+    def test_executable_and_unknown_files_always_read_even_with_matching_entries(self):
+        paths = install_model(self.root, "model.py", "other.PY", "load.cmd", "load.ps1", "template.jinja", "other.bin")
+        forged = {
+            str(path): {"sha256": SHA256, "file_version": list(local_assets.file_version(path))}
+            for path in paths
+        }
+        hashes = {}
+        with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+            for _ in range(2):
+                self.assertTrue(self.ready(collect_hashes=hashes))
+                self.assertTrue(self.ready(verified_hashes=forged))
+            self.assertEqual(hashes, {})
+            self.assertEqual(digest.call_count, len(paths) * 4)
+
+    def test_changed_during_hash_does_not_publish_a_version(self):
+        (path,) = install_model(self.root, "part.safetensors")
+        version = local_assets.file_version(path)
+        hashes = {}
+        with patch.object(local_assets, "file_version", side_effect=[version, (*version[:3], version[3] + 1)]):
+            self.assertFalse(self.ready(collect_hashes=hashes))
+        self.assertEqual(hashes, {})
 
 
 class CoreTests(unittest.TestCase):
@@ -73,6 +204,12 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             core.validate_request(value)
         self.assertEqual(core.validate_request(value, internal=True)["lora_identities"], [])
+
+    def test_hash_handoff_is_never_a_public_or_saved_request_field(self):
+        for internal in (False, True):
+            for field in ("verified_hashes", "hashes_mac"):
+                with self.subTest(internal=internal, field=field), self.assertRaises(core.MossImageError):
+                    core.validate_request({"prompt": "cat", field: {}}, internal=internal)
 
     def test_resolution_limit_allows_4k_dimensions_and_rejects_over_4096(self):
         for width, height in ((3840, 2160), (4096, 4096)):

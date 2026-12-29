@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import os
 import stat
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,10 +14,29 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, PngImagePlugin
 
-from modules_forge import gpu_fault
+from modules_forge import gpu_fault, local_assets
 from modules_forge.moss_image import core, inference, lora, references
 from modules_forge.moss_image.core import MODEL_ID, MODEL_REVISION, MossImageError, validate_request
 from modules_forge.moss_image.service import Service
+from tools.tests.test_moss_image_core import install_model
+
+
+def resident_run(payload):
+    """Exercise the real worker entry point in a separate CPU process."""
+    from tools import moss_image_worker
+
+    runtime = Mock(last_metadata={})
+    runtime.generate.return_value = Image.new("RGB", (512, 512))
+    with (
+        patch.object(core, "MANIFEST", Path(payload["root"]) / "manifest.json"),
+        patch.object(core, "runtime_ready", return_value=True),
+        patch.object(inference, "ComfyRuntime", return_value=runtime),
+        patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
+    ):
+        try:
+            moss_image_worker.resident_run(payload)
+        finally:
+            core.atomic_json(Path(payload["job_dir"]) / "reads.json", digest.call_count)
 
 
 def mock_lease():
@@ -99,6 +120,54 @@ class ServiceTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(gpu_fault, "STATE", gpu_fault.FaultState(root / "fault.json")))
+
+    def test_verified_weights_cross_process_without_rehash_or_request_fields(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        weight, _ = install_model(root, "part.safetensors", "config.json")
+        service = Service(root, outputs=root / "jobs")
+        service.worker.root = root / "sessions"
+        self.addCleanup(service.worker.close)
+        start = service.worker.start
+        launches = []
+
+        def dispatch(python, script, environment, payload, log):
+            if len(launches) == 3:
+                # A rewritten command must not bless an edited weight with a forged current stamp.
+                before = weight.stat()
+                weight.write_bytes(b"verifieD")
+                os.utime(weight, ns=(before.st_atime_ns, before.st_mtime_ns))
+                payload["verified_hashes"][str(weight)]["file_version"] = list(local_assets.file_version(weight))
+            launches.append(start(sys.executable, __file__, environment, payload, log))
+
+        self.enterContext(patch.object(service.worker, "start", side_effect=dispatch))
+        self.enterContext(patch.object(core, "MANIFEST", root / "manifest.json"))
+        self.enterContext(patch.object(core, "runtime_ready", return_value=True))
+        self.enterContext(patch("modules_forge.gpu_ownership.GPUOwnership", side_effect=mock_lease))
+        self.enterContext(patch("modules_forge.gpu_ownership.release_forge_vram"))
+        self.enterContext(patch("modules_forge.gpu_residency.register"))
+        request = dict(prompt="fox", width=512, height=512, precision="bf16", text_precision="bf16")
+        with self.assertRaises(MossImageError):
+            service.start({**request, "verified_hashes": {}})
+        with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as parent:
+            for index in range(4):
+                if index == 2:
+                    service.worker.close()
+                with patch("modules_forge.moss_image.service.threading.Thread") as thread:
+                    job_id = service.start(request)
+                service.execute(*thread.call_args.kwargs["args"])
+                directory = service.outputs / job_id
+                result = service.poll(job_id)
+                with self.subTest(job=index):
+                    self.assertEqual(
+                        result["status"], "error" if index == 3 else "complete",
+                        (directory / "run.log").read_text(encoding="utf-8"),
+                    )
+                    self.assertNotIn("verified_hashes", result)
+                    self.assertNotIn("verified_hashes", (directory / "request.json").read_text(encoding="utf-8"))
+                    reads = json.loads((directory / "reads.json").read_text(encoding="utf-8"))
+                    self.assertEqual(reads, 1 if index == 3 else 0)
+            self.assertEqual(parent.call_count, 2)
+        self.assertEqual(launches, [False, True, False, True])
 
     def test_reference_pixels_are_loaded_only_before_generation(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -189,7 +258,7 @@ class ServiceTests(unittest.TestCase):
             request = json.loads((service.outputs / identifier / "request.json").read_text(encoding="utf-8"))
             self.assertEqual(request["lora_identities"][0]["name"], "style.safetensors")
             self.assertEqual((request["precision"], request["text_precision"]), ("bf16", "w4a8"))
-            ready.assert_called_once_with(root, request)
+            ready.assert_called_once_with(root, request, collect_hashes={})
 
     def test_wrong_lora_application_count_cannot_publish_a_complete_artifact(self):
         with tempfile.TemporaryDirectory() as temporary:
