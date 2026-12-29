@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import re
@@ -9,26 +11,41 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-from .core import ClefError, canonical_hash, sha256
+from .core import ClefError, canonical_hash
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+MAX_IMAGE_BYTES = 32 * 1024**2
 
 
-def inspect_image(path, name=None):
-    path = Path(path)
-    if not path.is_file() or path.stat().st_size > 32 * 1024**2:
-        raise ClefError("ファイルがないか、32MiBを超えています。")
-    with Image.open(path) as image:
+def read_image_bytes(path, *, size_error="ファイルがないか、32MiBを超えています。"):
+    if not path.is_file() or path.stat().st_size > MAX_IMAGE_BYTES:
+        raise ClefError(size_error)
+    with path.open("rb") as stream:
+        data = stream.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ClefError(size_error)
+    return data
+
+
+def verify_image_bytes(data):
+    with Image.open(io.BytesIO(data)) as image:
         if image.format not in {"PNG", "JPEG", "WEBP", "BMP"} or image.width * image.height > 40_000_000:
             raise ClefError("PNG/JPEG/WebP/BMP、40メガピクセルまで対応します。")
         size = list(image.size)
         image.verify()
+    return size, hashlib.sha256(data).hexdigest()
+
+
+def inspect_image(path, name=None):
+    path = Path(path)
+    data = read_image_bytes(path)
+    size, digest = verify_image_bytes(data)
     return {
         "kind": "image",
         "name": name or path.name,
         "path": str(path.resolve()),
-        "sha256": sha256(path),
-        "bytes": path.stat().st_size,
+        "sha256": digest,
+        "bytes": len(data),
         "source_size": size,
     }
 

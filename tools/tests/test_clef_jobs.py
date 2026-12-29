@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 
+from modules_forge.clef.collection import inspect_image
 from modules_forge.clef.core import TEMPLATES, ClefError, atomic_json, read_result
 from modules_forge.clef.service import Job, Studio, snapshot_inputs
 from tools.clef_worker import process_run
@@ -66,11 +67,42 @@ def test_snapshots_keep_duplicate_names_distinct_and_original_bytes(tmp_path):
     assert Path(items[0]["path"]).read_bytes() == Path(first).read_bytes()
 
 
-def test_corrupt_images_are_refused_before_start(tmp_path):
+@pytest.mark.parametrize("suffix", ["png", "jpg", "webp", "bmp"])
+def test_snapshot_stores_the_verified_bytes_and_digest(tmp_path, suffix):
+    path = Path(image(tmp_path, f"source.{suffix}"))
+    record = inspect_image(path)
+    item = snapshot_inputs([record], tmp_path / "run")[0]
+    assert Path(item["path"]).read_bytes() == path.read_bytes()
+    assert item["sha256"] == record["sha256"]
+
+
+@pytest.mark.parametrize("format_name, size", [("GIF", (32, 32)), ("PNG", (8000, 5001))])
+def test_unsupported_images_are_rejected_before_writing_inputs(tmp_path, format_name, size):
+    path = tmp_path / "image.png"
+    Image.new("1", size).save(path, format=format_name)
+    message = "PNG/JPEG/WebP/BMP、40メガピクセルまで対応します。"
+    with pytest.raises(ClefError) as raised:
+        inspect_image(path)
+    assert str(raised.value) == message
+    with pytest.raises(ClefError) as raised:
+        snapshot_inputs([path], tmp_path / "run")
+    assert str(raised.value) == f"image.png: 画像を読み込めません。{message}"
+    assert not (tmp_path / "run" / "inputs").exists()
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_corrupt_images_are_refused_before_start(tmp_path, truncated):
     corrupt = tmp_path / "image.png"
-    corrupt.write_text("not an image")
-    with pytest.raises(ClefError):
+    if truncated:
+        image(tmp_path, corrupt.name)
+        corrupt.write_bytes(corrupt.read_bytes()[:-12])
+    else:
+        corrupt.write_text("not an image")
+    with pytest.raises(OSError):
+        inspect_image(corrupt)
+    with pytest.raises(ClefError, match=r"^image\.png: 画像を読み込めません。"):
         snapshot_inputs([str(corrupt)], tmp_path / "run")
+    assert not (tmp_path / "run" / "inputs").exists()
 
 
 def test_job_manifest_scope_ends_before_dependencies_snapshots_and_launch(tmp_path, monkeypatch):
