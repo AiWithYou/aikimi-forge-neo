@@ -36,7 +36,9 @@ def _cancelled(directory):
 
 
 def _checked_directory(root, identifier):
-    directory = root / identifier
+    if not isinstance(identifier, str) or re.fullmatch(r"[0-9a-f]{32}", identifier) is None:
+        raise Flux3Error("履歴を選択してください。")
+    directory = root / f"{int(identifier, 16):032x}"
     if not canonical_path(directory).is_dir() or directory.resolve().parent != root:
         raise Flux3Error("履歴の保存場所が一致しません。")
     for filename in _REQUIRED_FILES:
@@ -82,6 +84,7 @@ class History:
         try:
             if not isinstance(identifier, str) or re.fullmatch(r"[0-9a-f]{32}", identifier) is None:
                 raise Flux3Error("履歴を選択してください。")
+            identifier = f"{int(identifier, 16):032x}"
             directory = _checked_directory(self._root(), identifier)
             if _json(directory / "progress.json").get("stage") != "complete":
                 raise Flux3Error("生成が完了していません。")
