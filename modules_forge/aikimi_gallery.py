@@ -25,6 +25,7 @@ from modules_forge.workspace_store import (
     managed_path,
     open_regular,
     read_json,
+    resolved_root,
     state_transaction,
     write_json,
 )
@@ -466,52 +467,55 @@ class Gallery:
             or studio not in {"", "forge", *STUDIOS.values()}
         ):
             raise ValueError("検索条件が不正です。")
-        starred = self._favorites()
-        total = 0
-        truncated = False
-        keyword = query.casefold()
+        with resolved_root(self.root) as base:
+            if str(base) != str(self.root):
+                raise ValueError("管理対象外です。")
+            starred = self._favorites()
+            total = 0
+            truncated = False
+            keyword = query.casefold()
 
-        def matches():
-            nonlocal total, truncated
-            for candidate in self._scan():
-                if candidate is None:
-                    truncated = True
-                    break
-                relative, info, has_sidecar = candidate
-                identifier = relative.as_posix()
-                name = relative.name
-                if len(identifier) > 2048 or "\\" in name or ":" in name or ntpath.isreserved(name):
-                    continue
-                kind = MEDIA[relative.suffix.lower()]
-                owner = STUDIOS.get(relative.parts[1], "forge")
-                if "/".join(relative.parts[1:3]) in H3_IMAGE_OUTPUTS:
-                    owner = "minimax_h3_image"
-                if (studio and studio != owner) or (media and media != kind) or (favorites and identifier not in starred):
-                    continue
-                if keyword and keyword not in name.casefold():
-                    fields = self._metadata(self.root / relative, info, has_sidecar, has_sidecar.shared_cache)
-                    if keyword not in " ".join((name, *fields.values())).casefold():
+            def matches():
+                nonlocal total, truncated
+                for candidate in self._scan():
+                    if candidate is None:
+                        truncated = True
+                        break
+                    relative, info, has_sidecar = candidate
+                    identifier = relative.as_posix()
+                    name = relative.name
+                    if len(identifier) > 2048 or "\\" in name or ":" in name or ntpath.isreserved(name):
                         continue
-                total += 1
-                yield info.st_mtime_ns, identifier, kind, owner, has_sidecar
+                    kind = MEDIA[relative.suffix.lower()]
+                    owner = STUDIOS.get(relative.parts[1], "forge")
+                    if "/".join(relative.parts[1:3]) in H3_IMAGE_OUTPUTS:
+                        owner = "minimax_h3_image"
+                    if (studio and studio != owner) or (media and media != kind) or (favorites and identifier not in starred):
+                        continue
+                    if keyword and keyword not in name.casefold():
+                        fields = self._metadata(self.root / relative, info, has_sidecar, has_sidecar.shared_cache)
+                        if keyword not in " ".join((name, *fields.values())).casefold():
+                            continue
+                    total += 1
+                    yield info.st_mtime_ns, identifier, kind, owner, has_sidecar
 
-        select = heapq.nlargest if order == "newest" else heapq.nsmallest
-        candidates = select(min(offset + limit, MAX_SCAN_ENTRIES), matches())
-        page = []
-        for _, identifier, kind, owner, has_sidecar in candidates[offset:]:
-            try:
-                # Revalidate the entire path in case it changed after scandir.
-                path = self.media_path(identifier)
-                info = path.stat()
-                fields = self._metadata(path, info, has_sidecar)
-            except (OSError, ValueError):
-                continue
-            subtab = None
-            if owner == "minimax_h3_image":
-                parts = path.relative_to(self.root).parts
-                subtab = H3_SUBTABS.get("/".join(parts[1:3])) or H3_SUBTABS.get(parts[1])
-                if not subtab:
-                    subtab = {"P-H3 Image": "p_h3_image", "MiniMax-H3-Image": "official_h3_image"}.get(fields.get("model_family"))
-            page.append(dict(id=identifier, studio=owner, studio_subtab=subtab, media=kind, metadata=fields,
-                             favorite=identifier in starred, modified=info.st_mtime))
-        return {"items": page, "total": total, "truncated": truncated}
+            select = heapq.nlargest if order == "newest" else heapq.nsmallest
+            candidates = select(min(offset + limit, MAX_SCAN_ENTRIES), matches())
+            page = []
+            for _, identifier, kind, owner, has_sidecar in candidates[offset:]:
+                try:
+                    # Revalidate the entire path in case it changed after scandir.
+                    path = self.media_path(identifier)
+                    info = path.stat()
+                    fields = self._metadata(path, info, has_sidecar)
+                except (OSError, ValueError):
+                    continue
+                subtab = None
+                if owner == "minimax_h3_image":
+                    parts = path.relative_to(self.root).parts
+                    subtab = H3_SUBTABS.get("/".join(parts[1:3])) or H3_SUBTABS.get(parts[1])
+                    if not subtab:
+                        subtab = {"P-H3 Image": "p_h3_image", "MiniMax-H3-Image": "official_h3_image"}.get(fields.get("model_family"))
+                page.append(dict(id=identifier, studio=owner, studio_subtab=subtab, media=kind, metadata=fields,
+                                 favorite=identifier in starred, modified=info.st_mtime))
+            return {"items": page, "total": total, "truncated": truncated}
