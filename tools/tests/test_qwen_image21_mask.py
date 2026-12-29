@@ -374,11 +374,13 @@ class EditMaskTests(unittest.TestCase):
 
         def submit(request, owner):
             checked = request.resolved()
-            with Image.open(checked.edit_mask_path) as mask:
-                submitted.append((checked, mask.tobytes()))
+            submitted.append((checked, Path(checked.edit_mask_path).read_bytes()))
             return "accepted"
 
-        with patch.object(ui.STUDIO, "start", side_effect=submit):
+        with (
+            patch.object(ui.STUDIO, "start", side_effect=submit),
+            patch.object(Image.Image, "save", autospec=True, side_effect=Image.Image.save) as saved,
+        ):
             result = ui.start_canvas(
                 "edit",
                 [str(self.original)],
@@ -397,12 +399,68 @@ class EditMaskTests(unittest.TestCase):
             )
         self.assertEqual(result[0], "accepted", result)
         request, actual_mask = submitted[0]
-        with Image.open(self.mask) as mask:
-            self.assertEqual(actual_mask, mask.tobytes())
+        self.assertEqual([Path(item.args[1]).name for item in saved.call_args_list], ["mask.png"])
+        self.assertEqual(actual_mask, self.mask.read_bytes())
         self.assertTrue(request.rewrite_edit_prompt)
         self.assertEqual(request.annotation_reference, -1)
         self.assertEqual((request.width, request.height), (256, 256))
         self.assertFalse(Path(request.edit_mask_path).exists())
+
+    def test_canvas_painted_mask_errors_prevent_submission(self):
+        ui = load_ui()
+        background = annotations.annotation_preview(str(self.original))
+        foreground = Image.new("RGBA", background.size, (20, 30, 40, 100))
+        missing = "マスクで変更する範囲を塗ってください。"
+        cases = (
+            (None, foreground, "paint", missing),
+            (background, None, "paint", missing),
+            (background, background, "other", "マスクの指定方法が不正です。"),
+            (
+                background,
+                Image.new("RGBA", background.size, (20, 30, 40, 0)),
+                "paint",
+                "編集マスクが空です。変更する範囲を塗ってください。",
+            ),
+            (
+                background,
+                Image.new("RGB", background.size),
+                "paint",
+                "描画レイヤーにはアルファチャンネルが必要です。描画対象を読み込み直してください。",
+            ),
+            (
+                background,
+                Image.new("RGBA", (10, 20), "red"),
+                "paint",
+                "描画レイヤーと参照画像のサイズが一致しません。対象を読み込み直してください。",
+            ),
+            (
+                Image.new("RGBA", background.size, "red"),
+                foreground,
+                "paint",
+                "描画対象の画像が変わりました。現在の参照画像を読み込み直してください。",
+            ),
+        )
+        with patch.object(ui, "start") as start:
+            for bg, fg, source, message in cases:
+                with self.subTest(message=message):
+                    result = ui.start_canvas(
+                        "edit",
+                        [str(self.original)],
+                        "reference",
+                        False,
+                        "int8",
+                        "offload",
+                        "1",
+                        2,
+                        gr.Request(session_hash="owner"),
+                        preserve_unmasked=True,
+                        mask_target=str(self.original),
+                        mask_background=bg,
+                        mask_foreground=fg,
+                        mask_source=source,
+                    )
+                    self.assertEqual(result[1], message)
+            start.assert_not_called()
 
     def test_canvas_inpainting_uses_mask_without_post_composite(self):
         ui = load_ui()

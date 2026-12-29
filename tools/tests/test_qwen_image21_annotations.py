@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import call, patch
@@ -87,7 +88,9 @@ class AnnotationTests(unittest.TestCase):
         with annotations.annotation_preview(str(self.second)) as preview:
             self.assertEqual(preview.getchannel("A").getextrema(), (255, 255))
             preview.save(self.background)
-        index, _ = annotations.resolve_annotation(self.paths, str(self.second), self.editor)
+        with patch.object(annotations, "_rgba", wraps=annotations._rgba) as decoded:
+            index, _ = annotations.resolve_annotation(self.paths, str(self.second), self.editor)
+        self.assertEqual(decoded.call_args_list.count(call(str(self.second))), 1)
         self.assertEqual(index, 1)
         self.assertEqual(self.second.read_bytes(), original_bytes)
         with Image.open(self.background) as preview:
@@ -95,6 +98,70 @@ class AnnotationTests(unittest.TestCase):
             preview.save(self.background)
         with self.assertRaisesRegex(core.QwenImage21Error, "画像が変わり"):
             annotations.resolve_annotation(self.paths, str(self.second), self.editor)
+
+    def test_painted_mask_matches_flattened_preview_with_one_reference_decode(self):
+        target = str(self.second)
+        with (
+            closing(annotations.annotation_preview(target)) as background,
+            Image.open(self.layer) as foreground,
+            patch.object(annotations, "_rgba", wraps=annotations._rgba) as decoded,
+        ):
+            index, alpha = annotations.resolve_painted_mask(self.paths, target, background, foreground)
+            with closing(alpha):
+                self.assertEqual(index, 1)
+                self.assertEqual(alpha.mode, "L")
+                self.assertEqual(alpha.tobytes(), foreground.getchannel("A").tobytes())
+            decoded.assert_called_once_with(target)
+            self.assertEqual(background.getpixel((0, 0))[3], 255)
+            self.assertEqual(foreground.getpixel((2, 1))[3], 128)
+
+    def test_painted_mask_orients_both_images_without_rotating_the_inputs(self):
+        with Image.new("RGB", (6, 8), (10, 20, 30)) as background, Image.new("RGBA", (6, 8)) as foreground:
+            background.getexif()[274] = foreground.getexif()[274] = 6
+            foreground.putpixel((0, 1), (90, 10, 20, 127))
+            _, alpha = annotations.resolve_painted_mask(self.paths, self.first, background, foreground)
+            with closing(alpha):
+                self.assertEqual(alpha.size, (8, 6))
+                self.assertEqual(alpha.getbbox(), (6, 0, 7, 1))
+                self.assertEqual(alpha.getpixel((6, 0)), 127)
+            for image in (background, foreground):
+                self.assertEqual(image.size, (6, 8))
+                self.assertEqual(image.getexif()[274], 6)
+            self.assertEqual(foreground.getpixel((0, 1))[3], 127)
+
+    def test_painted_mask_accepts_palette_transparency_and_reuses_resolved_index(self):
+        with (
+            Image.open(self.background) as background,
+            Image.new("P", (8, 6)) as foreground,
+            patch.object(annotations, "reference_index") as match,
+        ):
+            foreground.info["transparency"] = 0
+            foreground.putpixel((4, 3), 1)
+            index, alpha = annotations.resolve_painted_mask(self.paths, self.first, background, foreground, index=0)
+            with closing(alpha):
+                self.assertEqual(index, 0)
+                self.assertEqual(alpha.getbbox(), (4, 3, 5, 4))
+            match.assert_not_called()
+
+    def test_painted_mask_rejects_invalid_indices_and_non_images(self):
+        with Image.open(self.background) as background, Image.open(self.layer) as foreground:
+            for index in (-1, True, 2, "0"):
+                with self.subTest(index=index), self.assertRaisesRegex(core.QwenImage21Error, "参照番号が不正"):
+                    annotations.resolve_painted_mask(self.paths, self.first, background, foreground, index=index)
+            for bg, fg in ((self.background, foreground), (background, self.layer)):
+                with self.subTest(bg=type(bg)), self.assertRaisesRegex(core.QwenImage21Error, "描画データの形式が不正"):
+                    annotations.resolve_painted_mask(self.paths, self.first, bg, fg)
+
+    def test_painted_mask_limits_pixels_before_transposing_each_image(self):
+        with Image.open(self.background) as background, Image.open(self.layer) as foreground:
+            for image in (background, foreground):
+                with (
+                    self.subTest(image=image.filename),
+                    patch.object(image, "_size", (8001, 5000)),
+                    patch.object(image, "load", side_effect=AssertionError("oversized image decoded")),
+                    self.assertRaisesRegex(core.QwenImage21Error, "^参照画像1: 画像は4000万画素以内にしてください。$"),
+                ):
+                    annotations.resolve_painted_mask(self.paths, self.first, background, foreground)
 
     def test_no_target_or_no_strokes_is_no_op(self):
         for target, editor in (
