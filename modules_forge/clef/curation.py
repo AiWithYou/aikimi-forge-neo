@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import math
 import shutil
@@ -9,7 +11,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from .collection import generation_metadata
+from .collection import generation_metadata, read_image_bytes
 from .core import ClefError, atomic_json, sha256
 
 REVIEW_LABELS = {"unreviewed": "未選択", "accepted": "採用", "hold": "保留", "rejected": "見送り"}
@@ -131,32 +133,49 @@ def copy_accepted(directory, run, with_settings=False):
     items = [item for item in run["items"] if accepted.get(item["id"]) == "accepted"]
     if not items:
         raise ClefError("画像を採用してからコピーしてください。")
+    inputs_root = (directory / "inputs").resolve()
     sources = []
     for item in items:
-        if item["status"] != "done" or item.get("kind", "image") != "image":
+        if item.get("status") != "done" or item.get("kind") != "image":
             raise ClefError("コピーできるのは判定済みの画像だけです。")
-        sources.append(verify_image_snapshot(directory, item))
+        source = Path(item["path"]).resolve()
+        if not source.is_relative_to(inputs_root) or not source.is_file():
+            raise ClefError("保存画像がありません、または保存先が不正です。")
+        sources.append(source)
+
     identifier = uuid.uuid4().hex[:12]
     parent = directory / "exports"
     staging = parent / f"preparing-{identifier}"
     target = parent / f"selected-{identifier}"
-    staging.mkdir(parents=True)
-    manifest = {"run_id": run["id"], "fingerprint": run.get("fingerprint"), "items": []}
-    for index, (item, source) in enumerate(zip(items, sources, strict=True)):
-        name = f"{index:06d}{source.suffix.lower()}"
-        copied = staging / name
-        shutil.copyfile(source, copied)
-        if sha256(copied) != item["sha256"]:
-            raise ClefError("コピーした画像のhashが一致しません。書き出しは未完了です。")
-        row = {"id": item["id"], "name": item["name"], "file": name, "sha256": item["sha256"]}
-        if with_settings:
-            metadata = generation_metadata(source)
-            for kind in ("workflow", "prompt"):
-                if metadata[kind] is not None:
-                    filename = f"{index:06d}.{kind}.json"
-                    atomic_json(staging / filename, metadata[kind])
-                    row[kind] = filename
-        manifest["items"].append(row)
-    atomic_json(staging / "manifest.json", manifest)
-    staging.rename(target)
+    created = False
+    try:
+        staging.mkdir(parents=True)
+        created = True
+        manifest = {"run_id": run["id"], "fingerprint": run.get("fingerprint"), "items": []}
+        for index, (item, source) in enumerate(zip(items, sources, strict=True)):
+            data = read_image_bytes(source, size_error="保存画像がありません、または保存先が不正です。")
+            if hashlib.sha256(data).hexdigest() != item["sha256"]:
+                raise ClefError("保存画像が変更されています。元画像から自動で補充はしません。")
+            name = f"{index:06d}{source.suffix.lower()}"
+            copied = staging / name
+            copied.write_bytes(data)
+            if sha256(copied) != item["sha256"]:
+                raise ClefError("コピーした画像のhashが一致しません。書き出しは未完了です。")
+            row = {"id": item["id"], "name": item["name"], "file": name, "sha256": item["sha256"]}
+            if with_settings:
+                with io.BytesIO(data) as stream:
+                    metadata = generation_metadata(stream)
+                for kind in ("workflow", "prompt"):
+                    if metadata[kind] is not None:
+                        filename = f"{index:06d}.{kind}.json"
+                        atomic_json(staging / filename, metadata[kind])
+                        row[kind] = filename
+            del data
+            manifest["items"].append(row)
+        atomic_json(staging / "manifest.json", manifest)
+        staging.rename(target)
+    except BaseException:
+        if created:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
     return target
