@@ -574,8 +574,11 @@ class ExtraNetworksPage:
             res.append(self.create_item_html(tabname, item, self.card_tpl))
 
         if not res:
-            dirs = "".join([f"<li>{x}</li>" for x in self.allowed_directories_for_previews()])
-            res = [none_message or shared.html("extra-networks-no-cards.html").format(dirs=dirs)]
+            if none_message:
+                res = [none_message]
+            else:
+                dirs = "".join([f"<li>{x}</li>" for x in self.allowed_directories_for_previews()])
+                res = [shared.html("extra-networks-no-cards.html").format(dirs=dirs)]
 
         return "".join(res)
 
@@ -623,9 +626,13 @@ class ExtraNetworksPage:
         }
 
         if shared.opts.extra_networks_tree_view_style == "Tree":
-            pane_content = self.pane_content_tree_tpl.format(**page_params, tree_html=self.create_tree_view_html(tabname))
+            pane_content = self.pane_content_tree_tpl.format(
+                **page_params, tree_html="" if empty else self.create_tree_view_html(tabname)
+            )
         else:
-            pane_content = self.pane_content_dirs_tpl.format(**page_params, dirs_html=self.create_dirs_view_html(tabname))
+            pane_content = self.pane_content_dirs_tpl.format(
+                **page_params, dirs_html="" if empty else self.create_dirs_view_html(tabname)
+            )
 
         return self.pane_tpl.format(**page_params, pane_content=pane_content)
 
