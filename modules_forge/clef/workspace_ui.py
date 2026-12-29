@@ -5,8 +5,11 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import shutil
+import threading
 import uuid
+from collections import OrderedDict
 from functools import lru_cache, wraps
 from pathlib import Path
 
@@ -171,6 +174,16 @@ def saved_metadata(path, directory, item_id, digest):
     return text or "JSONの記録あり", files
 
 
+def _file_signature(path):
+    if not path:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+
+
 def result_thumbnails(run, ids, directory, review):
     items = {item["id"]: item for item in run["items"]}
     previews = []
@@ -305,6 +318,8 @@ def schema_editor(initial, schema, selector, schema_table, outputs_root, notice)
 def workbench(profile, outputs_root, checkpoint):
     saved_choices = history_for()
     completed_history = set()
+    displayed_media = OrderedDict()
+    displayed_media_lock = threading.Lock()
     initial = copy.deepcopy(TEMPLATES["人物イラストの仕分け"])
     schema = gr.State(initial)
     images = gr.State({"items": [], "root": "", "skipped": [], "bytes": 0})
@@ -594,6 +609,8 @@ def workbench(profile, outputs_root, checkpoint):
         result_content,
         view_state,
     ]
+    image_output = result_outputs.index(selected_image)
+    gallery_output = result_outputs.index(result_gallery)
 
     def paint(
         run,
@@ -612,6 +629,8 @@ def workbench(profile, outputs_root, checkpoint):
         *,
         refresh=True,
         require_visible=False,
+        session_hash=None,
+        skip_unchanged_media=False,
     ):
         if refresh:
             run = _read_run(run["id"])
@@ -660,7 +679,9 @@ def workbench(profile, outputs_root, checkpoint):
             item["status"] != "done" for item in run["items"]
         )
         saved_export = latest_export(directory, run, decisions) if image_mode else None
-        return [
+        previews = result_thumbnails(run, page_ids, directory, review) if image_mode else []
+        selected_index = page_ids.index(item["id"]) if image_mode and item else None
+        outputs = [
             run,
             table,
             detail_html(run, index),
@@ -680,11 +701,7 @@ def workbench(profile, outputs_root, checkpoint):
             gr.update(visible=partial),
             gr.update(visible=partial),
             *[gr.update(interactive=item is not None) for _ in range(4)],
-            gr.update(
-                value=result_thumbnails(run, page_ids, directory, review) if image_mode else [],
-                visible=image_mode,
-                selected_index=page_ids.index(item["id"]) if image_mode and item else None,
-            ),
+            gr.update(value=previews, visible=image_mode, selected_index=selected_index),
             gr.update(value=page_number, visible=image_mode and total_pages > 1, maximum=total_pages),
             gr.update(value=filter_payload(run, conditions)) if new_panel else gr.skip(),
             [run["id"], item["id"]] if item else None,
@@ -696,6 +713,25 @@ def workbench(profile, outputs_root, checkpoint):
             gr.update(elem_classes=[]),
             [order, visibility, conditions, page_number],
         ]
+        if session_hash:
+            image_key = (bool(image_path), image_path, _file_signature(image_path))
+            gallery_key = (
+                image_mode,
+                selected_index,
+                tuple((path, caption, _file_signature(path)) for path, caption in previews),
+            )
+            with displayed_media_lock:
+                previous = displayed_media.get(session_hash)
+                if skip_unchanged_media and previous is not None:
+                    if image_key == previous[0]:
+                        outputs[image_output] = gr.skip()
+                    if gallery_key == previous[1]:
+                        outputs[gallery_output] = gr.skip()
+                displayed_media[session_hash] = (image_key, gallery_key)
+                displayed_media.move_to_end(session_hash)
+                if len(displayed_media) > 64:
+                    displayed_media.popitem(last=False)
+        return outputs
 
     @guarded
     def submit(
@@ -760,7 +796,8 @@ def workbench(profile, outputs_root, checkpoint):
     ):
         if not identifier:
             return [gr.update()] * (len(result_outputs) + 6)
-        info = STUDIO.status(identifier, request.session_hash)
+        session_hash = getattr(request, "session_hash", None)
+        info = STUDIO.status(identifier, session_hash)
         done = info["done"]
         values = [
             profile,
@@ -773,7 +810,7 @@ def workbench(profile, outputs_root, checkpoint):
             *view,
         ]
         outputs = (
-            paint(info["result"], token, *values, refresh=False)
+            paint(info["result"], token, *values, refresh=False, session_hash=session_hash, skip_unchanged_media=True)
             if not run or run["id"] == identifier
             else [gr.update()] * len(result_outputs)
         )
@@ -834,7 +871,20 @@ def workbench(profile, outputs_root, checkpoint):
     )
 
     def refresh_view(
-        run, token, profile, checkpoint, context, schema, pixels, length, collection, view, order, visibility, page
+        run,
+        token,
+        profile,
+        checkpoint,
+        context,
+        schema,
+        pixels,
+        length,
+        collection,
+        view,
+        order,
+        visibility,
+        page,
+        request: gr.Request = None,
     ):
         return (
             paint(
@@ -851,6 +901,7 @@ def workbench(profile, outputs_root, checkpoint):
                 visibility,
                 view[2],
                 page,
+                session_hash=getattr(request, "session_hash", None),
             )
             if run
             else [gr.update()] * len(result_outputs)
@@ -866,7 +917,18 @@ def workbench(profile, outputs_root, checkpoint):
 
     @guarded
     def change_filters(
-        run, token, profile, checkpoint, context, schema, pixels, length, collection, view, event: gr.EventData
+        run,
+        token,
+        profile,
+        checkpoint,
+        context,
+        schema,
+        pixels,
+        length,
+        collection,
+        view,
+        event: gr.EventData,
+        request: gr.Request = None,
     ):
         conditions = apply_filter_event(run, view[2], event._data)
         if conditions is None:
@@ -885,6 +947,7 @@ def workbench(profile, outputs_root, checkpoint):
             view[1],
             conditions,
             1,
+            session_hash=getattr(request, "session_hash", None),
         )
 
     filter_panel.input(
@@ -895,11 +958,26 @@ def workbench(profile, outputs_root, checkpoint):
         **view_events,
     )
 
-    def open_run(key, *values):
+    def open_run(
+        key, profile, checkpoint, context, schema, pixels, length, collection, view, request: gr.Request = None
+    ):
         if not key:
             return [gr.update()] * len(result_outputs)
         loaded = _read_run(key)
-        return paint(loaded, None, *values[:-1], *values[-1], refresh=loaded["id"] != key)
+        return paint(
+            loaded,
+            None,
+            profile,
+            checkpoint,
+            context,
+            schema,
+            pixels,
+            length,
+            collection,
+            *view,
+            refresh=loaded["id"] != key,
+            session_hash=getattr(request, "session_hash", None),
+        )
 
     history.change(
         guarded(open_run),
@@ -919,8 +997,13 @@ def workbench(profile, outputs_root, checkpoint):
     )
 
     @guarded
-    def return_current(key, *values):
-        return [*open_run(key, *values), gr.update(value=None)]
+    def return_current(
+        key, profile, checkpoint, context, schema, pixels, length, collection, view, request: gr.Request = None
+    ):
+        return [
+            *open_run(key, profile, checkpoint, context, schema, pixels, length, collection, view, request=request),
+            gr.update(value=None),
+        ]
 
     return_active.click(
         return_current,
@@ -982,38 +1065,114 @@ def workbench(profile, outputs_root, checkpoint):
         )
 
     @guarded
-    def select(run, profile, checkpoint, context, schema, pixels, length, collection, view, event: gr.SelectData):
+    def select(
+        run,
+        profile,
+        checkpoint,
+        context,
+        schema,
+        pixels,
+        length,
+        collection,
+        view,
+        event: gr.SelectData,
+        request: gr.Request = None,
+    ):
         token = selected_token(run, event.row_value)
         return paint(
-            run, token, profile, checkpoint, context, schema, pixels, length, collection, *view, require_visible=True
+            run,
+            token,
+            profile,
+            checkpoint,
+            context,
+            schema,
+            pixels,
+            length,
+            collection,
+            *view,
+            require_visible=True,
+            session_hash=getattr(request, "session_hash", None),
         )
 
     @guarded
     def select_image(
-        run, previews, profile, checkpoint, context, schema, pixels, length, collection, view, event: gr.SelectData
+        run,
+        previews,
+        profile,
+        checkpoint,
+        context,
+        schema,
+        pixels,
+        length,
+        collection,
+        view,
+        event: gr.SelectData,
+        request: gr.Request = None,
     ):
         index = int(event.index)
         if not previews or not 0 <= index < len(previews):
             raise ClefError("現在の画像一覧から選び直してください。")
         token = gallery_token(run, previews[index][0])
-        return paint(run, token, profile, checkpoint, context, schema, pixels, length, collection, *view)
+        return paint(
+            run,
+            token,
+            profile,
+            checkpoint,
+            context,
+            schema,
+            pixels,
+            length,
+            collection,
+            *view,
+            session_hash=getattr(request, "session_hash", None),
+        )
 
     results.select(select, [displayed, *current, view_state], result_outputs, **view_events)
     result_gallery.select(
         select_image, [displayed, result_gallery, *current, view_state], result_outputs, **view_events
     )
 
-    for button, decision in [(accept, "accepted"), (hold, "hold"), (reject, "rejected"), (clear, "unreviewed")]:
-
+    def make_review(decision):
         @guarded
-        def review(run, token, view_token, *values, decision=decision):
+        def review(
+            run,
+            token,
+            view_token,
+            profile,
+            checkpoint,
+            context,
+            schema,
+            pixels,
+            length,
+            collection,
+            view,
+            request: gr.Request = None,
+        ):
             if not run:
                 raise ClefError("判定済みの項目を選んでください。")
             set_decision(outputs_root / run["id"], run, token, decision)
-            return paint(run, view_token, *values[:-1], *values[-1])
+            return paint(
+                run,
+                view_token,
+                profile,
+                checkpoint,
+                context,
+                schema,
+                pixels,
+                length,
+                collection,
+                *view,
+                session_hash=getattr(request, "session_hash", None),
+            )
 
+        return review
+
+    for button, decision in [(accept, "accepted"), (hold, "hold"), (reject, "rejected"), (clear, "unreviewed")]:
         button.click(
-            review, [displayed, selection, selection_state, *current, view_state], result_outputs, **view_events
+            make_review(decision),
+            [displayed, selection, selection_state, *current, view_state],
+            result_outputs,
+            **view_events,
         )
 
     def dirty_heading(run, profile, checkpoint, context, schema, pixels, length, collection):
