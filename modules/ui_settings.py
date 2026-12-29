@@ -4,7 +4,17 @@ from contextlib import nullcontext
 
 import gradio as gr
 
-from modules import aikimi_diagnostics, script_callbacks, scripts, sd_models, shared, shared_items, sysinfo, timer, ui_common
+from modules import (
+    aikimi_diagnostics,
+    script_callbacks,
+    scripts,
+    sd_models,
+    shared,
+    shared_items,
+    sysinfo,
+    timer,
+    ui_common,
+)
 from modules.call_queue import wrap_gradio_call_no_job
 from modules.options import OptionRow, options_section
 from modules.shared import opts
@@ -36,11 +46,11 @@ def create_setting_component(key, is_quicksettings=False):
 
     if info.component is not None:
         comp = info.component
-    elif t == str:
+    elif t is str:
         comp = gr.Textbox
-    elif t == int:
+    elif t is int:
         comp = gr.Number
-    elif t == bool:
+    elif t is bool:
         comp = gr.Checkbox
     else:
         raise Exception(f"bad options item type: {t} for key {key}")
@@ -92,10 +102,14 @@ class UiSettings:
     def run_settings(self, *args):
         changed = []
 
-        for key, value, comp in zip(opts.data_labels.keys(), args, self.components):
-            assert comp == self.dummy_component or opts.same_type(value, opts.data_labels[key].default), f"Bad value for setting {key}: {value}; expecting {type(opts.data_labels[key].default).__name__}"
+        if __debug__:
+            for key, value, comp in zip(opts.data_labels.keys(), args, self.components, strict=False):
+                if comp == self.dummy_component or opts.same_type(value, opts.data_labels[key].default):
+                    continue
+                expected = type(opts.data_labels[key].default).__name__
+                raise AssertionError(f"Bad value for setting {key}: {value}; expecting {expected}")
 
-        for key, value, comp in zip(opts.data_labels.keys(), args, self.components):
+        for key, value, comp in zip(opts.data_labels.keys(), args, self.components, strict=False):
             if comp == self.dummy_component:
                 continue
 
@@ -308,8 +322,8 @@ class UiSettings:
                     completed = 0
                     for _ in as_completed(futures):
                         completed += 1
-                        print(f"{completed} / {len(checkpoints_list)} ")
-                    print("Finish calculating hash for all checkpoints")
+                        shared.progress_print_out.write(f"{completed} / {len(checkpoints_list)} \n")
+                    shared.progress_print_out.write("Finish calculating hash for all checkpoints\n")
 
             calculate_all_checkpoint_hash.click(
                 fn=calculate_all_checkpoint_hash_fn,
