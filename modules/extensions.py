@@ -151,7 +151,9 @@ class Extension:
                 d = read_from_repo()
             else:
                 d = cache.cached_data_for_file("extensions-git", self.name, git_path, read_from_repo)
-            self.from_dict(d)
+            if d is not None:
+                self.from_dict(d)
+                self.have_info_from_repo = True
         except FileNotFoundError:
             pass
 
