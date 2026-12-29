@@ -1,20 +1,27 @@
-"""Exercise real preview callbacks, file responses, and literal metadata names."""
+"""Exercise preview callbacks, conditional thumbnail requests, and literal metadata names."""
 
 import ast
 import datetime
+import hashlib
 import html
 import json
 import os
 import tempfile
+import time
 import unittest
+from email.utils import formatdate
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fastapi import FastAPI, HTTPException
+import anyio
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from PIL import Image, PngImagePlugin
+from starlette.responses import FileResponse
+
+from modules.file_identity import cache_file_identity
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,6 +34,8 @@ def load_boundaries():
         "os": os,
         "Path": Path,
         "HTTPException": HTTPException,
+        "Request": Request,
+        "FileResponse": FileResponse,
         "Image": Image,
         "PngImagePlugin": PngImagePlugin,
         "opts": SimpleNamespace(enable_pnginfo=True, jpeg_quality=95),
@@ -37,13 +46,15 @@ def load_boundaries():
     }
     for filename, names in (
         ("modules/images.py", {"save_image_with_geninfo"}),
-        ("modules/ui_extra_networks.py", {"path_is_parent", "fetch_file", "setup_ui"}),
+        ("modules/ui_extra_networks.py", {"_UnversionedFileResponse", "path_is_parent", "fetch_file", "setup_ui"}),
         ("modules/sysinfo.py", {"pretty_bytes"}),
     ):
         path = ROOT / filename
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)  # noqa: S102
+        definitions = [
+            node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
+        ]
+        exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)  # noqa: S102
     namespace["sysinfo"] = SimpleNamespace(pretty_bytes=namespace["pretty_bytes"])
     namespace["errors"] = SimpleNamespace(display=lambda error, *_: (_ for _ in ()).throw(error))
     namespace["ui_extra_networks"] = SimpleNamespace(path_is_parent=namespace["path_is_parent"])
@@ -165,19 +176,138 @@ class ExtraNetworkPreviewBoundaryTests(unittest.TestCase):
             self.assertTrue(contains(str(self.models).upper(), str(self.models / "new.png")))
             self.assertFalse(contains(str(self.models), "Z:\\unrelated\\new.png"))
 
-    def test_thumbnail_serves_real_png_and_rejects_external_symlink(self):
-        link, target = self.external_link()
-        valid = self.models / "日本語.png"
-        valid.write_bytes(target.read_bytes())
+    def thumbnail_client(self):
         self.namespace["allowed_dirs"].add(str(self.models))
         app = FastAPI()
         app.add_api_route("/thumb", self.namespace["fetch_file"], methods=["GET"])
-        response = TestClient(app).get("/thumb", params={"filename": str(valid)})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.content, valid.read_bytes())
-        self.assertEqual(response.headers["content-type"], "image/png")
-        with self.assertRaises(ValueError):
-            TestClient(app).get("/thumb", params={"filename": str(link)})
+        return self.enterContext(TestClient(app))
+
+    def test_thumbnail_revalidates_before_reading_the_body_or_processing_ranges(self):
+        client = self.thumbnail_client()
+        path = self.models / "日本語.png"
+        Image.new("RGB", (2, 2), "blue").save(path)
+        params = {"filename": str(path)}
+        first = client.get("/thumb", params=params)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.content, path.read_bytes())
+        self.assertEqual(first.headers["content-type"], "image/png")
+        etag = first.headers["etag"]
+        self.assertEqual(first.headers["last-modified"], formatdate(path.stat().st_mtime, usegmt=True))
+        self.assertEqual(first.headers["accept-ranges"], "bytes")
+
+        for headers in (
+            {"If-None-Match": etag},
+            {"If-None-Match": f"W/{etag}"},
+            {"If-None-Match": f'"old", W/{etag}, "other"'},
+            [("If-None-Match", '"old"'), ("If-None-Match", etag)],
+            {"If-None-Match": "*"},
+            {"If-None-Match": "*", "Range": "bytes=999999-"},
+        ):
+            with self.subTest(headers=headers), patch("anyio.open_file", wraps=anyio.open_file) as open_file:
+                cached = client.get("/thumb", params=params, headers=headers)
+                self.assertEqual((cached.status_code, cached.content), (304, b""))
+                for name in ("etag", "last-modified", "accept-ranges"):
+                    self.assertEqual(cached.headers[name], first.headers[name])
+                open_file.assert_not_called()
+
+        direct = self.namespace["fetch_file"](str(path))
+        self.assertIsInstance(direct, FileResponse)
+        self.assertEqual(direct.headers["etag"], etag)
+        identity = cache_file_identity(path.resolve())
+        self.assertEqual(etag, f'"{hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()}"')
+
+    def test_thumbnail_detects_same_size_rewrites_and_replacements_with_restored_mtime(self):
+        client = self.thumbnail_client()
+        path = self.models / "preview.png"
+        params = {"filename": str(path)}
+        Image.new("RGB", (2, 2), "blue").save(path, compress_level=0)
+        original = path.stat()
+        etag = client.get("/thumb", params=params).headers["etag"]
+        for target, color in ((path, "red"), (self.models / "replacement.png", "green")):
+            with self.subTest(target=target):
+                time.sleep(0.02)  # Let the filesystem change clock advance before restoring mtime.
+                Image.new("RGB", (2, 2), color).save(target, compress_level=0)
+                os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+                if target != path:
+                    target.replace(path)
+                self.assertEqual(path.stat().st_size, original.st_size)
+                self.assertEqual(path.stat().st_mtime_ns, original.st_mtime_ns)
+                response = client.get("/thumb", params=params, headers={"If-None-Match": etag})
+                self.assertEqual((response.status_code, response.content), (200, path.read_bytes()))
+                self.assertNotEqual(response.headers["etag"], etag)
+                etag = response.headers["etag"]
+
+    def test_thumbnail_validates_paths_and_extensions_before_matching_wildcard(self):
+        client = self.thumbnail_client()
+        headers = {"If-None-Match": "*"}
+        with patch("modules.file_identity.cache_file_identity") as identify:
+            missing = client.get("/thumb", params={"filename": str(self.models / "missing.png")}, headers=headers)
+            self.assertEqual(missing.status_code, 404)
+            for path in (self.outside / "protected.png", self.models / "model.safetensors"):
+                path.write_bytes(b"protected")
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    client.get("/thumb", params={"filename": str(path)}, headers=headers)
+            identify.assert_not_called()
+
+    def test_thumbnail_rejects_symlinks_before_matching_wildcard(self):
+        client = self.thumbnail_client()
+        link, target = self.external_link()
+        internal = self.models / "internal.png"
+        internal.write_bytes(target.read_bytes())
+        alias = self.models / "alias.png"
+        alias.symlink_to(internal)
+        with patch("modules.file_identity.cache_file_identity") as identify:
+            for path in (link, alias):
+                for headers in (None, {"If-None-Match": "*"}):
+                    with self.subTest(path=path, headers=headers), self.assertRaises(ValueError):
+                        client.get("/thumb", params={"filename": str(path)}, headers=headers)
+            identify.assert_not_called()
+
+    def test_thumbnail_without_change_time_never_emits_or_matches_an_etag(self):
+        client = self.thumbnail_client()
+        path = self.models / "preview.png"
+        path.write_bytes(b"preview")
+        params = {"filename": str(path)}
+        etag = client.get("/thumb", params=params).headers["etag"]
+        identity = (*cache_file_identity(path)[:-1], None)
+        with patch("modules.file_identity.cache_file_identity", return_value=identity):
+            for headers in (
+                {"If-None-Match": "*"},
+                {"If-None-Match": etag},
+                {"Range": "bytes=0-2", "If-Range": etag},
+            ):
+                with self.subTest(headers=headers):
+                    response = client.get("/thumb", params=params, headers=headers)
+                    self.assertEqual((response.status_code, response.content), (200, b"preview"))
+                    self.assertNotIn("etag", response.headers)
+            modified = formatdate(path.stat().st_mtime, usegmt=True)
+            for headers in ({"Range": "bytes=0-2"}, {"Range": "bytes=0-2", "If-Range": modified}):
+                with self.subTest(headers=headers):
+                    partial = client.get("/thumb", params=params, headers=headers)
+                    self.assertEqual((partial.status_code, partial.content), (206, b"pre"))
+                    self.assertNotIn("etag", partial.headers)
+
+    def test_thumbnail_keeps_range_and_if_range_for_images_and_videos(self):
+        client = self.thumbnail_client()
+        self.namespace["allowed_preview_extensions"] = lambda: {"png", "mp4"}
+        for ext in ("png", "mp4"):
+            with self.subTest(ext=ext):
+                path = self.models / f"preview.{ext}"
+                path.write_bytes(b"0123456789")
+                params = {"filename": str(path)}
+                first = client.get("/thumb", params=params)
+                etag = first.headers["etag"]
+                for validator in (etag, first.headers["last-modified"]):
+                    headers = {"Range": "bytes=1-3", "If-Range": validator, "If-None-Match": '"old"'}
+                    partial = client.get("/thumb", params=params, headers=headers)
+                    self.assertEqual((partial.status_code, partial.content), (206, b"123"))
+                    self.assertEqual(partial.headers["content-range"], "bytes 1-3/10")
+                    self.assertEqual(partial.headers["etag"], etag)
+                stale = client.get("/thumb", params=params, headers={"Range": "bytes=1-3", "If-Range": '"old"'})
+                self.assertEqual((stale.status_code, stale.content), (200, first.content))
+                invalid = client.get("/thumb", params=params, headers={"Range": "bytes=10-"})
+                self.assertEqual(invalid.status_code, 416)
+                self.assertEqual(invalid.headers["content-range"], "bytes */10")
 
     def test_preview_save_callback_keeps_sibling_and_symlink_targets(self):
         link, target = self.external_link()

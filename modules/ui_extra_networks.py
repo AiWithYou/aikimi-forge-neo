@@ -8,8 +8,9 @@ from io import BytesIO
 from pathlib import Path
 
 import gradio as gr
-from fastapi.exceptions import HTTPException
+from fastapi import HTTPException, Request
 from PIL import Image
+from starlette.responses import FileResponse
 
 from modules import errors, extra_networks, shared, ui_extra_networks_user_metadata, util
 from modules.images import read_info_from_image, save_image_with_geninfo
@@ -84,10 +85,27 @@ def register_page(page):
     allowed_dirs.update(set(sum([x.allowed_directories_for_previews() for x in extra_pages], [])))
 
 
-def fetch_file(filename: str = ""):
-    from starlette.responses import FileResponse
+class _UnversionedFileResponse(FileResponse):
+    """Keep date-based If-Range support without Starlette's implicit size/mtime ETag."""
 
-    filename = str(Path(filename).resolve())
+    def set_stat_headers(self, stat_result: os.stat_result) -> None:
+        super().set_stat_headers(stat_result)
+        del self.headers["etag"]
+
+    def _should_use_range(self, http_if_range: str) -> bool:
+        return http_if_range == self.headers["last-modified"]
+
+
+def fetch_file(filename: str = "", request: Request = None):
+    import hashlib
+    from email.utils import formatdate
+
+    from starlette.responses import Response
+
+    from modules.file_identity import cache_file_identity
+
+    requested_path = Path(filename)
+    filename = str(requested_path.resolve())
     if not os.path.isfile(filename):
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -98,8 +116,23 @@ def fetch_file(filename: str = ""):
     if ext not in allowed_preview_extensions():
         raise ValueError(f"File cannot be fetched: {filename}. Extensions allowed: {allowed_preview_extensions()}.")
 
-    # would profit from returning 304
-    return FileResponse(filename, headers={"Accept-Ranges": "bytes"})
+    if requested_path.is_symlink():
+        raise ValueError(f"File cannot be fetched: {requested_path}. Symbolic links are not allowed.")
+
+    stat_result = os.stat(filename)
+    identity = cache_file_identity(filename)
+    if identity[6] is None:
+        return _UnversionedFileResponse(filename, stat_result=stat_result, headers={"Accept-Ranges": "bytes"})
+
+    etag = f'"{hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()}"'
+    last_modified = formatdate(stat_result.st_mtime, usegmt=True)
+    headers = {"Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": last_modified}
+    if request is not None:
+        for value in request.headers.getlist("if-none-match"):
+            if value.strip() == "*" or any(tag.strip().removeprefix("W/") == etag for tag in value.split(",")):
+                return Response(status_code=304, headers=headers)
+
+    return FileResponse(filename, stat_result=stat_result, headers=headers)
 
 
 def fetch_cover_images(page: str = "", item: str = "", index: int = 0):
