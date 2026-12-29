@@ -1,4 +1,4 @@
-"""Clipboard additions share file imports and preserve folder input without GPU work."""
+"""File imports and manual page changes update the input preview without GPU work."""
 
 import copy
 import os
@@ -52,6 +52,37 @@ def test_paste_is_scoped_to_the_existing_multiple_file_component(tmp_path, monke
     assert imports.inputs[-1] is files
     assert imports.show_progress == "hidden" and imports.concurrency_limit == 1
     assert not any(isinstance(output, gr.Code) for output in imports.outputs)
+
+
+@pytest.fixture
+def preview_event(tmp_path, monkeypatch):
+    app = build(tmp_path, monkeypatch)
+    images, _, gallery, page, _ = callback(app, "load_files").outputs
+    (event,) = [fn for fn in app.fns.values() if any(target == page._id for target, _ in fn.targets)]
+    assert event.inputs == [images, page] and event.outputs == [gallery]
+    return event
+
+
+def test_preview_page_only_handles_user_input(preview_event):
+    assert preview_event.targets == [(preview_event.inputs[1]._id, "input")]
+    assert preview_event.trigger_mode == "always_last"
+    assert preview_event.show_progress == "hidden" and preview_event.concurrency_limit == 1
+
+
+def test_preview_page_skips_empty_input(preview_event):
+    value = {"items": list(range(24))}
+    with patch.object(workspace, "thumbnails") as thumbnails:
+        assert preview_event.fn(value, None) == gr.skip()
+        thumbnails.assert_not_called()
+
+
+def test_preview_page_clamps_to_available_pages(preview_event):
+    value = {"items": list(range(25))}
+    with patch.object(workspace, "thumbnails") as thumbnails:
+        for number, expected in ((2, 2), (0, 1), (99, 3)):
+            assert preview_event.fn(value, number) is thumbnails.return_value
+            thumbnails.assert_called_once_with(value, expected)
+            thumbnails.reset_mock()
 
 
 def test_individual_additions_and_removal_preserve_the_folder(tmp_path, monkeypatch):

@@ -1236,6 +1236,12 @@ def workbench(profile, outputs_root, checkpoint):
         individual = scan_files(values, cache=scanned_files_cache, cache_lock=scanned_files_lock)
         return collection_outputs(merge_images(base, individual))
 
+    @guarded
+    def preview_page(value, number):
+        if number is None:
+            return gr.skip()
+        return thumbnails(value, max(1, min(int(number), math.ceil(len(value["items"]) / 12) or 1)))
+
     scan.click(
         load_folder,
         [folder, recursive, files],
@@ -1248,14 +1254,7 @@ def workbench(profile, outputs_root, checkpoint):
         [images, source_note, gallery, page, skipped],
         **view_events,
     )
-    page.change(
-        guarded(
-            lambda value, number: thumbnails(value, max(1, min(int(number), math.ceil(len(value["items"]) / 12) or 1)))
-        ),
-        [images, page],
-        gallery,
-        **view_events,
-    )
+    page.input(preview_page, [images, page], gallery, trigger_mode="always_last", **view_events)
 
     @guarded
     def load_template(name, old_schema):
