@@ -101,20 +101,23 @@ def load_main_entry():
     )
     shared.config_filename = "config.json"
     module_stubs["modules.paths"].models_path = "models"
-    module_stubs["modules.sd_models"].get_closet_checkpoint_match = lambda value: (
+    sd_models = module_stubs["modules.sd_models"]
+    sd_models.get_closet_checkpoint_match = lambda value: (
         SimpleNamespace(name=value, filename=value, short_title=value.removesuffix(".safetensors"))
         if value in {"model.safetensors", "other.safetensors"}
         else None
     )
-    module_stubs["modules.sd_models"].checkpoint_tiles = lambda short=False: (
+    sd_models.checkpoint_tiles = lambda short=False: (
         ["model", "other"] if short else ["model.safetensors", "other.safetensors"]
     )
-    module_stubs["modules.sd_models"].checkpoint_choices = lambda current="": [
-        "model.safetensors",
-        "other.safetensors",
+    sd_models.checkpoints_list = {
+        name: sd_models.get_closet_checkpoint_match(name) for name in sd_models.checkpoint_tiles()
+    }
+    sd_models.checkpoint_choices = lambda current="": [
+        *sd_models.checkpoints_list,
         *(
             [(f"Unavailable: {current}", current)]
-            if current and current not in {"model.safetensors", "other.safetensors"}
+            if current and current not in sd_models.checkpoints_list
             else []
         ),
     ]
@@ -173,15 +176,21 @@ def load_infotext_module_helper(main_entry, opts):
     return namespace["_resolve_additional_module_parameters"]
 
 
-def load_checkpoint_metadata_save(main_entry):
+def load_checkpoint_metadata_method(main_entry, name):
     tree = ast.parse(CHECKPOINT_METADATA.read_text(encoding="utf-8"))
     editor = next(
         node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "CheckpointUserMetadataEditor"
     )
     method = next(
-        node for node in editor.body if isinstance(node, ast.FunctionDef) and node.name == "save_user_metadata"
+        node for node in editor.body if isinstance(node, ast.FunctionDef) and node.name == name
     )
-    namespace = {"main_entry": main_entry}
+    namespace = {
+        "main_entry": main_entry,
+        "gr": main_entry.gr,
+        "presets": main_entry,
+        "ToolButton": mock.Mock(),
+        "refresh_symbol": "Refresh",
+    }
     exec(  # noqa: S102 - execute only the extracted repository method in isolation
         compile(
             ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
@@ -190,7 +199,7 @@ def load_checkpoint_metadata_save(main_entry):
         ),
         namespace,
     )
-    return namespace["save_user_metadata"]
+    return namespace[name]
 
 
 class ModuleStubIsolationTests(unittest.TestCase):
@@ -214,6 +223,90 @@ class ModuleStubIsolationTests(unittest.TestCase):
         self.assertIs(sys.modules[existing_name], original)
         self.assertNotIn(absent_name, sys.modules)
         self.assertIs(sys.modules[dependency_name], dependency)
+
+
+class CheckpointManagerStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.ui, self.opts, _ = load_main_entry()
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(mock.patch.object(self.ui.local_assets, "LIBRARY", self.root / "library.json"))
+        self.enterContext(mock.patch.object(self.ui.model_catalog, "ROOT", self.root))
+        self.ui.paths.models_path = str(self.root / "models")
+        self.ui.sd_models.list_models = mock.Mock()
+        self.ui.shared_items.refresh_checkpoints = lambda: self.ui.sd_models.list_models()
+        self.ui.shared_items.list_checkpoint_tiles = self.ui.sd_models.checkpoint_tiles
+
+    def build_header(self):
+        with self.ui.gr.Blocks() as block:
+            self.ui.make_checkpoint_manager_ui()
+        self.addCleanup(block.close)
+
+    def test_empty_module_editors_share_one_scan_without_listing_checkpoints(self):
+        self.opts.data["forge_additional_modules_xl"] = ["gone.safetensors"]
+        create_editor = load_checkpoint_metadata_method(self.ui, "create_editor")
+        with (
+            mock.patch.object(self.ui, "_rebuild_module_registry", wraps=self.ui._rebuild_module_registry) as rebuild,
+            self.ui.gr.Blocks() as block,
+        ):
+            for _ in range(2):
+                editor = mock.MagicMock()
+                create_editor(editor)
+                self.assertEqual(
+                    [label for label, _ in editor.select_vae.choices],
+                    ["Built in", "gone.safetensors (missing; reselect)"],
+                )
+        self.addCleanup(block.close)
+        self.ui.sd_models.list_models.assert_not_called()
+        rebuild.assert_called_once()
+
+    def test_header_reuses_checkpoints_and_restores_selected_model_and_modules(self):
+        self.opts.sd_model_checkpoint = "other.safetensors"
+        vae = self.root / "models/VAE/selected.safetensors"
+        vae.parent.mkdir(parents=True)
+        vae.touch()
+        self.opts.data["forge_additional_modules_xl"] = [vae.name]
+        self.opts.data["forge_additional_modules_krea"] = ["missing.safetensors"]
+        self.build_header()
+        self.ui.sd_models.list_models.assert_not_called()
+        self.assertEqual(self.ui.ui_checkpoint.choices, [(name, name) for name in self.ui.sd_models.checkpoint_tiles()])
+        self.assertEqual(self.ui.ui_checkpoint.value, "other.safetensors")
+        self.assertEqual(self.ui.ui_vae.value, [vae.name])
+        self.assertEqual(self.opts.forge_additional_modules_xl, [str(vae.resolve())])
+        self.assertEqual(self.opts.save_calls, ["config.json"])
+        self.assertEqual(
+            [label for label, _ in self.ui.ui_vae.choices], [vae.name, "missing.safetensors (missing; reselect)"]
+        )
+
+    def test_header_lists_once_when_no_checkpoint_has_been_scanned_or_selected(self):
+        checkpoints = self.ui.sd_models.checkpoints_list
+        files = checkpoints.copy()
+        checkpoints.clear()
+        self.ui.sd_models.list_models.side_effect = lambda: checkpoints.update(files)
+        del self.opts.sd_model_checkpoint
+        self.opts.data["sd_model_checkpoint"] = ""
+        self.build_header()
+        self.ui.sd_models.list_models.assert_called_once_with()
+        self.assertEqual(self.ui.ui_checkpoint.value, "model.safetensors")
+
+    def test_header_refresh_rescans_checkpoints_and_modules(self):
+        self.build_header()
+        self.ui.sd_models.list_models.reset_mock()
+        checkpoints = self.ui.sd_models.checkpoints_list
+
+        def rescan():
+            del checkpoints["other.safetensors"]
+            checkpoints["new.safetensors"] = SimpleNamespace(name="new.safetensors")
+
+        self.ui.sd_models.list_models.side_effect = rescan
+        vae = self.root / "models/VAE/new.safetensors"
+        vae.parent.mkdir(parents=True)
+        vae.touch()
+        with mock.patch.object(self.ui, "refresh_model_loading_parameters"):
+            checkpoint, modules = self.ui._event_refresh.fn()
+        self.ui.sd_models.list_models.assert_called_once_with()
+        self.assertEqual(checkpoint["choices"], ["model.safetensors", "new.safetensors"])
+        self.assertEqual(checkpoint["value"], "model.safetensors")
+        self.assertEqual(modules["choices"], [vae.name])
 
 
 class AdditionalModuleIdentityTests(unittest.TestCase):
@@ -879,7 +972,7 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
                     self.written = _metadata
 
             editor = Editor()
-            save_metadata = load_checkpoint_metadata_save(self.main_entry)
+            save_metadata = load_checkpoint_metadata_method(self.main_entry, "save_user_metadata")
             save_metadata(editor, "checkpoint", "", "", [selector], "Unknown")
 
             self.assertEqual(

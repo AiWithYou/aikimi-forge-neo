@@ -405,7 +405,9 @@ def _migrate_legacy_module_options_once() -> None:
         logger.exception("Could not save the additional-module identity migration; continuing with the original settings")
 
 
-def _register_configured_module_choices() -> None:
+def initialize_module_options() -> None:
+    """Apply saved UI settings only after the module registry is ready."""
+    _migrate_legacy_module_options_once()
     for option_name in _module_option_names():
         module_values_to_ui_selectors(shared.opts.data.get(option_name, []))
 
@@ -449,13 +451,14 @@ def make_checkpoint_manager_ui():
 
     model_catalog.prepare_directories()
 
-    if shared.opts.sd_model_checkpoint in [None, "None", "none", ""]:
-        if len(sd_models.checkpoints_list) == 0:
-            sd_models.list_models()
-        if len(sd_models.checkpoints_list) > 0:
-            shared.opts.set("sd_model_checkpoint", next(iter(sd_models.checkpoints_list.values())).name)
+    if not sd_models.checkpoints_list:
+        sd_models.list_models()
+    if sd_models.checkpoints_list and shared.opts.sd_model_checkpoint in [None, "None", "none", ""]:
+        shared.opts.set("sd_model_checkpoint", next(iter(sd_models.checkpoints_list.values())).name)
 
-    _, vae_list = refresh_models()
+    ensure_module_registry()
+    initialize_module_options()
+    vae_list = module_dropdown_choices()
     disabled = getattr(shared.cmd_opts, "disable_preset", [])
     sort = getattr(shared.cmd_opts, "sort_preset", False)
     choices = PresetArch.choices(disabled, sort) if disabled or sort else PresetArch.choices()
@@ -518,8 +521,7 @@ def refresh_models() -> tuple[list[os.PathLike], list[str | tuple[str, str]]]:
     shared_items.refresh_checkpoints()
     ckpt_list = shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short)
     _rebuild_module_registry(_ordered_module_roots())
-    _migrate_legacy_module_options_once()
-    _register_configured_module_choices()
+    initialize_module_options()
     return sorted(ckpt_list), module_dropdown_choices()
 
 

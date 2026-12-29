@@ -51,13 +51,10 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             version,
         ]
 
-    def create_editor(self):    #happens before main_entry.modules_list is filled
-        modules_list = ["Built in"]
-        if main_entry.module_list == {}:
-            _, modules = main_entry.refresh_models()
-            modules_list += modules
-        else:
-            modules_list += main_entry.module_dropdown_choices()
+    def create_editor(self):
+        main_entry.ensure_module_registry()
+        main_entry.initialize_module_options()
+        modules_list = ["Built in", *main_entry.module_dropdown_choices()]
 
         def refreshModules ():
             _, modules = main_entry.refresh_models()
