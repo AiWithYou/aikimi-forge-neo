@@ -1,7 +1,10 @@
 """Managed single-file MOSS checkpoints with exact shapes and bound identities."""
 
 import json
+import os
 import struct
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from modules_forge import local_assets
@@ -13,6 +16,9 @@ QUANTIZED_KEYS = frozenset(
     for layer in range(42)
     for projection in ("q", "k", "v", "o", "ffn_up_gate", "ffn_down")
 )
+_PRECISION_CACHE = OrderedDict()
+_PRECISION_LOCK = threading.Lock()
+_MAX_PRECISION_CACHE = 32
 
 
 def expected_shapes():
@@ -100,12 +106,37 @@ def header_precision(header):
     return "w4a8" if w4a8 else "int8" if quantized else "bf16"
 
 
+def _store_precision(cache_key, path, before, result):
+    if cache_key is not None and local_assets.file_version(path) == before:
+        with _PRECISION_LOCK:
+            _PRECISION_CACHE[cache_key] = result
+            _PRECISION_CACHE.move_to_end(cache_key)
+            if len(_PRECISION_CACHE) > _MAX_PRECISION_CACHE:
+                _PRECISION_CACHE.popitem(last=False)
+    return result
+
+
 def precision(path):
-    """Check every W4A8 descriptor as well as the architecture header."""
+    """Reuse validated precision only for an unchanged file with a reliable change time."""
+    try:
+        before = local_assets.file_version(path)
+    except OSError:
+        # A failed cache probe must still go through normal checkpoint validation.
+        before = None
+        cache_key = None
+    else:
+        cache_key = (os.fspath(path), before) if before[2] is not None else None
+    if cache_key is not None:
+        with _PRECISION_LOCK:
+            cached = _PRECISION_CACHE.get(cache_key)
+            if cached is not None:
+                _PRECISION_CACHE.move_to_end(cache_key)
+                return cached
+
     header = local_assets.read_header(path)
     result = header_precision(header)
     if result != "w4a8":
-        return result
+        return _store_precision(cache_key, path, before, result)
     if "_quantization_metadata" in header.get("__metadata__", {}):
         raise MossImageError("旧形式とW4A8の量子化設定を同時に指定できません。")
     with Path(path).open("rb") as stream:
@@ -131,7 +162,7 @@ def precision(path):
                 or ("convrot" in config and config["convrot"] is not True)
             ):
                 raise MossImageError("MOSS Imageで未対応のW4A8量子化設定です。")
-    return result
+    return _store_precision(cache_key, path, before, result)
 
 
 def validate_name(name):
