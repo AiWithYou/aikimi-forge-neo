@@ -92,22 +92,27 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     let parentProgressbar = progressbarContainer.parentNode;
     let sourceElementId = progressbarContainer.id || null;
     let wakeLock = null;
+    let wakeLockPending = false;
 
     dispatchWebUiTaskEvent("webui:task-start", id_task, sourceElementId);
 
     if (gallery && gallery.classList.contains("hidden")) gallery = gallery.parentElement.querySelector(".gradio-video");
 
     let requestWakeLock = async function () {
-        if (!opts.prevent_screen_sleep_during_generation || wakeLock) return;
+        if (!opts.prevent_screen_sleep_during_generation || wakeLock || wakeLockPending) return;
+        wakeLockPending = true;
         try {
             wakeLock = await navigator.wakeLock.request("screen");
+            if (!divProgress) releaseWakeLock();
         } catch (err) {
             console.error("Wake Lock is not supported.");
+        } finally {
+            wakeLockPending = false;
         }
     };
 
     let releaseWakeLock = async function () {
-        if (!opts.prevent_screen_sleep_during_generation || !wakeLock) return;
+        if (!wakeLock) return;
         try {
             await wakeLock.release();
             wakeLock = null;
@@ -126,26 +131,31 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
     parentProgressbar.insertBefore(divProgress, progressbarContainer);
 
     let livePreview = null;
+    let idLivePreview = 0;
 
     let removeProgressBar = function (reason = "ended") {
-        releaseWakeLock();
         if (!divProgress) return;
+        const bar = divProgress;
+        divProgress = null;
+        releaseWakeLock();
 
         dispatchWebUiTaskEvent("webui:task-end", id_task, sourceElementId, { reason: reason });
         setTitle("");
-        parentProgressbar.removeChild(divProgress);
-        if (gallery && livePreview) gallery.removeChild(livePreview);
+        bar.remove();
+        livePreview?.remove();
         atEnd();
-
-        divProgress = null;
     };
 
-    let funProgress = function (id_task) {
+    let funProgress = function () {
         requestWakeLock();
         request(
             "./internal/progress",
-            { id_task: id_task, live_preview: false },
-            function (res) {
+            {
+                id_task,
+                id_live_preview: idLivePreview,
+                live_preview: !!gallery && !document.hidden && opts.live_previews_enable !== false,
+            },
+            function ({ live_preview, ...res }) {
                 dispatchWebUiTaskEvent("webui:task-progress", id_task, sourceElementId, res);
 
                 if (res.completed) {
@@ -188,33 +198,11 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                     return;
                 }
 
-                if (onProgress) {
-                    onProgress(res);
-                }
-
-                setTimeout(() => {
-                    funProgress(id_task, res.id_live_preview);
-                }, opts.live_preview_refresh_period || 500);
-            },
-            function () {
-                dispatchWebUiTaskEvent("webui:task-error", id_task, sourceElementId);
-                removeProgressBar("error");
-            },
-        );
-    };
-
-    let funLivePreview = function (id_task, id_live_preview) {
-        request(
-            "./internal/progress",
-            { id_task: id_task, id_live_preview: id_live_preview },
-            function (res) {
-                if (!divProgress) {
-                    return;
-                }
-
-                if (res.live_preview && gallery) {
+                idLivePreview = res.id_live_preview ?? idLivePreview;
+                if (live_preview && gallery) {
                     let img = new Image();
                     img.onload = function () {
+                        if (!divProgress) return;
                         if (!livePreview) {
                             livePreview = document.createElement("div");
                             livePreview.className = "livePreview";
@@ -226,22 +214,21 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                             livePreview.removeChild(livePreview.firstElementChild);
                         }
                     };
-                    img.src = res.live_preview;
+                    img.src = live_preview;
                 }
 
-                setTimeout(() => {
-                    funLivePreview(id_task, res.id_live_preview);
-                }, opts.live_preview_refresh_period || 500);
+                if (onProgress) {
+                    onProgress(res);
+                }
+
+                setTimeout(funProgress, opts.live_preview_refresh_period || 500);
             },
             function () {
-                removeProgressBar("preview-error");
+                dispatchWebUiTaskEvent("webui:task-error", id_task, sourceElementId);
+                removeProgressBar("error");
             },
         );
     };
 
-    funProgress(id_task, 0);
-
-    if (gallery) {
-        funLivePreview(id_task, 0);
-    }
+    funProgress();
 }

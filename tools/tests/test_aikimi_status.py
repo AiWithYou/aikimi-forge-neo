@@ -1,5 +1,7 @@
 import ast
 import json
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ from PIL import Image
 from modules import aikimi_status
 
 ROOT = Path(__file__).resolve().parents[2]
+NODE = shutil.which("node")
 ASSET_ROOT = ROOT / "assets" / "aikimi"
 AIKIMI_UI_ROOT = ROOT / "extensions-builtin" / "aikimi-ui"
 ASSISTANT_SOURCE = AIKIMI_UI_ROOT / "javascript" / "aikimiStatus.js"
@@ -230,6 +233,183 @@ class AikimiStatusTests(unittest.TestCase):
         self.assertIn('out_of_memory: "メモリ不足"', assistant_source)
         self.assertIn("stillMode", assistant_source)
         self.assertIn("message.hidden = !dialogueEnabled", assistant_source)
+
+
+PROGRESS_FIXTURE = r"""
+const fs = require("node:fs"), vm = require("node:vm");
+const assert = require("node:assert/strict");
+const source = fs.readFileSync("javascript/progressbar.js", "utf8");
+function setup() {
+    let now = 0;
+    const timers = [], requests = [], images = [], events = [];
+    function element() {
+        return {
+            style: {}, classList: {contains: () => false}, children: [],
+            get firstElementChild() { return this.children[0]; },
+            get childElementCount() { return this.children.length; },
+            insertBefore(child, before) {
+                child.parentNode = this;
+                if (before) this.children.splice(this.children.indexOf(before), 0, child);
+                else this.children.push(child);
+            },
+            appendChild(child) { this.insertBefore(child, null); },
+            removeChild(child) {
+                assert.ok(this.children.includes(child));
+                this.children.splice(this.children.indexOf(child), 1);
+                child.parentNode = null;
+            },
+            remove() { this.parentNode?.removeChild(this); },
+        };
+    }
+    const gallery = element(), container = {id: "txt2img_gallery_container", parentNode: element()};
+    container.parentNode.appendChild(container);
+    const state = {
+        gallery, container, timers, requests, events, images, ends: 0, locks: 0, releases: 0,
+        reply: req => ({active: true, id_live_preview: req.id_live_preview}),
+        start(id = "task", target = gallery, timeout) {
+            context.requestProgress(id, container, target, () => state.ends++, null, timeout);
+        },
+        until(ms) {
+            while (timers.length && timers[0].at < ms) {
+                const {at, fn} = timers.shift();
+                now = at;
+                fn();
+            }
+            now = ms;
+        },
+    };
+    const context = {
+        opts: {live_previews_enable: true, live_preview_refresh_period: 500},
+        document: {hidden: false, createElement: element}, onUiLoaded() {},
+        navigator: {wakeLock: {request: async () => {
+            state.locks++;
+            return {release: () => state.releases++};
+        }}},
+        Date: class extends Date { constructor() { super(now); } },
+        setTimeout(fn, delay) { timers.push({at: now + delay, fn}); },
+        window: {dispatchEvent: event => events.push(event)},
+        CustomEvent: class { constructor(type, {detail}) { this.type = type; this.detail = detail; } },
+        Image: class { constructor() { images.push(this); } },
+        XMLHttpRequest: class {
+            open(method, url) { assert.equal(method, "POST"); assert.equal(url, "./internal/progress"); }
+            setRequestHeader() {}
+            send(body) {
+                const req = JSON.parse(body);
+                requests.push(req);
+                const response = state.reply(req);
+                this.status = response === null ? 500 : 200;
+                this.responseText = JSON.stringify(response);
+                this.readyState = 4;
+                this.onreadystatechange();
+            }
+        },
+    };
+    vm.runInNewContext(source, context);
+    return Object.assign(state, {opts: context.opts, document: context.document});
+}
+"""
+
+
+@unittest.skipUnless(NODE, "Node.js is required for the progress polling tests")
+class ProgressPollingTests(unittest.TestCase):
+    def run_script(self, script):
+        result = subprocess.run(  # noqa: S603 -- Fixed local Node fixture and repository script.
+            [NODE, "-"],
+            cwd=ROOT,
+            input=PROGRESS_FIXTURE + script,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_one_poll_per_task_per_interval(self):
+        counts = self.run_script(r"""
+const counts = {};
+for (const mode of ["active", "disabled", "hidden", "queued", "noGallery"]) {
+    const s = setup();
+    s.opts.live_previews_enable = mode !== "disabled";
+    s.document.hidden = mode === "hidden";
+    if (mode === "queued") {
+        s.reply = req => ({active: false, queued: true, id_live_preview: -1, textinfo: "In queue: " + req.id_task + "/4"});
+    }
+    const tasks = mode === "queued" ? 4 : 1;
+    for (let i = 1; i <= tasks; i++) s.start(String(i), mode === "noGallery" ? null : s.gallery);
+    s.until(60000);
+    // The API defaults live_preview to true if omitted.
+    counts[mode] = [s.requests.length, s.requests.filter(req => req.live_preview !== false).length];
+    if (mode === "queued") {
+        const bars = s.container.parentNode.children.slice(0, -1);
+        assert.deepEqual(bars.map(bar => bar.firstElementChild.textContent.trim()), [1, 2, 3, 4].map(i => "In queue: " + i + "/4"));
+    }
+}
+console.log(JSON.stringify(counts));
+""")
+        self.assertEqual(
+            json.loads(counts),
+            {
+                "active": [120, 120],
+                "disabled": [120, 0],
+                "hidden": [120, 0],
+                "queued": [480, 480],
+                "noGallery": [120, 0],
+            },
+        )
+
+    def test_preview_id_gallery_and_progress_event(self):
+        self.run_script(r"""
+const s = setup(), url = "data:image/png;base64,AAAA";
+s.reply = req => ({active: true, id_live_preview: 7, progress: 0.5, live_preview: req.id_live_preview === 0 ? url : null});
+s.start();
+s.images[0].onload();
+assert.equal(s.gallery.firstElementChild.firstElementChild.src, url);
+s.document.hidden = true;
+s.until(1000);
+s.document.hidden = false;
+s.opts.live_previews_enable = false;
+s.until(1500);
+delete s.opts.live_previews_enable;
+s.until(2000);
+assert.deepEqual(s.requests.map(r => [r.live_preview, r.id_live_preview]), [[true, 0], [false, 7], [false, 7], [true, 7]]);
+assert.equal(s.images.length, 1);
+const updates = s.events.filter(event => event.type === "webui:task-progress");
+assert.equal(updates.length, 4);
+for (const {detail} of updates) {
+    assert.equal(detail.response.progress, 0.5);
+    assert.equal("live_preview" in detail.response, false);
+}
+""")
+
+    def test_all_exit_paths_stop_polling_and_release_wake_lock(self):
+        self.run_script(r"""
+(async () => {
+    for (const reason of ["completed", "error", "inactive", "timeout"]) {
+        const s = setup();
+        s.opts.prevent_screen_sleep_during_generation = true;
+        s.reply = () => reason === "timeout" ? {active: false} : {active: true, live_preview: "data:image/png;base64,AAAA"};
+        s.start("task", s.gallery, 0);
+        // Leave the lock request and image load pending across the HTTP error.
+        if (reason !== "error") await new Promise(setImmediate);
+        if (reason === "completed") {
+            s.opts.prevent_screen_sleep_during_generation = false;
+            s.images.shift().onload();
+            s.gallery.removeChild(s.gallery.firstElementChild); // The gallery was redrawn before completion.
+        }
+        s.document.hidden = true;
+        s.reply = () => reason === "error" ? null : {active: false, completed: reason === "completed"};
+        s.until(1000);
+        await new Promise(setImmediate);
+        for (const img of s.images) img.onload();
+        assert.deepEqual(s.events.filter(e => e.type === "webui:task-end").map(e => e.detail.response.reason), [reason]);
+        assert.equal(s.events.filter(e => e.type === "webui:task-error").length, reason === "error" ? 1 : 0);
+        assert.deepEqual([s.ends, s.locks, s.releases, s.timers.length], [1, 1, 1, 0], reason);
+        assert.equal(s.gallery.childElementCount, 0);
+        assert.deepEqual(s.container.parentNode.children, [s.container]);
+    }
+})();
+""")
 
 
 if __name__ == "__main__":
