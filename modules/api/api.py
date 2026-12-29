@@ -255,6 +255,10 @@ class Api:
         self.router = APIRouter()
         self.app = app
         self.queue_lock = queue_lock
+        self._progress_preview_lock = Lock()
+        self._progress_encode_lock = Lock()
+        self._progress_task = None
+        self._progress_preview = {}
         from modules.aikimi_workspace_api import register_workspace_routes
 
         register_workspace_routes(app)
@@ -687,12 +691,56 @@ class Api:
 
         return models.PNGInfoResponse(info=geninfo, items=items, parameters=params)
 
+    @staticmethod
+    def _progress_preview_key(state, image, current_task):
+        # Preserve PNG chunk order and iTXt attributes. Never compare arbitrary plugin objects.
+        info = []
+        for name, value in image.info.copy().items():
+            kind = type(value)
+            if kind is PngImagePlugin.iTXt:
+                value = (str(value), value.lang, value.tkey)
+            parts = value if type(value) is tuple else (value,)
+            if type(name) is not str or any(type(part) not in (str, bytes, int, float, bool, type(None)) for part in parts):
+                return None
+            info.append((name, kind, value))
+        return (current_task, id(image), state.id_live_preview, opts.samples_format, opts.jpeg_quality, opts.webp_lossless, tuple(info))
+
+    def _encode_progress_preview(self, state, current_task, cache):
+        image = state.current_image
+        if current_task != progress_module.current_task or not image:
+            cache.clear()
+            return None
+        if isinstance(image, str):
+            cache.clear()
+            return image
+
+        key = self._progress_preview_key(state, image, current_task)
+        if key is not None and cache.get("image") is image and cache["key"] == key:
+            return cache["value"]
+
+        cache.clear()
+        value = encode_pil_to_base64(image).decode("ascii")
+        if (
+            key is not None
+            and state.current_image is image
+            and state.job_count != 0
+            and key == self._progress_preview_key(state, image, progress_module.current_task)
+        ):
+            cache.update(image=image, key=key, value=value)
+        return value
+
     def progressapi(self, req: models.ProgressRequest = Depends()):
         # copy from check_progress_call of ui.py
 
         state = shared.state
-        current_task = progress_module.current_task
-        job_count = state.job_count
+        # Detach old entries without making status-only polls wait for a decode or save.
+        with self._progress_preview_lock:
+            current_task = progress_module.current_task
+            job_count = state.job_count
+            if job_count == 0 or self._progress_task != current_task:
+                self._progress_task = current_task
+                self._progress_preview = {}
+            cache = self._progress_preview
         if job_count == 0:
             return models.ProgressResponse(progress=0, eta_relative=0, state=state.dict(), textinfo=state.textinfo, current_task=current_task)
 
@@ -714,11 +762,12 @@ class Api:
         eta = time_since_start / progress
         eta_relative = eta - time_since_start
 
-        state.set_current_image()
-
         current_image = None
-        if state.current_image and not req.skip_current_image:
-            current_image = encode_pil_to_base64(state.current_image)
+        if not req.skip_current_image:
+            with self._progress_encode_lock:
+                if current_task == progress_module.current_task:
+                    state.set_current_image()
+                    current_image = self._encode_progress_preview(state, current_task, cache)
 
         return models.ProgressResponse(progress=progress, eta_relative=eta_relative, state=state.dict(), current_image=current_image, textinfo=state.textinfo, current_task=current_task)
 
