@@ -1,4 +1,4 @@
-"""Batch PNG metadata parsing must not leave temporary global preferences behind."""
+"""Batch img2img restores metadata preferences and matches masks from one directory listing."""
 
 from __future__ import annotations
 
@@ -8,20 +8,21 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class BatchMetadataSettingsTests(unittest.TestCase):
+class BatchSettingsTests(unittest.TestCase):
     def setUp(self):
         source = ROOT / "modules/img2img.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         process = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "process_batch")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.options = SimpleNamespace(
             infotext_styles="Apply if any",
             img2img_batch_use_original_name=False,
@@ -80,6 +81,105 @@ class BatchMetadataSettingsTests(unittest.TestCase):
 
     def run_batch(self):
         return self.process_batch(self.p, str(self.root), "", "", [], use_png_info=True, png_info_props=["Prompt"])
+
+    def assert_inpaint_batch(self, inputs, masks, expected, missing=()):
+        mask_dir = self.root / "masks"
+        shared = self.namespace["shared"]
+        shared.walk_files = lambda *_args, **_kwargs: [str(self.root / name) for name in inputs]
+        shared.listfiles = Mock(return_value=[str(mask_dir / name) for name in masks])
+        messages = []
+        generated = []
+
+        def read(path):
+            image = Image.new("RGB", (64, 64))
+            image.info["name"] = Path(path).name
+            return image
+
+        def generate(p):
+            generated.append((p.init_images[0].info["name"], p.image_mask.info["name"]))
+
+        self.namespace["print"] = messages.append
+        self.namespace["images"].read = read
+        self.namespace["process_images"] = generate
+        with patch.object(Path, "glob") as glob, patch.object(os, "listdir", wraps=os.listdir) as listdir:
+            self.process_batch(self.p, str(self.root), "", str(mask_dir), [])
+
+        shared.listfiles.assert_called_once_with(str(mask_dir))
+        glob.assert_not_called()
+        listdir.assert_not_called()
+        self.assertEqual(generated, expected)
+        self.assertEqual(
+            [message for message in messages if message.startswith("Warning:")],
+            [f"Warning: mask is not found for {self.root / name} in {mask_dir}. Skipping it." for name in missing],
+        )
+
+    def test_masks_match_literal_stems_from_one_listing_and_skip_missing(self):
+        self.assert_inpaint_batch(
+            ["scene.jpg", "foo.png", "foo.bar.png", "missing.png", "photo_[1].png"],
+            ["scene.webp", "foo.bar.mask.png", "photo_1.png", "photo_[1].jpg"],
+            [
+                ("scene.jpg", "scene.webp"),
+                ("foo.png", "foo.bar.mask.png"),
+                ("foo.bar.png", "foo.bar.mask.png"),
+                ("photo_[1].png", "photo_[1].jpg"),
+            ],
+            missing=["missing.png"],
+        )
+
+    def test_dot_prefixed_inputs_lazily_index_hidden_masks_once(self):
+        mask_dir = self.root / "masks"
+        mask_dir.mkdir()
+        for name in ("a.png", "b.png", ".photo.png", ".second.mask.png"):
+            (mask_dir / name).touch()
+        shared = self.namespace["shared"]
+        inputs = ["a.jpg", ".photo.jpg", ".second.jpg", ".missing.jpg"]
+        shared.walk_files = lambda *_args, **_kwargs: [str(self.root / name) for name in inputs]
+        shared.listfiles = Mock(return_value=[str(mask_dir / "a.png"), str(mask_dir / "b.png")])
+        messages = []
+        generated = []
+
+        def read(path):
+            image = Image.new("RGB", (64, 64))
+            image.info["name"] = Path(path).name
+            return image
+
+        def generate(p):
+            generated.append((p.init_images[0].info["name"], p.image_mask.info["name"]))
+
+        self.namespace["print"] = messages.append
+        self.namespace["images"].read = read
+        self.namespace["process_images"] = generate
+        with patch.object(Path, "glob") as glob, patch.object(os, "listdir", wraps=os.listdir) as listdir:
+            self.process_batch(self.p, str(self.root), "", str(mask_dir), [])
+
+        shared.listfiles.assert_called_once_with(str(mask_dir))
+        glob.assert_not_called()
+        listdir.assert_called_once_with(str(mask_dir))
+        self.assertEqual(
+            generated,
+            [("a.jpg", "a.png"), (".photo.jpg", ".photo.png"), (".second.jpg", ".second.mask.png")],
+        )
+        self.assertEqual(
+            [message for message in messages if message.startswith("Warning:")],
+            [f"Warning: mask is not found for {self.root / '.missing.jpg'} in {mask_dir}. Skipping it."],
+        )
+
+    def test_mask_matching_follows_platform_case_rules(self):
+        matches = os.path.normcase("Scene") == os.path.normcase("SCENE")
+        self.assert_inpaint_batch(
+            ["Scene.png"],
+            ["SCENE.jpg", "other.png"],
+            [("Scene.png", "SCENE.jpg")] if matches else [],
+            missing=[] if matches else ["Scene.png"],
+        )
+
+    def test_single_mask_is_shared_by_all_inputs(self):
+        self.assert_inpaint_batch(
+            ["a.png", "b.jpg"], ["shared.png"], [("a.png", "shared.png"), ("b.jpg", "shared.png")]
+        )
+
+    def test_duplicate_stems_use_first_mask_in_listfiles_order(self):
+        self.assert_inpaint_batch(["a.png"], ["a.webp", "a.jpg"], [("a.png", "a.webp")])
 
     def test_success_restores_style_preference_before_generation(self):
         self.run_batch()

@@ -38,6 +38,16 @@ def process_batch(p, input, output_dir, inpaint_mask_dir, args, to_scale=False, 
         inpaint_masks = shared.listfiles(inpaint_mask_dir)
         is_inpaint_batch = bool(inpaint_masks)
 
+        if is_inpaint_batch and len(inpaint_masks) > 1:
+            inpaint_mask_index = {}
+            for mask_path in inpaint_masks:
+                # A mask like foo.bar.mask.png can match both foo and foo.bar.
+                name = os.path.basename(mask_path)
+                dot = name.find(".", 1)
+                while dot > 0:
+                    inpaint_mask_index.setdefault(os.path.normcase(name[:dot]), mask_path)
+                    dot = name.find(".", dot + 1)
+
         if is_inpaint_batch:
             print(f"\nInpaint batch is enabled. {len(inpaint_masks)} masks found.")
 
@@ -56,6 +66,7 @@ def process_batch(p, input, output_dir, inpaint_mask_dir, args, to_scale=False, 
     sd_model_checkpoint_override = get_closet_checkpoint_match(override_settings.get("sd_model_checkpoint", None))
     batch_results = None
     discard_further_results = False
+    dot_mask_index = None
     for i, image in enumerate(batch_images):
         state.job = f"{i+1} out of {len(batch_images)}"
         if state.skipped:
@@ -84,21 +95,32 @@ def process_batch(p, input, output_dir, inpaint_mask_dir, args, to_scale=False, 
 
         image_path = Path(image)
         if is_inpaint_batch:
-            # try to find corresponding mask for an image using simple filename matching
             if len(inpaint_masks) == 1:
                 mask_image_path = inpaint_masks[0]
             else:
-                # try to find corresponding mask for an image using simple filename matching
-                mask_image_dir = Path(inpaint_mask_dir)
-                masks_found = list(mask_image_dir.glob(f"{image_path.stem}.*"))
-
-                if len(masks_found) == 0:
-                    print(f"Warning: mask is not found for {image_path} in {mask_image_dir}. Skipping it.")
+                stem_key = os.path.normcase(image_path.stem)
+                mask_image_path = inpaint_mask_index.get(stem_key)
+                if mask_image_path is None and image_path.stem.startswith("."):
+                    if dot_mask_index is None:
+                        dot_mask_index = {}
+                        try:
+                            hidden_entries = sorted(os.listdir(inpaint_mask_dir))
+                        except OSError:
+                            hidden_entries = ()
+                        for entry_name in hidden_entries:
+                            if not entry_name.startswith("."):
+                                continue
+                            candidate = os.path.join(inpaint_mask_dir, entry_name)
+                            if not os.path.isfile(candidate):
+                                continue
+                            dot = entry_name.find(".", 1)
+                            while dot > 0:
+                                dot_mask_index.setdefault(os.path.normcase(entry_name[:dot]), candidate)
+                                dot = entry_name.find(".", dot + 1)
+                    mask_image_path = dot_mask_index.get(stem_key)
+                if mask_image_path is None:
+                    print(f"Warning: mask is not found for {image_path} in {inpaint_mask_dir}. Skipping it.")
                     continue
-
-                # it should contain only 1 matching mask
-                # otherwise user has many masks with the same name but different extensions
-                mask_image_path = masks_found[0]
 
             mask_image = images.read(mask_image_path)
             p.image_mask = mask_image
