@@ -128,6 +128,10 @@ def refresh_history(selected):
     return gr.update(choices=choices, value=selected if selected in {value for _, value in choices} else None)
 
 
+def refresh_history_if_open(opened, selected):
+    return refresh_history(selected) if opened else gr.skip()
+
+
 def select_history(identifier):
     if not identifier:
         return None, [], ""
@@ -358,10 +362,16 @@ def on_ui_tabs():
             outputs=[output],
             panels={"配置": [layout], "モデル導入": [preparation], "履歴": [history]},
         )
-        for button in (workspace.panels["履歴"].button, history_refresh):
-            button.click(
-                refresh_history, inputs=history_choice, outputs=history_choice, queue=False, api_visibility="private"
-            )
+        workspace.panels["履歴"].state.change(
+            refresh_history_if_open,
+            inputs=[workspace.panels["履歴"].state, history_choice],
+            outputs=history_choice,
+            queue=False,
+            api_visibility="private",
+        )
+        history_refresh.click(
+            refresh_history, inputs=history_choice, outputs=history_choice, queue=False, api_visibility="private"
+        )
         history_choice.change(
             select_history,
             inputs=history_choice,
