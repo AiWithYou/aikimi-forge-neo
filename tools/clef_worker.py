@@ -18,40 +18,49 @@ _RUNNER = None
 _KEY = None
 
 
-def process_run(directory, runner):
+def process_run(directory, runner, *, extra=None):
     from PIL import Image, ImageOps
 
     directory = Path(directory)
     request = json.loads((directory / "request.json").read_text(encoding="utf-8"))
     result = read_result(directory)
     start = time.perf_counter()
-    for item in result["items"]:
-        if item["status"] != "pending":
-            continue
-        if (directory / "cancel").exists():
-            item["status"] = "cancelled"
-        else:
-            try:
-                begin = time.perf_counter()
-                if item.get("kind") == "record":
-                    state = json.loads(Path(item["path"]).read_text(encoding="utf-8"))["state"]
-                    data = runner.decide({**request, "state": state})
-                elif item["path"]:
-                    with Image.open(item["path"]) as image:
-                        data = runner.decide(request, ImageOps.exif_transpose(image).convert("RGB"))
-                        item["source_size"] = list(image.size)
-                else:
-                    data = runner.decide(request)
-                item.update(data, status="done", seconds=time.perf_counter() - begin)
-                print(f"判定済み: {item['name']} ({item['seconds']:.2f}s)", flush=True)  # noqa: T201
-            except Exception as exc:
-                item.update(status="error", error=str(exc))
-                print(f"{item['name']}: {exc}", flush=True)  # noqa: T201
-        result["seconds"] = time.perf_counter() - start
-        entry = json.dumps({"item": item, "seconds": result["seconds"]}, ensure_ascii=False, allow_nan=False)
-        with (directory / "results.jsonl").open("a", encoding="utf-8", newline="\n") as journal:
+    journal = None
+    try:
+        for item in result["items"]:
+            if item["status"] != "pending":
+                continue
+            if (directory / "cancel").exists():
+                item["status"] = "cancelled"
+            else:
+                try:
+                    begin = time.perf_counter()
+                    if item.get("kind") == "record":
+                        state = json.loads(Path(item["path"]).read_text(encoding="utf-8"))["state"]
+                        data = runner.decide({**request, "state": state})
+                    elif item["path"]:
+                        with Image.open(item["path"]) as image:
+                            data = runner.decide(request, ImageOps.exif_transpose(image).convert("RGB"))
+                            item["source_size"] = list(image.size)
+                    else:
+                        data = runner.decide(request)
+                    item.update(data, status="done", seconds=time.perf_counter() - begin)
+                    print(f"判定済み: {item['name']} ({item['seconds']:.2f}s)", flush=True)  # noqa: T201
+                except Exception as exc:
+                    item.update(status="error", error=str(exc))
+                    print(f"{item['name']}: {exc}", flush=True)  # noqa: T201
+            result["seconds"] = time.perf_counter() - start
+            entry = json.dumps({"item": item, "seconds": result["seconds"]}, ensure_ascii=False, allow_nan=False)
+            if journal is None:
+                journal = (directory / "results.jsonl").open("a", encoding="utf-8", newline="\n")
             journal.write(entry + "\n")
+            journal.flush()
+    finally:
+        if journal is not None:
+            journal.close()
     result["status"] = "complete" if all(x["status"] == "done" for x in result["items"]) else "partial"
+    if extra:
+        result.update(extra)
     atomic_json(directory / "result.json", result)
     (directory / "results.csv").write_text(export_csv(result), encoding="utf-8-sig")
     return result
@@ -110,12 +119,13 @@ def resident_run(payload):
     else:
         atomic_json(directory / "loading.json", {"seconds": 0, "reused": True})
     atomic_json(directory / "progress.json", {"message": "判定しています。"})
-    result = process_run(directory, _RUNNER)
-    result["model"] = selected
-    result["quantized_cache"] = (
-        {"status": "ready", "path": str(_RUNNER.saved)} if _RUNNER.saved else {"status": "not-applicable"}
-    )
-    atomic_json(directory / "result.json", result)
+    extra = {
+        "model": selected,
+        "quantized_cache": (
+            {"status": "ready", "path": str(_RUNNER.saved)} if _RUNNER.saved else {"status": "not-applicable"}
+        ),
+    }
+    process_run(directory, _RUNNER, extra=extra)
 
 
 if __name__ == "__main__":

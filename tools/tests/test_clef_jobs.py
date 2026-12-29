@@ -21,6 +21,22 @@ def selected_model_fixture(monkeypatch):
     monkeypatch.setattr("modules_forge.clef.service.checkpoint_identity", lambda *args: MODEL_IDENTITY.copy())
 
 
+@pytest.fixture
+def journal_writers(monkeypatch):
+    """Keep streams alive so automatic cleanup cannot hide a missing close."""
+    writers = []
+    original_open = Path.open
+
+    def track_open(path, mode="r", *args, **kwargs):
+        stream = original_open(path, mode, *args, **kwargs)
+        if path.name == "results.jsonl" and "a" in mode:
+            writers.append(stream)
+        return stream
+
+    monkeypatch.setattr(Path, "open", track_open)
+    return writers
+
+
 def request():
     return {
         "profile": "flash-int8",
@@ -57,7 +73,8 @@ def test_corrupt_images_are_refused_before_start(tmp_path):
         snapshot_inputs([str(corrupt)], tmp_path / "run")
 
 
-def test_batch_stop_keeps_first_result_and_marks_remaining(tmp_path):
+def test_batch_stop_keeps_first_result_and_marks_remaining(tmp_path, journal_writers):
+    tmp_path = tmp_path.resolve()
     items = snapshot_inputs([image(tmp_path, "one.png"), image(tmp_path, "two.png")], tmp_path / "run")
     directory = tmp_path / "run"
     atomic_json(directory / "request.json", request())
@@ -70,14 +87,16 @@ def test_batch_stop_keeps_first_result_and_marks_remaining(tmp_path):
     result = process_run(directory, SimpleNamespace(decide=decide))
     assert result["status"] == "partial"
     assert [x["status"] for x in result["items"]] == ["done", "cancelled"]
+    assert len(journal_writers) == 1 and journal_writers[0].closed
     assert (directory / "results.csv").is_file()
 
 
-def test_batch_publishes_each_item_without_serializing_the_full_batch_again(tmp_path, monkeypatch):
+def test_batch_publishes_each_item_without_serializing_the_full_batch_again(tmp_path, monkeypatch, journal_writers):
     import modules_forge.clef.service as service
     import tools.clef_worker as worker
     from modules_forge.clef.collection import parse_records
 
+    tmp_path = tmp_path.resolve()
     directory = tmp_path / "run"
     count = 32
     items = snapshot_inputs(parse_records("\n".join(f"record {index}" for index in range(count)), "lines"), directory)
@@ -89,23 +108,85 @@ def test_batch_publishes_each_item_without_serializing_the_full_batch_again(tmp_
     original = worker.atomic_json
     calls = []
 
+    def check_progress():
+        visible = studio.status("run", "owner")["result"]
+        assert visible == read_result(directory)
+        assert sum(item["status"] == "done" for item in visible["items"]) == len(calls)
+
     def save(path, value):
+        assert all(writer.closed for writer in journal_writers)
+        check_progress()
         serialized_items.append(len(value.get("items", [])))
         return original(path, value)
 
     def decide(value):
-        visible = studio.status("run", "owner")["result"]
-        assert sum(item["status"] == "done" for item in visible["items"]) == len(calls)
+        if not calls:
+            assert not journal_writers
+        check_progress()
         calls.append(value["state"])
         return {"answers": {}, "usage": {"input_tokens": 2}}
 
     monkeypatch.setattr(worker, "atomic_json", save)
     result = process_run(directory, SimpleNamespace(decide=decide))
     assert result["status"] == "complete" and len(calls) == count
+    assert len(journal_writers) == 1
     assert sum(serialized_items) == count, "Only the final aggregate may serialize all items"
     assert len((directory / "results.jsonl").read_text(encoding="utf-8").splitlines()) == count
     assert json.loads((directory / "result.json").read_text(encoding="utf-8")) == result
     studio.jobs.clear()
+
+
+def test_resume_without_pending_items_does_not_open_or_create_a_journal(tmp_path, journal_writers):
+    directory = tmp_path.resolve() / "run"
+    item = {**snapshot_inputs([], directory)[0], "status": "done", "answers": {}}
+    initial = {"request": request(), "items": [item], "status": "complete"}
+    atomic_json(directory / "request.json", initial["request"])
+    atomic_json(directory / "result.json", initial)
+    runner = Mock()
+
+    assert process_run(directory, runner) == initial
+    runner.decide.assert_not_called()
+    assert not journal_writers
+    assert not (directory / "results.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    ("saved", "cache"),
+    [(Path("fixture-cache"), {"status": "ready", "path": "fixture-cache"}), (None, {"status": "not-applicable"})],
+)
+def test_resident_worker_publishes_one_complete_result_with_model_and_cache(tmp_path, monkeypatch, saved, cache):
+    import tools.clef_worker as worker
+
+    directory = tmp_path.resolve() / "run"
+    value = request()
+    item = snapshot_inputs([], directory)[0]
+    atomic_json(directory / "request.json", value)
+    atomic_json(directory / "result.json", {"request": value, "items": [item], "status": "running"})
+    decision = {"answers": {}, "usage": {"input_tokens": 2}}
+    runner = SimpleNamespace(saved=saved, decide=lambda _: decision)
+    monkeypatch.setattr(worker, "checkpoint_identity", lambda *args: MODEL_IDENTITY.copy())
+    monkeypatch.setattr(worker, "_KEY", (MODEL_IDENTITY["path"], MODEL_IDENTITY["sha256"], value["profile"]))
+    monkeypatch.setattr(worker, "_RUNNER", runner)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(perf_counter=lambda: 0.0))
+    published = []
+
+    def save(path, data):
+        atomic_json(path, data)
+        if path == directory / "result.json":
+            published.append(json.loads(path.read_text(encoding="utf-8")))
+
+    monkeypatch.setattr(worker, "atomic_json", save)
+    worker.resident_run({"root": str(directory.parent), "job_dir": str(directory)})
+    expected = {
+        "request": value,
+        "items": [{**item, **decision, "status": "done", "seconds": 0.0}],
+        "status": "complete",
+        "loading": {"seconds": 0, "reused": True},
+        "seconds": 0.0,
+        "model": MODEL_IDENTITY,
+        "quantized_cache": cache,
+    }
+    assert published == [expected]
 
 
 def test_partial_result_reader_ignores_an_unfinished_utf8_journal_tail(tmp_path):
@@ -274,7 +355,8 @@ def test_resume_recovers_journal_results_and_does_not_repeat_completed_inference
     studio.shutdown()
 
 
-def test_worker_failure_aggregates_previously_published_items_before_releasing_gpu(tmp_path):
+def test_worker_failure_aggregates_previously_published_items_before_releasing_gpu(tmp_path, journal_writers):
+    tmp_path = tmp_path.resolve()
     count = []
 
     def decide(*args):
@@ -298,6 +380,7 @@ def test_worker_failure_aggregates_previously_published_items_before_releasing_g
     assert result["status"] == "partial"
     assert [item["status"] for item in result["items"]] == ["done", "failed"]
     assert result["items"][0]["answers"]["text"]["noul"] == 0.8
+    assert len(journal_writers) == 1 and journal_writers[0].closed
     assert (studio.jobs[identifier].directory / "results.csv").is_file()
     lease.release.assert_called_once()
     studio.shutdown()
