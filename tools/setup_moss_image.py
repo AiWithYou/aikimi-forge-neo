@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from modules.aikimi_security.redaction import sanitized_subprocess_environment  # noqa: E402
+from modules_forge import local_assets  # noqa: E402
 from modules_forge.moss_image import core  # noqa: E402
 
 MANIFEST, MODEL_ROOT, RECEIPT = core.MANIFEST, core.MODEL_ROOT, core.RECEIPT
@@ -59,6 +60,42 @@ def verified(path, spec):
         return False
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest() == spec["sha256"]
+
+
+def _data_version(path, spec):
+    if path.suffix.lower() not in {".safetensors", ".json"} and path.name != "LICENSE":
+        return None
+    try:
+        if not path.is_file():
+            return None
+        version = local_assets.file_version(path)
+    except OSError:
+        return None
+    if not isinstance(version, (tuple, list)) or len(version) != 4:
+        return None
+    if all(type(part) is int for part in version) and version[0] == spec["size"]:
+        return list(version)
+    return None
+
+
+def _record_verified(path, spec, files, file_versions, *, previous=None):
+    name = spec["path"]
+    before = _data_version(path, spec)
+    if previous is not None and before is not None:
+        versions = previous.get("file_versions")
+        saved = versions.get(name) if isinstance(versions, dict) else None
+        entry = {"size": before[0], "mtime_ns": before[1], "sha256": spec["sha256"]}
+        if saved == before and all(type(part) is int for part in saved) and previous["files"][name] == entry:
+            files[name] = entry
+            file_versions[name] = before
+            return True
+    if not verified(path, spec):
+        return False
+    stat = path.stat()
+    files[name] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": spec["sha256"]}
+    if before is not None and before == _data_version(path, spec):
+        file_versions[name] = before
+    return True
 
 
 def runtime_command(arguments, *, cwd, environment, log):
@@ -243,11 +280,14 @@ def run(
         previous = json.loads(receipt.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         previous = {}
+    if not isinstance(previous, dict) or not isinstance(previous.get("files"), dict):
+        previous = {}
     receipt.unlink(missing_ok=True)
     files = {}
+    file_versions = {}
     try:
         for spec, path in targets:
-            if not verified(path, spec):
+            if not _record_verified(path, spec, files, file_versions):
                 # local_dir follows the Hub filename, which can differ from our managed path.
                 filename_parts = PurePosixPath(spec["filename"]).parts
                 local_dir = path.parents[len(filename_parts) - 1]
@@ -260,27 +300,21 @@ def run(
                         force_download=path.exists(),
                     )
                 )
-                if source != path or not verified(path, spec):
+                if source != path or not _record_verified(path, spec, files, file_versions):
                     raise MossImageSetupError(f"モデルファイルの検証に失敗しました: {spec['path']}")
-            stat = path.stat()
-            files[spec["path"]] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": spec["sha256"]}
-        # Keep receipts for other explicitly installed formats while rechecking their identity.
+        identity = {
+            "schema_version": 2,
+            "model_id": value["repo_id"],
+            "model_revision": value["revision"],
+            "manifest_sha256": hashlib.sha256(MANIFEST.read_bytes()).hexdigest(),
+        }
+        matching = previous if all(previous.get(key) == expected for key, expected in identity.items()) else None
+        # Only previously installed, unselected formats may reuse a matching receipt.
         for spec in [*value["files"], *value["assets"].values()]:
             if spec["path"] not in files and spec["path"] in previous.get("files", {}):
                 path = target_path(root, spec["path"])
-                if verified(path, spec):
-                    stat = path.stat()
-                    files[spec["path"]] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": spec["sha256"]}
-        atomic_json(
-            receipt,
-            {
-                "schema_version": 2,
-                "model_id": value["repo_id"],
-                "model_revision": value["revision"],
-                "manifest_sha256": hashlib.sha256(MANIFEST.read_bytes()).hexdigest(),
-                "files": files,
-            },
-        )
+                _record_verified(path, spec, files, file_versions, previous=matching)
+        atomic_json(receipt, {**identity, "files": files, "file_versions": file_versions})
     except (OSError, RuntimeError) as error:
         raise MossImageSetupError(
             "モデルを取得できませんでした。接続を確認してセットアップを再実行してください。"

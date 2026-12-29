@@ -1,13 +1,17 @@
-"""Pinned model installation verifies content before recording readiness."""
+"""Always verify selected files. Only unchanged data from other formats may reuse a receipt."""
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from modules_forge import local_assets
 from tools import setup_moss_image as setup
+
+OTHER = "other.safetensors"
 
 
 class MossImageSetupTests(unittest.TestCase):
@@ -40,6 +44,127 @@ class MossImageSetupTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(self.data if data is None else data)
         return path
+
+    def run_setup(self):
+        with patch.object(setup, "manifest", return_value=self.manifest):
+            setup.run(root=self.root, download=Mock(side_effect=AssertionError("unexpected download")))
+        return json.loads((self.root / setup.RECEIPT).read_text(encoding="utf-8"))
+
+    def install_formats(self, *names):
+        self.populate()
+        for name in names:
+            (self.root / name).write_bytes(self.data)
+            self.manifest["assets"][name] = {**self.spec, "path": name, "filename": name}
+        self.plan.return_value = [self.spec, *self.manifest["assets"].values()]
+        receipt = self.run_setup()
+        self.plan.return_value = [self.spec]
+        return receipt
+
+    def test_only_unchanged_unselected_data_skips_verification_across_runs(self):
+        names = (OTHER, "config.json", "LICENSE")
+        receipt = self.install_formats(*names)
+        versions = {name: list(local_assets.file_version(self.root / name)) for name in (self.spec["path"], *names)}
+        for name, version in versions.items():
+            self.assertEqual(
+                receipt["files"][name], {"size": version[0], "mtime_ns": version[1], "sha256": self.spec["sha256"]}
+            )
+        for _ in range(2):
+            with patch.object(setup, "verified", wraps=setup.verified) as verify:
+                self.assertEqual(self.run_setup(), receipt)
+                verify.assert_called_once_with(self.root / self.spec["path"], self.spec)
+        self.assertEqual(receipt["file_versions"], versions)
+
+    def test_old_or_mismatched_receipts_reverify_and_refresh_unselected_files(self):
+        receipt = self.install_formats(OTHER)
+        version = list(local_assets.file_version(self.root / OTHER))
+        entry = receipt["files"][OTHER]
+        legacy = {key: value for key, value in receipt.items() if key != "file_versions"}
+        cases = {
+            "legacy": legacy,
+            "schema": {**receipt, "schema_version": 1},
+            "model": {**receipt, "model_id": "another/model"},
+            "revision": {**receipt, "model_revision": "b" * 40},
+            "manifest": {**receipt, "manifest_sha256": "0" * 64},
+            "digest": {**receipt, "files": {OTHER: {**entry, "sha256": "0" * 64}}},
+            "timestamp": {**receipt, "files": {OTHER: {**entry, "mtime_ns": 0}}},
+            "extra field": {**receipt, "files": {OTHER: {**entry, "extra": 1}}},
+            "invalid map": {**receipt, "file_versions": None},
+            "short version": {**receipt, "file_versions": {OTHER: version[:3]}},
+            "float size": {**receipt, "file_versions": {OTHER: [float(version[0]), *version[1:]]}},
+            "inode": {**receipt, "file_versions": {OTHER: [*version[:3], version[3] + 1]}},
+        }
+        for case, previous in cases.items():
+            with self.subTest(case=case), patch.object(setup, "verified", wraps=setup.verified) as verify:
+                setup.atomic_json(self.root / setup.RECEIPT, previous)
+                refreshed = self.run_setup()
+                verify.assert_any_call(self.root / OTHER, self.manifest["assets"][OTHER])
+                self.assertEqual(refreshed, receipt)
+
+    def test_unselected_path_is_checked_before_reusing_a_matching_version(self):
+        receipt = self.install_formats(OTHER)
+        alias = f"../model/{OTHER}"
+        self.manifest["assets"][OTHER]["path"] = alias
+        for key in ("files", "file_versions"):
+            receipt[key][alias] = receipt[key].pop(OTHER)
+        setup.atomic_json(self.root / setup.RECEIPT, receipt)
+        with self.assertRaises(setup.MossImageSetupError):
+            self.run_setup()
+        self.assertFalse((self.root / setup.RECEIPT).exists())
+
+    def test_changed_or_missing_unselected_files_are_rechecked_and_invalid_entries_dropped(self):
+        for change in ("overwrite", "replace", "resize", "touch", "delete"):
+            with self.subTest(change=change):
+                self.install_formats(OTHER)
+                path = self.root / OTHER
+                stat = path.stat()
+                if change == "delete":
+                    path.unlink()
+                elif change == "touch":
+                    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+                else:
+                    target = path.with_suffix(".tmp") if change == "replace" else path
+                    target.write_bytes(b"short" if change == "resize" else b"x" * len(self.data))
+                    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    if change == "replace":
+                        target.replace(path)
+                with patch.object(setup, "verified", wraps=setup.verified) as verify:
+                    receipt = self.run_setup()
+                    verify.assert_any_call(path, self.manifest["assets"][OTHER])
+                self.assertEqual(OTHER in receipt["files"], change == "touch")
+                self.assertEqual(OTHER in receipt["file_versions"], change == "touch")
+
+    def test_scripts_and_templates_always_verify_even_with_matching_versions(self):
+        names = ("model.py", "chat_template.jinja")
+        receipt = self.install_formats(*names)
+        for name in names:
+            self.assertNotIn(name, receipt["file_versions"])
+            receipt["file_versions"][name] = list(local_assets.file_version(self.root / name))
+        setup.atomic_json(self.root / setup.RECEIPT, receipt)
+        with patch.object(setup, "verified", wraps=setup.verified) as verify:
+            refreshed = self.run_setup()
+            for name in names:
+                verify.assert_any_call(self.root / name, self.manifest["assets"][name])
+                self.assertNotIn(name, refreshed["file_versions"])
+
+    def test_unreliable_versions_force_verification_without_publishing_a_version(self):
+        receipt = self.install_formats(OTHER)
+        size, mtime, _, inode = local_assets.file_version(self.root / OTHER)
+        for version in (None, (size, mtime, None, inode), (size, mtime, 1), (size + 1, mtime, 1, inode)):
+            with (
+                self.subTest(version=version),
+                patch.object(local_assets, "file_version", return_value=version),
+                patch.object(setup, "verified", wraps=setup.verified) as verify,
+            ):
+                setup.atomic_json(self.root / setup.RECEIPT, {**receipt, "file_versions": {OTHER: version}})
+                refreshed = self.run_setup()
+                verify.assert_any_call(self.root / OTHER, self.manifest["assets"][OTHER])
+                self.assertEqual(refreshed["file_versions"], {})
+
+    def test_file_changed_during_verification_does_not_publish_a_version(self):
+        path = self.populate()
+        version = local_assets.file_version(path)
+        with patch.object(local_assets, "file_version", side_effect=[version, (*version[:3], version[3] + 1)]):
+            self.assertEqual(self.run_setup()["file_versions"], {})
 
     def test_dry_run_has_no_download_or_filesystem_side_effect(self):
         download = Mock()
@@ -80,6 +205,9 @@ class MossImageSetupTests(unittest.TestCase):
 
         with patch.object(setup, "manifest", return_value=self.manifest):
             self.assertTrue(setup.run(root=self.root, download=download)["ok"])
+        receipt = json.loads((self.root / setup.RECEIPT).read_text(encoding="utf-8"))
+        name = self.spec["path"]
+        self.assertEqual(receipt["file_versions"][name], list(local_assets.file_version(self.root / name)))
 
     def test_unsafe_manifest_path_rejected_before_downloading(self):
         self.manifest["files"][0]["path"] = "../outside.safetensors"
