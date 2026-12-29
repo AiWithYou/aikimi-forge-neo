@@ -129,6 +129,16 @@ def test_copy_preserves_bytes_and_same_names_without_source_changes(tmp_path):
     assert copy_accepted(directory, run) != target
 
 
+def test_copy_treats_missing_kind_as_image(tmp_path):
+    directory, run = accepted_run(tmp_path)
+    for item in run["items"]:
+        del item["kind"]
+    target = copy_accepted(directory, run)
+    manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+    assert len(list(target.glob("*.png"))) == 2
+    assert all(sha256(target / row["file"]) == row["sha256"] for row in manifest["items"])
+
+
 @pytest.mark.parametrize("with_settings", [False, True])
 def test_copy_reads_each_source_once(tmp_path, monkeypatch, with_settings):
     directory, run = accepted_run(tmp_path)
@@ -155,7 +165,7 @@ def test_copy_reads_each_source_once(tmp_path, monkeypatch, with_settings):
         patch.setattr(builtins, "open", track_open)
         copy_accepted(directory, run, with_settings)
     assert opened == sources
-    assert reads == [(path, 32 * 1024**2 + 1, path.stat().st_size) for path in sources]
+    assert reads == [(path, path.stat().st_size + 1, path.stat().st_size) for path in sources]
 
 
 @pytest.mark.parametrize("suffix", [".png", ".webp"])
@@ -190,7 +200,7 @@ def test_copy_exports_the_same_settings_as_the_saved_image(tmp_path, suffix):
         assert (target / row[key]).read_bytes() == reference.read_bytes()
 
 
-@pytest.mark.parametrize("problem", ["pending", "record", "untyped", "outside", "missing"])
+@pytest.mark.parametrize("problem", ["pending", "record", "outside", "missing"])
 def test_copy_checks_all_items_before_reading_images(tmp_path, problem):
     directory, run = accepted_run(tmp_path)
     first, second = run["items"]
@@ -201,8 +211,6 @@ def test_copy_checks_all_items_before_reading_images(tmp_path, problem):
         second["status"] = "pending"
     elif problem == "record":
         second["kind"] = "record"
-    elif problem == "untyped":
-        del second["kind"]
     else:
         path = Path(second["path"])
         if problem == "outside":

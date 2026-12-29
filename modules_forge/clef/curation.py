@@ -136,7 +136,7 @@ def copy_accepted(directory, run, with_settings=False):
     inputs_root = (directory / "inputs").resolve()
     sources = []
     for item in items:
-        if item.get("status") != "done" or item.get("kind") != "image":
+        if item.get("status") != "done" or item.get("kind", "image") != "image":
             raise ClefError("コピーできるのは判定済みの画像だけです。")
         source = Path(item["path"]).resolve()
         if not source.is_relative_to(inputs_root) or not source.is_file():
