@@ -320,6 +320,8 @@ def workbench(profile, outputs_root, checkpoint):
     completed_history = set()
     displayed_media = OrderedDict()
     displayed_media_lock = threading.Lock()
+    scanned_files_cache = OrderedDict()
+    scanned_files_lock = threading.Lock()
     initial = copy.deepcopy(TEMPLATES["人物イラストの仕分け"])
     schema = gr.State(initial)
     images = gr.State({"items": [], "root": "", "skipped": [], "bytes": 0})
@@ -1226,11 +1228,13 @@ def workbench(profile, outputs_root, checkpoint):
     @guarded
     def load_folder(path, recursive, values):
         base = scan_folder(path, recursive)
-        return (base, *collection_outputs(merge_images(base, scan_files(values))))
+        individual = scan_files(values, cache=scanned_files_cache, cache_lock=scanned_files_lock)
+        return (base, *collection_outputs(merge_images(base, individual)))
 
     @guarded
     def load_files(base, values):
-        return collection_outputs(merge_images(base, scan_files(values)))
+        individual = scan_files(values, cache=scanned_files_cache, cache_lock=scanned_files_lock)
+        return collection_outputs(merge_images(base, individual))
 
     scan.click(
         load_folder,

@@ -7,9 +7,12 @@ import io
 import json
 import os
 import re
+from contextlib import nullcontext
 from pathlib import Path
 
 from PIL import Image, ImageOps
+
+from modules.file_identity import cache_file_identity
 
 from .core import ClefError, canonical_hash
 
@@ -96,11 +99,42 @@ def scan_folder(value, recursive=False):
     return {"root": str(root), "items": items, "skipped": skipped, "bytes": sum(x["bytes"] for x in items)}
 
 
-def scan_files(paths):
+def _scan_file(path, cache, lock, max_cache):
+    if cache is None or max_cache <= 0:
+        return inspect_image(path)
+    try:
+        resolved = Path(path).resolve()
+        before = cache_file_identity(resolved)
+    except OSError:
+        return inspect_image(path)
+    if before[-1] is None:
+        return inspect_image(path)
+
+    with lock:
+        item = cache.get(before)
+        if item is not None:
+            cache.move_to_end(before)
+    if item is None:
+        item = inspect_image(path)
+        try:
+            after = cache_file_identity(resolved)
+        except OSError:
+            return item
+        if after == before and item["path"] == str(resolved):
+            with lock:
+                cache[before] = item
+                cache.move_to_end(before)
+                while len(cache) > max_cache:
+                    cache.popitem(last=False)
+    return {**item, "name": Path(path).name, "source_size": item["source_size"].copy()}
+
+
+def scan_files(paths, cache=None, cache_lock=None, max_cache=256):
+    lock = cache_lock if cache_lock is not None else nullcontext()
     items = []
     for index, path in enumerate(paths or []):
         try:
-            item = inspect_image(path)
+            item = _scan_file(path, cache, lock, max_cache)
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise ClefError(f"{Path(path).name}: {exc}") from exc
         item["id"] = str(index)
