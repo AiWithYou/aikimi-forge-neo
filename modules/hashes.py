@@ -48,17 +48,24 @@ def _hash_file_identity(filename):
 
 
 def sha256_from_cache(filename: os.PathLike, title: str, use_addnet_hash=False, prefetched_entry=...):
+    entry = prefetched_entry
+    if entry is ...:
+        entry = cache("hashes-addnet" if use_addnet_hash else "hashes").get(title)
+    if not entry or not entry.get("file_identity"):
+        # 欠損以外の stat エラーは呼び出し元に伝え、Windows の ChangeTime 取得を省く。
+        try:
+            os.stat(filename)
+        except FileNotFoundError:
+            return None
+        return None
+
     try:
         file_identity = _hash_file_identity(filename)
     except FileNotFoundError:
         return None
     if file_identity[-1] is None:
         return None
-
-    entry = prefetched_entry
-    if entry is ...:
-        entry = cache("hashes-addnet" if use_addnet_hash else "hashes").get(title)
-    if not entry or entry.get("file_identity") != file_identity:
+    if entry.get("file_identity") != file_identity:
         return None
 
     return entry.get("sha256")

@@ -561,6 +561,43 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         self.assertEqual(results, [hashlib.sha256(path.read_bytes()).hexdigest()[:10] for path in files])
         self.assertEqual(calculate.call_count, 2)
 
+    def test_hash_cache_misses_skip_file_identity(self):
+        self.caches["hashes"]["legacy"] = {"mtime": self.path.stat().st_mtime, "sha256": "legacy hash"}
+        for title, kwargs in (("prefetched", {"prefetched_entry": None}), ("missing", {}), ("legacy", {})):
+            with (
+                self.subTest(title=title),
+                patch.object(os, "stat", wraps=os.stat) as file_stat,
+                patch.object(self.hashes, "_hash_file_identity", wraps=self.hashes._hash_file_identity) as identity,
+                patch.object(local_assets, "file_version", wraps=local_assets.file_version) as version,
+            ):
+                self.assertIsNone(self.hashes.sha256_from_cache(self.path, title, **kwargs))
+                file_stat.assert_called_once_with(self.path)
+                identity.assert_not_called()
+                version.assert_not_called()
+
+    def test_hash_cache_miss_preserves_stat_errors(self):
+        for kwargs in ({}, {"prefetched_entry": None}):
+            with self.subTest(**kwargs):
+                self.assertIsNone(self.hashes.sha256_from_cache(self.root / "missing", "model", **kwargs))
+                for error in (PermissionError("denied"), OSError("unavailable")):
+                    with patch.object(os, "stat", side_effect=error), self.assertRaises(type(error)) as raised:
+                        self.hashes.sha256_from_cache(self.path, "model", **kwargs)
+                    self.assertIs(raised.exception, error)
+
+    def test_cold_hash_checks_identity_only_before_and_after_read(self):
+        stamp = self.hashes._hash_file_identity(self.path)
+        for addnet, name in ((False, "hashes"), (True, "hashes-addnet")):
+            with self.subTest(addnet=addnet):
+                expected = self.expected_hash(addnet)
+                with patch.object(self.hashes, "_hash_file_identity", wraps=self.hashes._hash_file_identity) as identity:
+                    self.assertEqual(self.hashes.sha256(self.path, "model", addnet), expected)
+                self.assertEqual(identity.call_count, 2)
+                self.assertEqual(
+                    self.caches[name]["model"],
+                    {"mtime": stamp[1] / 1_000_000_000, "file_identity": stamp, "sha256": expected},
+                )
+                self.assertEqual(self.hashes.sha256_from_cache(self.path, "model", addnet), expected)
+
     def test_same_size_and_mtime_inplace_write_rehashes_full_and_addnet(self):
         original = [self.hashes.sha256(self.path, "model", addnet) for addnet in (False, True)]
         self.mutate_in_place()
@@ -687,10 +724,11 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         def recover(*args):
             nonlocal calls
             calls += 1
-            return 0 if calls <= 3 else get_info(*args)
+            return 0 if calls == 1 else get_info(*args)
 
         with patch.object(ctypes.windll.kernel32, "GetFileInformationByHandleEx", side_effect=recover):
             self.assertEqual(self.hashes.sha256(self.path, "model"), self.expected_hash())
+        self.assertEqual(calls, 2)
         self.assertNotIn("model", self.caches["hashes"])
 
     @unittest.skipUnless(os.name == "nt", "requires native ChangeTime for restored modification times")
