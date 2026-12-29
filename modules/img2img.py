@@ -28,8 +28,16 @@ def process_batch(p, input, output_dir, inpaint_mask_dir, args, to_scale=False, 
     output_dir = output_dir.strip()
     processing.fix_seed(p)
 
+    p._batch_dir_files_cache = {}
+    p._batch_dir_stem_cache = {}
     if isinstance(input, str):
         batch_images = list(shared.walk_files(input, allowed_extensions=(".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".avif")))
+        if input and input == input.strip():
+            cache_key = (
+                os.path.normcase(os.path.abspath(input)),
+                bool(getattr(shared.opts, "list_hidden_files", False)),
+            )
+            p._batch_dir_files_cache[cache_key] = list(batch_images)
     else:
         batch_images = [os.path.abspath(x.name) for x in input]
 
