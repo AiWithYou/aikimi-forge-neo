@@ -1,4 +1,4 @@
-"""Anima UI callback regressions with real Gradio and no model imports."""
+"""Anima UI callbacks and generation-time LoRA selection without model imports."""
 
 from __future__ import annotations
 
@@ -37,15 +37,16 @@ def load_ui_module(runtime=Mock):
     modules = ModuleType("modules")
     modules.__path__ = []
     modules.scripts = SimpleNamespace(Script=object, AlwaysVisible=True)
+    anima3b = ModuleType("anima3b")
+    anima3b.__path__ = [str(ROOT / "extensions-builtin/anima-3-8b/anima3b")]
     stubs = {
         "modules": modules,
         "modules.scripts": modules.scripts,
         "modules.processing": SimpleNamespace(StableDiffusionProcessing=object),
         "modules.ui_components": SimpleNamespace(InputAccordion=accordion_for_ui_tests),
-        "anima3b": ModuleType("anima3b"),
+        "anima3b": anima3b,
         "anima3b.files": files,
         "anima3b.runtime": SimpleNamespace(Anima3BRuntime=runtime),
-        "anima3b.standard_lora": SimpleNamespace(NO_STANDARD_LORA="None", apply_standard_lora_selections=Mock()),
     }
     path = ROOT / "extensions-builtin/anima-3-8b/scripts/anima_3_8b.py"
     spec = importlib.util.spec_from_file_location("_anima_ui_refresh", path)
@@ -105,6 +106,71 @@ class AnimaRuntimeLifetimeTests(unittest.TestCase):
         self.assertEqual(self.created, [])
 
 
+class AnimaStandardLoraProcessTests(unittest.TestCase):
+    """Only active slots require a fresh LoRA catalog during generation."""
+
+    def setUp(self):
+        module, _ = load_ui_module()
+        self.script = module.Anima3BScript()
+        path = Path(self.enterContext(TemporaryDirectory())) / "style.safetensors"
+        path.touch()
+        self.scan = self.enterContext(patch.object(module, "standard_anima_loras", return_value={"Style A": str(path)}))
+
+    def process(self, *values, prompt="portrait"):
+        self.scan.reset_mock()
+        processing = SimpleNamespace(prompt=prompt, all_prompts=[prompt], extra_generation_params={})
+        self.script.process(processing, True, "adapter", 1.0, False, 1.0, False, *values)
+        return processing
+
+    def test_empty_and_zero_weight_slots_skip_discovery(self):
+        for values in (
+            (),
+            ("None", 1.0, "", 1.0, None, 1.0, "None", 1.0),
+            ("Style A", 0.0, "Style B", 0.0),
+            ("None", float("nan"), "", "invalid", None, 1.0, "Style A", 0.0),
+        ):
+            with self.subTest(values=values):
+                processing = self.process(*values)
+                self.scan.assert_not_called()
+                self.assertEqual(processing.prompt, "portrait")
+                self.assertEqual(processing.all_prompts, ["portrait"])
+                self.assertEqual(processing.extra_generation_params, {})
+
+    def test_invalid_strength_raises_before_discovery(self):
+        for values in (
+            ("Style A", float("nan")),
+            ("Style A", float("inf")),
+            ("Style A", float("-inf")),
+            ("Style A", 0.0, "Style A", float("nan")),
+        ):
+            with self.subTest(values=values):
+                with self.assertRaisesRegex(ValueError, "Standard Anima LoRA strength must be finite"):
+                    self.process(*values)
+                self.scan.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.process("Style A", "invalid")
+        self.scan.assert_not_called()
+
+    def test_first_nonzero_weight_for_a_name_is_applied_once(self):
+        for values, expected in (
+            (("Style A", 0.8), "Style A:0.8"),
+            (("Style A", 0.0, "Style A", 0.8), "Style A:0.8"),
+            (("Style A", 1.0, "Style A", float("nan")), "Style A:1"),
+            (("None", 1.0, "", 1.0, None, 1.0, "Style A", -0.5), "Style A:-0.5"),
+        ):
+            with self.subTest(values=values):
+                processing = self.process(*values)
+                self.scan.assert_called_once_with()
+                self.assertEqual(processing.prompt, f"portrait <lora:{expected}>")
+                self.assertEqual(processing.all_prompts, [processing.prompt])
+                self.assertEqual(processing.extra_generation_params, {"Anima 3.8B standard LoRA": expected})
+
+    def test_active_selection_still_rejects_prompt_overlap(self):
+        with self.assertRaisesRegex(ValueError, "プロンプト"):
+            self.process("Style A", 0.8, prompt="portrait <lora:Style A:0.7>")
+        self.scan.assert_called_once_with()
+
+
 class AnimaUIRefreshTests(unittest.TestCase):
     def setUp(self):
         self.module, self.catalog = load_ui_module()
@@ -126,6 +192,13 @@ class AnimaUIRefreshTests(unittest.TestCase):
         self.assertEqual([update["visible"] for update in updates[1::2]], [True, True, False, True])
         for update in updates[1::2]:
             self.assertNotIn("value", update)
+
+    def test_manual_refresh_discovers_new_loras_with_all_slots_empty(self):
+        self.catalog["loras"].append("New Style")
+        updates = self.refresh(["None"] * 4)
+        for update in updates[::2]:
+            self.assertIn("New Style", update["choices"])
+            self.assertEqual(update["value"], "None")
 
     def test_refresh_only_clears_missing_selections_and_reports_them(self):
         self.catalog["loras"] = ["Style B", "New Style"]
@@ -171,11 +244,6 @@ class AnimaUIRefreshTests(unittest.TestCase):
         self.assertEqual(params["Prompt"], "portrait <lora:Style A:0.7>")
 
     def test_png_prompt_tags_reproduce_without_previous_form_loras(self):
-        spec = importlib.util.spec_from_file_location(
-            "_anima_png_standard_lora", ROOT / "extensions-builtin/anima-3-8b/anima3b/standard_lora.py"
-        )
-        helper = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(helper)
         prompt = "portrait <lora:Style A:0.7>"
         params = {"Prompt": prompt, "Anima 3.8B standard LoRA": "Style A:0.7"}
         values = ["Style A", 0.7, "None", 1.0, "None", 1.0, "None", 1.0]
@@ -187,14 +255,9 @@ class AnimaUIRefreshTests(unittest.TestCase):
             for component, value in zip(self.controls[6:], values, strict=True)
         ]
         processing = SimpleNamespace(prompt=prompt, all_prompts=[prompt], extra_generation_params={})
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "style.safetensors"
-            path.touch()
-            with (
-                patch.object(self.module, "standard_anima_loras", return_value={"Style A": str(path)}),
-                patch.object(self.module, "apply_standard_lora_selections", helper.apply_standard_lora_selections),
-            ):
-                self.script.process(processing, True, "adapter", 1.0, False, 1.0, False, *values)
+        with patch.object(self.module, "standard_anima_loras") as scan:
+            self.script.process(processing, True, "adapter", 1.0, False, 1.0, False, *values)
+        scan.assert_not_called()
         self.assertEqual(processing.prompt, prompt)
         self.assertEqual(processing.all_prompts, [prompt])
         self.assertEqual(processing.extra_generation_params, {})
