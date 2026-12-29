@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import gradio as gr
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, PngImagePlugin
 
 from modules_forge.qwen_image21 import annotations, core, service
 from tools.tests.test_qwen_image21_service import (
@@ -25,7 +26,7 @@ class EditMaskTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="qwen-edit-mask-")
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         isolate_local_assets(self, self.root)
         self.original = self.root / "original.png"
         self.mask = self.root / "mask.png"
@@ -48,6 +49,121 @@ class EditMaskTests(unittest.TestCase):
         }
         fields.update(changes)
         return core.Request("Change the selected region.", **fields)
+
+    @contextmanager
+    def assert_single_decode(self):
+        decoded = []
+        load = PngImagePlugin.PngImageFile.load
+
+        def track_load(image):
+            # Pillow also calls load() on cached pixels after decoding the PNG tiles.
+            if image.tile:
+                decoded.append(Path(image.filename))
+            return load(image)
+
+        with (
+            patch.object(Image, "open", wraps=Image.open) as opened,
+            patch.object(PngImagePlugin.PngImageFile, "load", track_load),
+        ):
+            yield
+        paths = [self.original, self.mask]
+        self.assertCountEqual(decoded, paths)
+        # Each file is opened once for verify() and once for decoding.
+        self.assertCountEqual([Path(item.args[0]) for item in opened.call_args_list], paths * 2)
+
+    def test_validate_edit_mask_checks_each_path_once_and_returns_path_and_bounds(self):
+        original, mask = str(self.original), str(self.mask)
+        with patch.object(annotations, "validate_images", wraps=core.validate_images) as validate:
+            result = annotations.validate_edit_mask(original, mask, output_size=(256, 256))
+        self.assertEqual(result, (mask, (70, 60, 181, 171)))
+        self.assertEqual(validate.call_args_list, [call([original]), call([mask])])
+
+    def test_snapshot_decodes_mask_once_and_preserves_pixels_and_metadata(self):
+        with self.assert_single_decode():
+            info = annotations.snapshot_edit_mask([str(self.original)], 0, str(self.mask), 5, self.root)
+        destination = self.root / "edit-mask.png"
+        self.assertEqual(
+            info,
+            {
+                "reference_index": 1,
+                "original_path": str(self.original),
+                "mask_path": str(destination),
+                "feather": 5.0,
+                "bounds": [70, 60, 181, 171],
+                "size": [256, 256],
+            },
+        )
+        with Image.open(destination) as saved, Image.open(self.mask) as expected:
+            self.assertEqual((saved.mode, saved.size), ("L", expected.size))
+            self.assertEqual(saved.tobytes(), expected.tobytes())
+
+    def test_worker_decodes_once_and_preserves_oriented_rgba_with_feather(self):
+        original = Image.new("RGBA", (32, 48), (12, 34, 56, 72))
+        original.putpixel((0, 0), (98, 76, 54, 0))
+        coverage = Image.new("L", original.size)
+        ImageDraw.Draw(coverage).rectangle((5, 6, 24, 40), fill=255)
+        coverage.putpixel((9, 14), 0)
+        coverage.putpixel((13, 23), 128)
+        mask = Image.new("RGBA", original.size, "white")
+        mask.putalpha(coverage)
+        exif = Image.Exif()
+        exif[274] = 6
+        for image, path in ((original, self.original), (mask, self.mask)):
+            image.transpose(Image.Transpose.ROTATE_90).save(path, exif=exif)
+        info = {"original_path": str(self.original), "mask_path": str(self.mask), "feather": 3}
+        request = {"preserve_unmasked": True, "edit_mask": info}
+        generated = Image.new("RGBA", original.size, (220, 110, 22, 180))
+        with self.assert_single_decode():
+            result = annotations.save_preserved_output(request, generated, self.root)
+        with (
+            Image.open(result["preserved_output_path"]) as saved,
+            annotations.composite_preserving_outside(original, generated, coverage, 3) as expected,
+        ):
+            self.assertEqual((saved.mode, saved.size), ("RGBA", original.size))
+            self.assertEqual(saved.tobytes(), expected.tobytes())
+            self.assertEqual(saved.getpixel((0, 0)), (98, 76, 54, 0))
+            self.assertEqual(saved.getpixel((9, 14)), original.getpixel((9, 14)))
+            self.assertNotEqual(saved.getpixel((5, 6)), generated.getpixel((5, 6)))
+
+    def test_worker_revalidates_saved_mask_and_generated_size(self):
+        info = annotations.snapshot_edit_mask([str(self.original)], 0, str(self.mask), 0, self.root)
+        request = {"preserve_unmasked": True, "edit_mask": info}
+        cases = (
+            (
+                (256, 256),
+                0,
+                (256, 256),
+                "編集マスクが空です。変更する範囲を塗るか、白い編集領域のあるマスクを指定してください。",
+            ),
+            (
+                (128, 256),
+                255,
+                (256, 256),
+                "マスクと編集元のサイズが一致しません。同じ大きさのマスクを指定してください。",
+            ),
+            ((256, 256), 255, (256, 128), "マスク編集には編集元と同じ出力サイズ（256×256）を指定してください。"),
+        )
+        for mask_size, value, output_size, message in cases:
+            with self.subTest(message=message):
+                Image.new("L", mask_size, value).save(info["mask_path"])
+                with self.assertRaises(core.QwenImage21Error) as error:
+                    annotations.save_preserved_output(request, Image.new("RGBA", output_size), self.root)
+                self.assertEqual(str(error.exception), message)
+                self.assertFalse((self.root / "output-preserved.png").exists())
+                self.assertFalse((self.root / "output-preserved.png.part").exists())
+
+    def test_worker_releases_both_decoded_images_on_composite_error(self):
+        info = {"original_path": str(self.original), "mask_path": str(self.mask)}
+        request = {"preserve_unmasked": True, "edit_mask": info}
+        generated = Image.new("RGBA", (256, 256))
+        with patch.object(annotations, "composite_preserving_outside", side_effect=OSError) as composite:
+            with self.assertRaises(OSError):
+                annotations.save_preserved_output(request, generated, self.root)
+        original, _, mask, _ = composite.call_args.args
+        for image in (original, mask):
+            with self.assertRaises(ValueError):
+                image.getpixel((0, 0))
+        self.assertEqual(generated.getpixel((0, 0)), (0, 0, 0, 0))
 
     def test_mask_requires_exact_original_output_size_and_nonempty_coverage(self):
         self.assertEqual(self.request().resolved().edit_mask_path, str(self.mask))

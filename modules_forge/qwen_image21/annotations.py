@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps
@@ -192,8 +193,11 @@ def snapshot_annotation(
 
 
 def _mask(path: str) -> Image.Image:
+    return _mask_checked(validate_images([path])[0])
+
+
+def _mask_checked(checked: str) -> Image.Image:
     """White edits, black preserves; transparent upload pixels never edit."""
-    checked = validate_images([path])[0]
     with Image.open(checked) as source:
         source.load()
         oriented = ImageOps.exif_transpose(source)
@@ -203,11 +207,13 @@ def _mask(path: str) -> Image.Image:
         return mask
 
 
-def validate_edit_mask(reference_path: str, mask_path: str, *, output_size=None) -> tuple[str, tuple[int, ...]]:
-    """An explicit mask has the clean reference's exact oriented coordinates."""
+@contextmanager
+def _validated_edit_mask(reference_path: str, mask_path: str, *, output_size=None):
+    """Keep the validated pixels alive only for the current operation."""
     reference = validate_images([reference_path])[0]
     checked = validate_images([mask_path])[0]
-    with _rgba(reference) as original, _mask(checked) as mask:
+    # Pillow's image context manager does not release converted pixel buffers.
+    with closing(_rgba(reference)) as original, closing(_mask_checked(checked)) as mask:
         if mask.size != original.size:
             raise QwenImage21Error("マスクと編集元のサイズが一致しません。同じ大きさのマスクを指定してください。")
         if output_size is not None and original.size != tuple(output_size):
@@ -219,7 +225,13 @@ def validate_edit_mask(reference_path: str, mask_path: str, *, output_size=None)
             raise QwenImage21Error(
                 "編集マスクが空です。変更する範囲を塗るか、白い編集領域のあるマスクを指定してください。"
             )
-    return checked, bounds
+        yield checked, bounds, original, mask
+
+
+def validate_edit_mask(reference_path: str, mask_path: str, *, output_size=None) -> tuple[str, tuple[int, ...]]:
+    """An explicit mask has the clean reference's exact oriented coordinates."""
+    with _validated_edit_mask(reference_path, mask_path, output_size=output_size) as (checked, bounds, _, _):
+        return checked, bounds
 
 
 def validate_mask_feather(value) -> float:
@@ -239,12 +251,11 @@ def snapshot_edit_mask(paths: list[str], index: int, mask_path: str, feather: fl
         raise QwenImage21Error("マスクの編集元がありません。参照画像から選択し直してください。")
     directory = Path(jobdir)
     original = inside(directory, Path(paths[index]))
-    checked, bounds = validate_edit_mask(str(original), mask_path)
     destination = inside(directory, directory / "edit-mask.png")
     if destination in [Path(value).resolve() for value in paths]:
         raise QwenImage21Error("マスクと編集元の保存先が重複しています。")
     feather = validate_mask_feather(feather)
-    with _mask(checked) as mask:
+    with _validated_edit_mask(str(original), mask_path) as (_, bounds, _, mask):
         mask.save(destination, format="PNG")
         size = list(mask.size)
     return {
@@ -313,11 +324,10 @@ def save_preserved_output(request: dict, generated: Image.Image, jobdir: Path) -
         raise QwenImage21Error("範囲外固定用の編集元とマスクが保存されていません。")
     original_path = inside(directory, Path(info["original_path"]))
     mask_path = inside(directory, Path(info["mask_path"]))
-    validate_edit_mask(str(original_path), str(mask_path), output_size=generated.size)
     feather = validate_mask_feather(info.get("feather", 0))
     output = inside(directory, directory / "output-preserved.png")
     partial = inside(directory, directory / "output-preserved.png.part")
-    with _rgba(str(original_path)) as original, _mask(str(mask_path)) as mask:
+    with _validated_edit_mask(str(original_path), str(mask_path), output_size=generated.size) as (_, _, original, mask):
         with composite_preserving_outside(original, generated, mask, feather) as preserved:
             preserved.save(partial, format="PNG")
     os.replace(partial, output)
