@@ -8,6 +8,7 @@ import sys
 import unittest
 import weakref
 from contextlib import contextmanager
+from contextvars import Context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
@@ -54,6 +55,100 @@ def load_ui_module(runtime=Mock):
     with patch.dict(sys.modules, stubs):
         spec.loader.exec_module(module)
     return module, catalog
+
+
+def load_scripts_module():
+    """Load the real build scope without initializing Forge's model stack."""
+    spec = importlib.util.spec_from_file_location("modules.scripts", ROOT / "modules/scripts.py")
+    scripts = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"modules": Mock(), spec.name: scripts}):
+        spec.loader.exec_module(scripts)
+    return scripts
+
+
+class AnimaUIBuildTests(unittest.TestCase):
+    """Share only candidate names across one pair of generation tabs."""
+
+    def setUp(self):
+        self.module, self.catalog = load_ui_module()
+
+    def build(self, is_img2img):
+        with gr.Blocks(analytics_enabled=False) as demo:
+            self.addCleanup(demo.close)
+            controls = self.module.Anima3BScript().ui(is_img2img)
+        return demo, controls
+
+    def test_build_scope_is_isolated_and_restored_on_error(self):
+        scripts = load_scripts_module()
+        self.assertIsNone(scripts.get_ui_build_cache())
+        with scripts.ui_build_cache():
+            outer = scripts.get_ui_build_cache()
+            outer["example"] = ("first",)
+            self.assertIsNone(Context().run(scripts.get_ui_build_cache))
+            with self.assertRaisesRegex(RuntimeError, "failed build"), scripts.ui_build_cache():
+                self.assertEqual(scripts.get_ui_build_cache(), {})
+                raise RuntimeError("failed build")
+            self.assertIs(scripts.get_ui_build_cache(), outer)
+        self.assertIsNone(scripts.get_ui_build_cache())
+
+    def test_tabs_scan_once_and_give_each_dropdown_its_own_list(self):
+        cache = {}
+        self.module.scripts.get_ui_build_cache = lambda: cache
+        self.catalog["loras"] = ["style", "other/style", "local_style"]
+        with (
+            patch.object(self.module, "adapters", wraps=self.module.adapters) as adapters,
+            patch.object(self.module, "standard_anima_loras", wraps=self.module.standard_anima_loras) as loras,
+            patch.object(self.module, "gr", wraps=gr) as ui,
+        ):
+            self.build(False)
+            self.build(True)
+        adapters.assert_called_once_with()
+        loras.assert_called_once_with()
+        self.assertCountEqual(cache.values(), [tuple(self.catalog["adapters"]), tuple(self.catalog["loras"])])
+        choices = [call.kwargs["choices"] for call in ui.Dropdown.call_args_list]
+        lora_choices = ["None", *self.catalog["loras"]]
+        expected = [self.catalog["adapters"]] + [lora_choices] * 4
+        self.assertEqual(choices, expected * 2)
+        self.assertEqual(len({id(items) for items in choices}), len(choices))
+
+    def test_empty_results_are_shared_but_refresh_and_next_build_rescan(self):
+        scripts = load_scripts_module()
+        self.module.scripts = scripts
+        self.catalog.update(adapters=[], loras=[])
+        with scripts.ui_build_cache():
+            demo, _ = self.build(False)
+            self.catalog.update(adapters=["new.safetensors"], loras=["New Style"])
+            callbacks = {fn.fn.__name__: fn.fn for fn in demo.fns.values()}
+            self.assertEqual(callbacks["refresh_adapter_choices"]("")["choices"], self.catalog["adapters"])
+            updates = callbacks["refresh_standard_lora_slots"](*(["None"] * 4))
+            self.assertEqual(updates[0]["choices"], ["None", "New Style"])
+            _, img = self.build(True)
+            self.assertEqual(img[1].value, "Anima-3.8B-expanded_adapter.safetensors")
+            self.assertEqual(img[6].choices, [("None", "None")])
+        with scripts.ui_build_cache():
+            _, rebuilt = self.build(False)
+            self.assertEqual(rebuilt[1].value, "new.safetensors")
+            self.assertIn(("New Style", "New Style"), rebuilt[6].choices)
+
+    def test_generation_rechecks_a_lora_removed_after_ui_discovery(self):
+        self.module.scripts = load_scripts_module()
+        with self.module.scripts.ui_build_cache():
+            self.build(False)
+            script = self.module.Anima3BScript()
+            processing = SimpleNamespace(prompt="", all_prompts=[""], extra_generation_params={})
+            with patch.object(self.module, "standard_anima_loras", return_value={}) as scan:
+                with self.assertRaisesRegex(FileNotFoundError, "unavailable"):
+                    script.process(processing, True, "", 1.0, standard_lora="Style A", standard_lora_strength=1.0)
+                scan.assert_called_once_with({"Style A"})
+
+    def test_standalone_ui_rescans_with_or_without_cache_api(self):
+        for scripts in (self.module.scripts, load_scripts_module()):
+            self.module.scripts = scripts
+            for name in ("first", "second"):
+                self.catalog.update(adapters=[name], loras=[name])
+                _, controls = self.build(False)
+                self.assertEqual(controls[1].value, name)
+                self.assertIn((name, name), controls[6].choices)
 
 
 class AnimaRuntimeLifetimeTests(unittest.TestCase):
