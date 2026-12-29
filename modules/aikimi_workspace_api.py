@@ -3,7 +3,8 @@
 import hashlib
 import mimetypes
 import os
-from contextlib import contextmanager
+import re
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -37,6 +38,57 @@ def _checked():
 
 
 MAX_REQUEST_BYTES = 64 * 1024
+
+
+def _media_range(request: Request, etag: str, size: int) -> tuple[int, int] | None:
+    """Return [start, stop), an empty interval for 416, or None to ignore Range."""
+    ranges = request.headers.getlist("range")
+    if len(ranges) != 1 or request.headers.getlist("if-range") not in ([], [etag]):
+        return None
+    match = re.fullmatch(r"bytes=(?:([0-9]+)-([0-9]*)|-([0-9]+))", ranges[0].strip(" \t"), re.IGNORECASE | re.ASCII)
+    if not match:
+        return None
+
+    # Compare normalized decimals before clipping. Range numerals can exceed int()'s digit limit.
+    def offset(digits):
+        return int(digits) if len(digits) <= len(str(size)) else size
+
+    first, last, suffix = match.groups()
+    if suffix:
+        length = suffix.lstrip("0") or "0"
+        if not size and length != "0":
+            return None  # No last byte to describe in Content-Range.
+        return max(0, size - offset(length)), size
+    first = first.lstrip("0") or "0"
+    if not last:
+        return offset(first), size
+    last = last.lstrip("0") or "0"
+    if (len(first), first) > (len(last), last):
+        return None
+    return offset(first), min(size, offset(last) + 1)
+
+
+def _media_chunks(stream, remaining):
+    while remaining:
+        chunk = stream.read(min(remaining, 65536))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        yield chunk
+
+
+class _MediaResponse(StreamingResponse):
+    def __init__(self, stream, length, **kwargs):
+        self.stream = stream
+        super().__init__(_media_chunks(stream, length), background=BackgroundTask(stream.close), **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        except BaseException:
+            # Starlette skips the background task if reading or sending fails.
+            self.stream.close()
+            raise
 
 
 async def bounded_json_request(request: Request):
@@ -104,21 +156,46 @@ def register_workspace_routes(app):
         with _checked():
             return gallery.list_items(studio, media, query, favorites, order, offset, limit)
 
-    def preview(id: str):
-        with _checked():
+    def preview(id: str, request: Request):
+        with _checked(), ExitStack() as cleanup:
             path = gallery.media_path(id)
             stream = open_regular(path)
-            size = os.fstat(stream.fileno()).st_size
-            return StreamingResponse(
-                iter(lambda: stream.read(65536), b""),
+            cleanup.callback(stream.close)
+            info = os.fstat(stream.fileno())
+            size = info.st_size
+            identity = f"{info.st_mtime_ns}:{info.st_ctime_ns}:{size}:{info.st_ino}".encode()
+            etag = f'"{hashlib.sha256(identity).hexdigest()}"'
+            headers = {
+                "Accept-Ranges": "bytes",
+                "ETag": etag,
+                "Cache-Control": "private, max-age=60, must-revalidate",
+                "Vary": "Cookie, Authorization",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox",
+            }
+            for value in request.headers.getlist("if-none-match"):
+                if value.strip() == "*" or any(tag.strip().removeprefix("W/") == etag for tag in value.split(",")):
+                    return Response(status_code=304, headers=headers)
+
+            selected = _media_range(request, etag, size)
+            start, stop = selected or (0, size)
+            if selected is not None:
+                if start >= stop:
+                    headers["Content-Range"] = f"bytes */{size}"
+                    return Response(status_code=416, headers=headers)
+                stream.seek(start)
+                headers["Content-Range"] = f"bytes {start}-{stop - 1}/{size}"
+            length = stop - start
+            headers["Content-Length"] = str(length)
+            response = _MediaResponse(
+                stream,
+                length,
+                status_code=206 if selected is not None else 200,
                 media_type=mimetypes.guess_type(path.name)[0],
-                headers={
-                    "Content-Length": str(size),
-                    "X-Content-Type-Options": "nosniff",
-                    "Content-Security-Policy": "sandbox",
-                },
-                background=BackgroundTask(stream.close),
+                headers=headers,
             )
+            cleanup.pop_all()  # The streaming response now owns the open file.
+            return response
 
     def thumbnail(id: str, request: Request):
         with _checked():
