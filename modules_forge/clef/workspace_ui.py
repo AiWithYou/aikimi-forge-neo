@@ -30,7 +30,7 @@ from .core import (
 )
 from .curation import REVIEW_LABELS, copy_accepted, latest_export, matching_ids, read_review, set_decision
 from .filters import active_rules, apply_filter_event, filter_payload, filter_state
-from .local_source import checkpoint_choices, compatible_profiles, load_selection, save_selection
+from .local_source import checkpoint_choices, compatibility_scope, compatible_profiles, load_selection, save_selection
 from .service import STUDIO, execution_stopped
 from .ui import (
     COMPARISON_NOTE,
@@ -1282,17 +1282,19 @@ def metadata_tab(collection, outputs_root):
 
 
 def _checkpoint_updates(checkpoint, profile):
-    profiles = compatible_profiles(checkpoint) or list(PROFILES)
-    profile = profile if profile in profiles else profiles[0]
-    return (
-        gr.update(choices=checkpoint_choices(current=checkpoint), value=checkpoint),
-        gr.update(choices=[(PROFILES[key]["label"], key) for key in profiles], value=profile),
-    )
+    with compatibility_scope():
+        profiles = compatible_profiles(checkpoint) or list(PROFILES)
+        profile = profile if profile in profiles else profiles[0]
+        return (
+            gr.update(choices=checkpoint_choices(current=checkpoint), value=checkpoint),
+            gr.update(choices=[(PROFILES[key]["label"], key) for key in profiles], value=profile),
+        )
 
 
 def _load_checkpoints():
-    checkpoint, profile = load_selection()
-    return _checkpoint_updates(checkpoint, profile)
+    with compatibility_scope():
+        checkpoint, profile = load_selection()
+        return _checkpoint_updates(checkpoint, profile)
 
 
 def _select_checkpoint(checkpoint, profile):
@@ -1303,13 +1305,16 @@ def _select_checkpoint(checkpoint, profile):
 
 
 def build(outputs=OUTPUTS):
-    selected, execution = load_selection()
+    with compatibility_scope():
+        selected, execution = load_selection()
+        choices = checkpoint_choices(current=selected)
+        profiles = compatible_profiles(selected) or list(PROFILES)
     with gr.Column(elem_id="clef-studio") as studio:
         gr.Markdown("# Clef\n画像・文章・JSONデータを、共通の質問で判定します。")
         with gr.Row():
             checkpoint = configure_component(
                 gr.Dropdown(
-                    choices=checkpoint_choices(current=selected),
+                    choices=choices,
                     value=selected,
                     label="チェックポイント",
                     scale=5,
@@ -1317,7 +1322,6 @@ def build(outputs=OUTPUTS):
             )
             refresh_checkpoints = gr.Button("一覧を更新", scale=1)
         with gr.Row(elem_classes=["clef-toolbar"]):
-            profiles = compatible_profiles(selected) or list(PROFILES)
             profile = configure_component(
                 gr.Dropdown(
                     [(PROFILES[key]["label"], key) for key in profiles],

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 
 from modules_forge import local_assets
@@ -19,6 +21,7 @@ OFFICIAL_LABELS = {
     "clef-bf16": "公式 · Clef · BF16",
 }
 DEFAULT_CHECKPOINT = "official:flash-int8"
+_COMPATIBILITY: ContextVar[dict[tuple[str, str], list[str]] | None] = ContextVar("clef_compatibility", default=None)
 
 
 def checkpoint_manifest(root, profile, checkpoint="", *, verify_hashes=False, verify_code=True):
@@ -73,21 +76,53 @@ def checkpoint_manifest(root, profile, checkpoint="", *, verify_hashes=False, ve
         raise ClefError("対応する Clef モデル一式の manifest・構成を確認してください。") from exc
 
 
+@contextmanager
+def compatibility_scope():
+    """Share compatibility results across nested calls in one UI load or refresh."""
+    cache = _COMPATIBILITY.get()
+    token = _COMPATIBILITY.set(cache if cache is not None else {})
+    try:
+        yield
+    finally:
+        _COMPATIBILITY.reset(token)
+
+
 def compatible_profiles(checkpoint, root=RUNTIME):
-    if str(checkpoint).startswith("official:"):
-        selected = PROFILES.get(str(checkpoint).removeprefix("official:"), {})
+    checkpoint = str(checkpoint)
+    cache = _COMPATIBILITY.get()
+    if cache is None:
+        return _compatible_profiles(checkpoint, root)
+    resolved = checkpoint
+    if not checkpoint.startswith("official:"):
+        with suppress(OSError, ValueError):
+            resolved = str(local_assets.local_path(checkpoint, directory=True))
+    key = (str(Path(root).resolve()), resolved)
+    if key not in cache:
+        cache[key] = _compatible_profiles(checkpoint, root)
+    return list(cache[key])
+
+
+def _compatible_profiles(checkpoint, root):
+    if checkpoint.startswith("official:"):
+        selected = PROFILES.get(checkpoint.removeprefix("official:"), {})
         return [
             key
             for key, value in PROFILES.items()
             if all(value[field] == selected.get(field) for field in ("model", "precision"))
         ]
+    valid = {}
     found = []
-    for profile in PROFILES:
-        try:
-            checkpoint_manifest(root, profile, str(checkpoint), verify_code=False)
+    for profile, settings in PROFILES.items():
+        group = (settings["model"], settings["precision"])
+        if group not in valid:
+            try:
+                checkpoint_manifest(root, profile, checkpoint, verify_code=False)
+            except (ClefError, OSError, ValueError, KeyError, TypeError):
+                valid[group] = False
+            else:
+                valid[group] = True
+        if valid[group]:
             found.append(profile)
-        except (ClefError, OSError, ValueError, KeyError, TypeError):
-            pass
     return found
 
 
