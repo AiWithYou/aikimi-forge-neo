@@ -2,13 +2,134 @@
 
 import hashlib
 import io
+import os
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
+from contextvars import Context
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tools import setup_flux3_klein as setup
+
+
+class Flux3VerifiedAssetTests(unittest.TestCase):
+    """Only unchanged downloads may reuse their pinned SHA-256 during one setup."""
+
+    def setUp(self):
+        self.root = Path(os.path.realpath(self.enterContext(tempfile.TemporaryDirectory())))
+        specs = setup.core.model_specs({})
+        for spec in specs.values():
+            spec.update(size=4, sha256=hashlib.sha256(b"good").hexdigest())
+        self.spec = specs["text_encoder"]
+        self.target = self.root / self.spec["path"]
+
+        def fetch(local_dir, **kwargs):
+            source = local_dir / "download.bin"
+            source.write_bytes(b"good")
+            return source
+
+        self.enterContext(patch.object(setup.core, "model_specs", return_value=specs))
+        self.enterContext(patch.object(setup.core, "runtime_ready", return_value=True))
+        self.prepare = self.enterContext(patch.object(setup, "prepare_runtime"))
+        self.hub = self.enterContext(patch.object(setup, "_hub_download", side_effect=fetch))
+        self.file_hash = self.enterContext(patch.object(setup.core, "_file_hash", wraps=setup.core._file_hash))
+
+    def run_setup(self, **options):
+        return setup.run(root=self.root, report=lambda *_: None, **options)
+
+    def assert_setup_scope_released(self):
+        with patch.object(setup.core, "cache_file_identity") as identify:
+            self.assertTrue(setup.core.asset_ready(self.root, self.spec))
+            identify.assert_not_called()
+        self.file_hash.assert_called_once()
+
+    def test_full_setup_reuses_downloads_only_until_return(self):
+        with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+            self.assertTrue(self.run_setup(with_pup=True)["ok"])
+        self.assertEqual(self.hub.call_count, 5)
+        self.assertEqual(digest.call_count, 5)
+        self.file_hash.assert_not_called()
+        self.assert_setup_scope_released()
+
+    def test_components_only_reuses_both_downloads(self):
+        self.assertTrue(self.run_setup(components_only=True)["ok"])
+        self.assertEqual(self.hub.call_count, 2)
+        self.file_hash.assert_not_called()
+
+    def test_failed_setup_releases_verified_assets(self):
+        self.prepare.side_effect = RuntimeError("runtime failed")
+        with self.assertRaisesRegex(RuntimeError, "runtime failed"):
+            self.run_setup()
+        self.assert_setup_scope_released()
+
+    def test_existing_asset_is_checked_independently(self):
+        self.target.parent.mkdir()
+        self.target.write_bytes(b"good")
+        with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+            self.assertTrue(self.run_setup()["ok"])
+        self.assertEqual(self.hub.call_count, 2)
+        self.assertEqual(digest.call_count, 3)
+        self.assertEqual([Path(call.args[0]) for call in self.file_hash.call_args_list], [self.target] * 2)
+
+    def test_same_size_rewrite_with_restored_mtime_is_rehashed(self):
+        def overwrite(*args, **kwargs):
+            # An independent reader may have populated the ordinary hash cache.
+            self.assertTrue(Context().run(setup.core.asset_ready, self.root, self.spec))
+            self.file_hash.assert_called_once()
+            self.file_hash.reset_mock()
+            stat = self.target.stat()
+            time.sleep(0.02)  # Allow the filesystem ChangeTime clock to advance.
+            self.target.write_bytes(b"evil")
+            os.utime(self.target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertEqual(self.target.stat().st_mtime_ns, stat.st_mtime_ns)
+
+        self.prepare.side_effect = overwrite
+        self.assertFalse(self.run_setup(components_only=True)["ok"])
+        self.file_hash.assert_called_once()
+
+    def test_unreliable_download_or_move_is_not_remembered(self):
+        before = ("source", 1, 4, 2, 3, 4, 5)
+        moved = ("target", 1, 4, 6, 3, 4, 7)
+        unknown = (*before[:-1], None)
+        cases = {
+            "changed during read": (before, (*before[:-1], 6), moved),
+            "no source change time": (unknown, unknown, moved),
+            "no target change time": (before, before, (*moved[:-1], None)),
+            "before error": (OSError(), before, moved),
+            "after error": (before, OSError(), moved),
+            "target error": (before, before, OSError()),
+        }
+        for field, index in (("mtime", 1), ("size", 2), ("inode", 4), ("device", 5)):
+            cases[field] = (before, before, (*moved[:index], 99, *moved[index + 1 :]))
+        for name, identities in cases.items():
+            root = self.root / name
+            with (
+                self.subTest(name=name),
+                setup.core.verified_assets(),
+                patch.object(setup.core, "cache_file_identity", side_effect=[*identities, moved]),
+                patch.object(setup.core, "remember_verified_asset") as remember,
+            ):
+                self.file_hash.reset_mock()
+                setup.download_asset(root, self.spec)
+                remember.assert_not_called()
+                self.assertTrue(setup.core.asset_ready(root, self.spec))
+                self.file_hash.assert_called_once()
+
+    def test_readiness_requires_current_identity_and_expected_digest(self):
+        with setup.core.verified_assets():
+            setup.download_asset(self.root, self.spec)
+            self.assertFalse(setup.core.asset_ready(self.root, dict(self.spec, sha256="0" * 64)))
+            self.file_hash.assert_called_once()
+            for current in (OSError(), ("target", 1, 4, 6, 3, 4, None)):
+                with (
+                    self.subTest(current=current),
+                    patch.object(setup.core, "cache_file_identity", side_effect=[current]),
+                ):
+                    self.file_hash.reset_mock()
+                    self.assertTrue(setup.core.asset_ready(self.root, self.spec))
+                    self.file_hash.assert_called_once()
 
 
 class Flux3SetupTests(unittest.TestCase):
