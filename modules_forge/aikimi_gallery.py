@@ -387,22 +387,26 @@ class Gallery:
                     destination.rename(path)
                     raise
 
-    def _metadata(self, path, info, has_sidecar):
+    def _metadata(self, path, info, has_sidecar, shared_cache=None):
         fields = {}
         for name in (*_SHARED_SIDECARS, path.stem + ".json"):
+            if shared_cache is not None and name in shared_cache:
+                fields.update(shared_cache[name])
+                continue
             try:
                 if not has_sidecar(name):
                     continue
                 sidecar = path.parent / name
                 safe = managed_path(self.root, sidecar.relative_to(self.root).as_posix())
                 info_json = safe.stat()
-                fields.update(
-                    _sidecar_fields(
-                        safe, (info_json.st_mtime_ns, info_json.st_ctime_ns, info_json.st_size, info_json.st_ino)
-                    )
+                public = _sidecar_fields(
+                    safe, (info_json.st_mtime_ns, info_json.st_ctime_ns, info_json.st_size, info_json.st_ino)
                 )
             except (OSError, ValueError):
-                continue
+                public = {}
+            if shared_cache is not None and name in _SHARED_SIDECARS:
+                shared_cache[name] = public
+            fields.update(public)
         if path.suffix.lower() == ".png":
             try:
                 fields.update(_png_fields(path, info.st_size, info.st_mtime_ns))
@@ -417,6 +421,7 @@ class Gallery:
         remaining = MAX_SCAN_ENTRIES
         directories = ["output", "outputs"]
         while directories:
+            shared_cache = {}
             try:
                 parent = managed_path(self.root, directories.pop())
                 relative_parent = parent.relative_to(self.root)
@@ -424,6 +429,7 @@ class Gallery:
                     batch = deque(islice(entries, remaining + 1))
                 # Collect sibling names before searching any media, regardless of directory order.
                 has_sidecar = _sidecar_lookup(parent, batch, remaining)
+                has_sidecar.shared_cache = shared_cache
                 while batch:
                     if remaining == 0:
                         yield None
@@ -446,6 +452,9 @@ class Gallery:
                     yield relative, info, has_sidecar
             except (OSError, ValueError):
                 continue
+            finally:
+                # Page candidates keep the lookup alive, but need fresh validation.
+                shared_cache.clear()
 
     def list_items(self, studio="", media="", query="", favorites=False, order="newest", offset=0, limit=40):
         if (
@@ -480,7 +489,7 @@ class Gallery:
                 if (studio and studio != owner) or (media and media != kind) or (favorites and identifier not in starred):
                     continue
                 if keyword and keyword not in name.casefold():
-                    fields = self._metadata(self.root / relative, info, has_sidecar)
+                    fields = self._metadata(self.root / relative, info, has_sidecar, has_sidecar.shared_cache)
                     if keyword not in " ".join((name, *fields.values())).casefold():
                         continue
                 total += 1

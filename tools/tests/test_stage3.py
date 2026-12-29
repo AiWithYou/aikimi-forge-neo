@@ -63,6 +63,104 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((second_opens, second_reads), (0, 0))
         self.assertEqual(second, first)
 
+    def test_gallery_reuses_shared_sidecars_only_during_each_folder_search(self):
+        from collections import Counter
+
+        from modules_forge import aikimi_gallery as gallery
+
+        instance = gallery.Gallery(self.root)
+        expected = Counter()
+        for album in ("east", "west"):
+            folder = instance.root / "outputs" / album
+            folder.mkdir(parents=True)
+            for index in range(3):
+                (folder / f"{index}.wav").touch()
+            for name in gallery._SHARED_SIDECARS:
+                sidecar = folder / name
+                sidecar.write_text("{" if name == "result.json" else json.dumps({"prompt": f"coral {album}"}))
+                expected[sidecar] += 1
+
+        page = instance.list_items(query="coral", limit=4)
+        self.assertEqual(page["total"], 6)
+        for item in page["items"]:
+            path = instance.root / item["id"]
+            self.assertEqual(item["metadata"]["prompt"], f"coral {path.parent.name}")
+            expected.update(path.with_name(name) for name in gallery._SHARED_SIDECARS)
+
+        with (
+            mock.patch.object(gallery, "managed_path", wraps=gallery.managed_path) as validate,
+            mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as stats,
+            mock.patch.object(gallery, "_sidecar_fields", wraps=gallery._sidecar_fields) as fields,
+        ):
+            self.assertEqual(instance.list_items(query="coral", limit=4), page)
+        checked = (instance.root / call.args[1] for call in validate.call_args_list)
+        followed = (call.args[0] for call in stats.call_args_list if call.kwargs.get("follow_symlinks", True))
+        self.assertEqual(Counter(path for path in checked if path in expected), expected)
+        self.assertEqual(Counter(path for path in followed if path in expected), expected)
+        self.assertEqual(Counter(call.args[0] for call in fields.call_args_list), expected)
+
+        (instance.root / "outputs/east/result.json").write_text('{"prompt":"new reef"}')
+        (instance.root / "outputs/west/studio-result.json").write_text('{"prompt":"deep sea"}')
+        self.assertEqual(instance.list_items(query="new reef")["total"], 3)
+        self.assertEqual(instance.list_items(query="deep sea")["total"], 3)
+        self.assertEqual(instance.list_items(query="coral")["total"], 0)
+
+    def test_gallery_merges_shared_fields_into_independent_metadata(self):
+        from modules_forge.aikimi_gallery import Gallery
+
+        instance = Gallery(self.root)
+        folder = instance.root / "outputs"
+        folder.mkdir()
+        (folder / "project.json").write_text('{"prompt":"base","model":"sky token=hidden","text":"/opt/private"}')
+        (folder / "result.json").write_text('{"prompt":"shared","seed":1}')
+        (folder / "clip.json").write_text('{"prompt":"individual","seed":2}')
+        (folder / "clip.wav").touch()
+        (folder / "plain.wav").touch()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("parameters", "embedded\nSteps: 10, Seed: 3")
+        Image.new("RGB", (1, 1)).save(folder / "clip.png", pnginfo=metadata)
+        files = {path.name: (instance.root / path, info, lookup) for path, info, lookup in instance._scan()}
+        cache = {}
+        png = instance._metadata(*files["clip.png"], shared_cache=cache)
+        self.assertEqual((png["prompt"], png["seed"]), ("embedded", "3"))
+        png.clear()
+        clip = instance._metadata(*files["clip.wav"], shared_cache=cache)
+        self.assertEqual((clip["prompt"], clip["seed"]), ("individual", "2"))
+        clip["model"] = "changed"
+        plain = instance._metadata(*files["plain.wav"], shared_cache=cache)
+        self.assertEqual(plain, {"prompt": "shared", "seed": "1", "model": "sky token=<redacted>", "text": ""})
+        self.assertNotIn("clip.json", cache)
+
+    def test_gallery_revalidates_shared_sidecars_after_search(self):
+        from modules_forge.aikimi_gallery import Gallery
+
+        instance = Gallery(self.root)
+        folder = instance.root / "outputs"
+        folder.mkdir()
+        (folder / "clip.wav").touch()
+        project = folder / "project.json"
+        project.write_text('{"model":"old"}')
+        result = folder / "result.json"
+        result.write_text('{"prompt":"ocean"}')
+        replacement = instance.root / "new.json"
+        replacement.write_text('{"prompt":"river"}')
+        other = instance.root / "other"
+        other.mkdir()
+        scan = instance._scan
+
+        def replace_after_scan():
+            yield from scan()
+            target = project.rename(other / "linked.json")
+            try:
+                project.symlink_to(target)
+            except OSError:
+                self._link_directory(other, project)
+            replacement.replace(result)
+
+        with mock.patch.object(instance, "_scan", replace_after_scan):
+            (item,) = instance.list_items(query="ocean")["items"]
+        self.assertEqual(item["metadata"], {"prompt": "river"})
+
     def test_gallery_metadata_cache_bounds_and_copies(self):
         from modules_forge.aikimi_gallery import _MetadataCache
 
