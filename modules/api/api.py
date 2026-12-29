@@ -1,4 +1,5 @@
 import base64
+import copy
 import datetime
 import io
 import os
@@ -415,14 +416,21 @@ class Api:
         script_args = [None] * last_arg_index
         script_args[0] = 0
 
-        # get default values
-        with gr.Blocks():  # will throw errors calling ui function without this
-            for script in script_runner.scripts:
-                if script.ui(script.is_img2img):
-                    ui_default_values = []
-                    for elem in script.ui(script.is_img2img):
-                        ui_default_values.append(elem.value)
-                    script_args[script.args_from : script.args_to] = ui_default_values
+        # Reuse defaults recorded by ScriptRunner when it built the UI.
+        fallback_scripts = []
+        for script in script_runner.scripts:
+            api_info = getattr(script, "api_info", None)
+            if api_info is not None and len(api_info.args) == script.args_to - script.args_from:
+                script_args[script.args_from : script.args_to] = [copy.deepcopy(arg.value) for arg in api_info.args]
+            else:
+                fallback_scripts.append(script)
+
+        if fallback_scripts:
+            with gr.Blocks():
+                for script in fallback_scripts:
+                    controls = script.ui(script.is_img2img)
+                    if controls:
+                        script_args[script.args_from : script.args_to] = [elem.value for elem in controls]
         return script_args
 
     def init_script_args(self, request, default_script_args, selectable_scripts, selectable_idx, script_runner, *, input_script_args=None):
