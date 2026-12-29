@@ -100,6 +100,8 @@ class ForgeCanvas {
         this.temp_canvas = document.createElement("canvas");
         this.temp_draw_points = [];
         this.temp_draw_bg = null;
+        this.temp_draw_brush = null;
+        this.drawFrame = null;
 
         this.background_gradio_bind = new GradioTextAreaBind(this.uuid, "logical_image_background");
         this.foreground_gradio_bind = new GradioTextAreaBind(this.uuid, "logical_image_foreground");
@@ -209,14 +211,6 @@ class ForgeCanvas {
             scribbleIndicator.style.top = `${e.clientY - rect.top - indicatorSize / 2}px`;
         }
 
-        function endStroke() {
-            if (!self.drawing) return;
-            self.drawing = false;
-            drawingCanvas.style.cursor = "";
-            scribbleIndicator.style.display = "none";
-            self.saveState();
-        }
-
         const resizeObserver = new ResizeObserver(() => {
             self.adjustInitialPositionAndScale();
             self.drawImage();
@@ -233,7 +227,6 @@ class ForgeCanvas {
         });
 
         removeButton.addEventListener("click", () => {
-            self.resetImage();
             self.removeImage();
         });
 
@@ -305,18 +298,18 @@ class ForgeCanvas {
 
         drawingCanvas.addEventListener("pointerup", (e) => {
             if (drawingCanvas.hasPointerCapture(e.pointerId)) drawingCanvas.releasePointerCapture(e.pointerId);
-            endStroke();
+            self.endStroke();
         });
 
         drawingCanvas.addEventListener("pointercancel", (e) => {
             if (drawingCanvas.hasPointerCapture(e.pointerId)) drawingCanvas.releasePointerCapture(e.pointerId);
-            endStroke();
+            self.endStroke();
         });
 
         drawingCanvas.addEventListener("pointerout", (e) => {
             scribbleIndicator.style.display = "none";
             if (!drawingCanvas.hasPointerCapture(e.pointerId)) return;
-            endStroke();
+            self.endStroke();
         });
 
         container.addEventListener("pointerdown", (e) => {
@@ -524,13 +517,50 @@ class ForgeCanvas {
     }
 
     handleDraw(e) {
-        const canvas = this.drawingCanvas_;
-        const ctx = canvas.getContext("2d");
-        const rect = canvas.getBoundingClientRect();
+        const rect = this.drawingCanvas_.getBoundingClientRect();
         const x = (e.clientX - rect.left) / this.imgScale;
         const y = (e.clientY - rect.top) / this.imgScale;
 
         this.temp_draw_points.push([x, y]);
+        // Shift can be released between the last eraser point and the frame.
+        this.temp_draw_brush = {
+            alpha: this.scribbleAlpha,
+            color: this.scribbleColor,
+            softness: this.scribbleSoftness,
+            width: (this.scribbleWidth / (this.scribbleWidthConsistent ? this.imgScale : 1.0)) * 4,
+        };
+        if (this.drawFrame !== null) return;
+        if (typeof requestAnimationFrame !== "function" || typeof cancelAnimationFrame !== "function") {
+            this.drawStroke();
+            return;
+        }
+        this.drawFrame = requestAnimationFrame(() => {
+            this.drawFrame = null;
+            this.drawStroke();
+        });
+    }
+
+    endStroke(save = true) {
+        if (this.drawFrame !== null) {
+            cancelAnimationFrame(this.drawFrame);
+            this.drawFrame = null;
+            if (save) this.drawStroke();
+        }
+        if (this.drawing) {
+            this.drawing = false;
+            this.drawingCanvas_.style.cursor = "";
+            document.getElementById(`scribbleIndicator_${this.uuid}`).style.display = "none";
+            if (save) this.saveState();
+        }
+        this.temp_draw_bg = null;
+        this.temp_draw_points = [];
+        this.temp_draw_brush = null;
+    }
+
+    drawStroke() {
+        const canvas = this.drawingCanvas_;
+        const ctx = canvas.getContext("2d");
+        const { alpha, color, softness, width } = this.temp_draw_brush;
         ctx.putImageData(this.temp_draw_bg, 0, 0);
         ctx.beginPath();
         ctx.moveTo(this.temp_draw_points[0][0], this.temp_draw_points[0][1]);
@@ -541,9 +571,9 @@ class ForgeCanvas {
 
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
-        ctx.lineWidth = (this.scribbleWidth / (this.scribbleWidthConsistent ? this.imgScale : 1.0)) * 4;
+        ctx.lineWidth = width;
 
-        if (this.scribbleAlpha <= 0) {
+        if (alpha <= 0) {
             ctx.globalCompositeOperation = "destination-out";
             ctx.globalAlpha = 1.0;
             ctx.stroke();
@@ -558,17 +588,17 @@ class ForgeCanvas {
             return;
         }
 
-        ctx.strokeStyle = this.scribbleColor;
+        ctx.strokeStyle = color;
 
         canvas.style.opacity = 1.0;
-        let drawingAlpha = this.scribbleAlpha;
+        let drawingAlpha = alpha;
 
         if (this.scribbleAlphaFixed) {
-            canvas.style.opacity = this.scribbleAlpha / 100.0;
+            canvas.style.opacity = alpha / 100.0;
             drawingAlpha = 100.0;
         }
 
-        if (this.scribbleSoftness <= 0) {
+        if (softness <= 0) {
             ctx.save();
             ctx.globalCompositeOperation = "destination-out";
             ctx.globalAlpha = 1.0;
@@ -581,9 +611,9 @@ class ForgeCanvas {
             return;
         }
 
-        const innerWidth = ctx.lineWidth * (1 - this.scribbleSoftness / 96);
-        const outerWidth = ctx.lineWidth * (1 + this.scribbleSoftness / 96);
-        const steps = Math.round(5 + this.scribbleSoftness / 5);
+        const innerWidth = ctx.lineWidth * (1 - softness / 96);
+        const outerWidth = ctx.lineWidth * (1 + softness / 96);
+        const steps = Math.round(5 + softness / 5);
         const stepWidth = (outerWidth - innerWidth) / (steps - 1);
 
         ctx.globalAlpha = 1.0 - Math.pow(1.0 - Math.min(drawingAlpha / 100, 0.95), 1.0 / steps);
@@ -634,14 +664,14 @@ class ForgeCanvas {
             if (cachedFile && this.img !== base64) {
                 // A Qwen reference is a new editing source. Its Undo history
                 // must not bring marks from the previous source back.
-                this.history = [];
-                this.historyIndex = -1;
+                this.clearHistory();
                 canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
             }
             this.img = base64;
             this.orgWidth = image.width;
             this.orgHeight = image.height;
             if (canvas.width !== image.width || canvas.height !== image.height) {
+                if (this.drawing) this.endStroke(false);
                 canvas.width = image.width;
                 canvas.height = image.height;
             }
@@ -658,13 +688,14 @@ class ForgeCanvas {
             image.src = base64;
         } else {
             this.img = null;
+            this.clearHistory();
             const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
             canvas.width = 1;
             canvas.height = 1;
             this.adjustInitialPositionAndScale();
             this.drawImage();
-            this.saveState();
             this.updateUndoRedoButtons();
+            this.updateDrawingData();
         }
     }
 
@@ -673,6 +704,7 @@ class ForgeCanvas {
         const image = new Image();
         image.onload = () => {
             if (revision !== this.drawingLoadRevision) return;
+            this.endStroke(false);
             const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
             const ctx = canvas.getContext("2d");
             ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -682,6 +714,7 @@ class ForgeCanvas {
         if (base64) {
             image.src = base64;
         } else {
+            this.endStroke(false);
             const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
             const ctx = canvas.getContext("2d");
             ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -731,6 +764,7 @@ class ForgeCanvas {
     }
 
     resetImage() {
+        this.endStroke(false);
         const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
         const ctx = canvas.getContext("2d");
         ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -740,19 +774,19 @@ class ForgeCanvas {
     }
 
     removeImage() {
-        this.img = null;
         const image = document.getElementById(`image_${this.uuid}`);
-        const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
-        const ctx = canvas.getContext("2d");
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        image.src = "";
         image.style.width = "0";
         image.style.height = "0";
-        this.saveState();
         if (!this.no_upload) {
             document.getElementById(`uploadHint_${this.uuid}`).style.display = "inline-block";
         }
         this.loadImage(null);
+    }
+
+    clearHistory() {
+        this.endStroke(false);
+        this.history = [];
+        this.historyIndex = -1;
     }
 
     saveState() {
@@ -787,6 +821,7 @@ class ForgeCanvas {
     }
 
     restoreState() {
+        this.endStroke(false);
         const canvas = document.getElementById(`drawingCanvas_${this.uuid}`);
         const ctx = canvas.getContext("2d");
         const imageData = this.history[this.historyIndex];
