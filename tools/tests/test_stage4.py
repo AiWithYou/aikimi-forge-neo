@@ -99,16 +99,95 @@ class WorkspaceRegressionTests(unittest.TestCase):
         for path in (gallery.favorites_path, library.path):
             self.assertEqual(path.parent, self.root / "config_states/aikimi_workspace")
 
-    def test_h3_image_studio_filter(self):
-        from modules_forge.aikimi_gallery import Gallery
+    def _create_gallery_files(self, paths):
+        for path in paths:
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
 
-        for name in ("images", "p_h3_images", "official_h3_images"):
-            directory = self.root / "outputs/minimax_h3" / name
-            directory.mkdir(parents=True)
-            (directory / "image.png").touch()
+    def test_gallery_scan_budget_is_scoped_to_the_selected_studio(self):
+        from modules_forge import aikimi_gallery
+
+        self._create_gallery_files(f"outputs/moss-image/{index}.json" for index in range(13))
+        expected = {
+            "flux3": ["output/flux3-klein/job/output.png"],
+            "minimax_h3": ["output/minimax_h3/minimax_h3_clip.mp4"],
+            "minimax_h3_image": ["output/minimax_h3/images/image.png"],
+            "forge": ["outputs/file.png", "output/file.png", "output/custom/flux3-klein/output.png"],
+        }
+        for paths in expected.values():
+            self._create_gallery_files(paths)
+        gallery = aikimi_gallery.Gallery(self.root)
+        with patch.object(aikimi_gallery, "MAX_SCAN_ENTRIES", 12):
+            self.assertTrue(gallery.list_items()["truncated"])
+            self.assertTrue(gallery.list_items(studio="moss_image")["truncated"])
+            for studio, paths in expected.items():
+                with self.subTest(studio=studio):
+                    result = gallery.list_items(studio=studio)
+                    self.assertFalse(result["truncated"])
+                    self.assertCountEqual([item["id"] for item in result["items"]], paths)
+
+    def test_h3_image_studio_filter(self):
+        from modules_forge import aikimi_gallery
+
+        folders = (
+            "p-h3-image",
+            "minimax-h3-image",
+            "minimax_h3/images",
+            "minimax_h3/p_h3_images",
+            "minimax_h3/official_h3_images",
+        )
+        bases = ("output", "outputs")
+        images = [f"{base}/{folder}/image.png" for base in bases for folder in folders]
+        videos = [f"{base}/minimax_h3/minimax_h3_clip.mp4" for base in bases]
+        self._create_gallery_files(images + videos)
+        gallery = aikimi_gallery.Gallery(self.root)
+        for studio, paths in (("minimax_h3_image", images), ("minimax_h3", videos)):
+            with self.subTest(studio=studio):
+                with patch.object(aikimi_gallery.os, "scandir", wraps=aikimi_gallery.os.scandir) as scan:
+                    result = gallery.list_items(studio=studio)
+                self.assertCountEqual([item["id"] for item in result["items"]], paths)
+                scanned = [call.args[0] for call in scan.call_args_list]
+                self.assertCountEqual(scanned, [(self.root / path).parent for path in paths])
+
+    def test_gallery_rejects_linked_studio_scan_roots(self):
+        from modules_forge.aikimi_gallery import Gallery
+        from tools.tests.test_stage3 import WorkspaceTests
+
+        other = self.root / "other"
+        other.mkdir()
+        (other / "image.png").touch()
+        (self.root / "outputs/minimax_h3").mkdir()
+        for folder in ("outputs/p-h3-image", "outputs/minimax_h3/images"):
+            WorkspaceTests._link_directory(other, self.root / folder)
+        (self.root / "outputs/minimax-h3-image").touch()
+        self.assertEqual(Gallery(self.root).list_items(studio="minimax_h3_image")["total"], 0)
+
+    def test_gallery_studio_scan_matches_filtering_the_full_listing(self):
+        from modules_forge.aikimi_gallery import STUDIOS, Gallery
+
+        paths = (
+            "output/FLUX3-KLEIN/output.png",
+            "output/minimax_h3/IMAGES/image.png",
+            "output/moss-image/job/output.png",
+            "output/qwen-image-2.1/output-preserved.png",
+            "output/irodori/audio.wav",
+            "outputs/flux3-klein/output.png",
+            "outputs/minimax_h3/images/image.png",
+            "outputs/minimax_h3/imported_clip.mp4",
+            "outputs/ming-image/job/output.png",
+            "outputs/yue2/audio.flac",
+        )
+        self._create_gallery_files(paths)
         gallery = Gallery(self.root)
-        self.assertEqual(gallery.list_items(studio="minimax_h3_image")["total"], 3)
-        self.assertEqual(gallery.list_items(studio="minimax_h3")["total"], 0)
+        full = gallery.list_items()
+        self.assertFalse(full["truncated"])
+        for studio in sorted({"forge", *STUDIOS.values()}):
+            with self.subTest(studio=studio):
+                items = [item for item in full["items"] if item["studio"] == studio]
+                self.assertTrue(items)
+                expected = {"items": items, "total": len(items), "truncated": False}
+                self.assertEqual(gallery.list_items(studio=studio), expected)
 
     def test_studio_data_directory(self):
         from modules_forge import aikimi_gallery

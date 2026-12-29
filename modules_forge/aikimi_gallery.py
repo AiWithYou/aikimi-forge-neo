@@ -431,15 +431,27 @@ class Gallery:
             fields["prompt"] = fields.get("lyrics") or fields.get("text", "")
         return fields
 
-    def _scan(self):
+    def _scan(self, studio=""):
         # Count every directory entry, including ignored files and directories.
         remaining = MAX_SCAN_ENTRIES
         directories = ["output", "outputs"]
+        studio_roots = set()
+        if studio and studio != "forge":
+            folders = [folder for folder, owner in STUDIOS.items() if owner == studio]
+            if studio == "minimax_h3_image":
+                folders.extend(sorted(H3_IMAGE_OUTPUTS))
+            directories = [f"{base}/{folder}" for base in directories for folder in folders]
+            studio_roots.update(directories)
         while directories:
             shared_cache = {}
             try:
-                parent = managed_path(self.root, directories.pop())
+                directory = directories.pop()
+                parent = managed_path(self.root, directory)
                 relative_parent = parent.relative_to(self.root)
+                if directory in studio_roots:
+                    # A direct lookup on Windows can match a differently cased studio folder.
+                    if parent.resolve(strict=True).relative_to(self.root).parts[1:] != relative_parent.parts[1:]:
+                        continue
                 with os.scandir(parent) as entries:
                     batch = deque(islice(entries, remaining + 1))
                 # Collect sibling names before searching any media, regardless of directory order.
@@ -454,6 +466,14 @@ class Gallery:
                     relative = relative_parent / entry.name
                     try:
                         if entry.is_dir(follow_symlinks=False):
+                            if studio == "forge" and len(relative.parts) == 2 and entry.name in STUDIOS:
+                                continue
+                            if (
+                                studio == "minimax_h3"
+                                and len(relative.parts) == 3
+                                and "/".join(relative.parts[1:3]) in H3_IMAGE_OUTPUTS
+                            ):
+                                continue
                             directories.append(relative.as_posix())
                             continue
                         if not _is_gallery_result(relative):
@@ -491,7 +511,8 @@ class Gallery:
 
             def matches():
                 nonlocal total, truncated
-                for candidate in self._scan():
+                scan = self._scan(studio) if studio else self._scan()
+                for candidate in scan:
                     if candidate is None:
                         truncated = True
                         break
