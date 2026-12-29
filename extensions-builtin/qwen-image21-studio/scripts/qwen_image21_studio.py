@@ -268,26 +268,29 @@ def start(
 
 
 def poll(identifier, request: gr.Request, variant="preferred"):
+    """Keep the original ten updates for callers outside the generation timer."""
+    return poll_generation(identifier, request, variant)[:10]
+
+
+def poll_generation(identifier, request: gr.Request, variant="preferred", precision=None, names=None, rows=None):
     if not identifier:
-        return [gr.update()] * 10
+        return *[gr.update() for _ in range(10)], "", gr.update(), gr.update(), gr.update()
+    state = None
     done = False
+    output, files, usable = gr.update(), gr.update(), False
     try:
         state = STUDIO.status(identifier, owner(request))
         done = state["done"]
         text = f"{state['message']}  ·  経過 {state['elapsed']:.0f} 秒"
-        output, files, usable = gr.update(), gr.update(), False
         if done and state["state"] == "complete":
             path = result_path(identifier, request, variant)
-            output, usable = (
-                gr.update(
-                    value=str(path),
-                    label=(
-                        ("生成そのまま" if variant == "original" else "範囲外固定")
-                        if state.get("preserved_output_path")
-                        else "生成結果"
-                    ),
+            output = gr.update(
+                value=str(path),
+                label=(
+                    ("生成そのまま" if variant == "original" else "範囲外固定")
+                    if state.get("preserved_output_path")
+                    else "生成結果"
                 ),
-                True,
             )
             paths = [str(path)]
             if state.get("preserved_output_path"):
@@ -299,48 +302,43 @@ def poll(identifier, request: gr.Request, variant="preferred"):
             if control.is_file():
                 paths.append(str(control))
             files = gr.update(value=[*paths, str(path.with_name("result.json"))], visible=True)
-        elif done:
-            output = gr.update(label="生成結果")
-        return (
-            text,
-            gr.update(interactive=done),
-            gr.update(interactive=not done),
-            gr.update(active=not done),
-            output,
-            files,
-            gr.update(interactive=usable),
-            gr.update(interactive=usable),
-            gr.update(value="result") if usable else gr.update(),
-            gr.update(value=state.get("effective_prompt", "")) if usable else gr.update(),
-        )
+            usable = True
     except JobNotFound as exc:
-        return (
-            str(exc),
-            gr.update(interactive=True),
-            gr.update(interactive=False),
-            gr.update(active=False),
-            gr.update(label="生成結果"),
-            gr.update(),
-            gr.update(interactive=False),
-            gr.update(interactive=False),
-            gr.update(),
-            gr.update(),
-        )
+        state, done, text = None, True, str(exc)
     except Exception as exc:
-        if done:
-            return (
-                str(exc),
-                gr.update(interactive=True),
-                gr.update(interactive=False),
-                gr.update(active=False),
-                gr.update(label="生成結果"),
-                gr.update(),
-                gr.update(interactive=False),
-                gr.update(interactive=False),
-                gr.update(),
-                gr.update(),
-            )
-        return str(exc), *[gr.update() for _ in range(9)]
+        if not done:
+            return str(exc), *[gr.update() for _ in range(13)]
+        text = str(exc)
+
+    saved = gr.update()
+    if done:
+        section, gate, generate = _lora_updates(names, rows, running=False)
+        if not usable:
+            output = gr.update(label="生成結果")
+        if precision and state and state["state"] == "complete":
+            try:
+                saved = saved_status(RUNTIME, precision)
+            except Exception as exc:
+                # A cache inspection failure must not hide the image or keep the timer running.
+                saved = str(exc)
+    else:
+        section, gate, generate = gr.update(), gr.update(), gr.update(interactive=False)
+    return (
+        text,
+        generate,
+        gr.update(interactive=not done),
+        gr.update(active=not done),
+        output,
+        files,
+        gr.update(interactive=usable),
+        gr.update(interactive=usable),
+        gr.update(value="result") if usable else gr.update(),
+        gr.update(value=state.get("effective_prompt", "")) if usable else gr.update(),
+        _assistant_html(identifier, state),
+        section,
+        gate,
+        saved,
+    )
 
 
 def cancel(identifier, request: gr.Request):
@@ -466,25 +464,21 @@ def default_precision():
     return installed_precision(RUNTIME) or "base_q4_k_m"
 
 
-def refresh_saved_after_generation(identifier, precision, request: gr.Request):
-    try:
-        state = STUDIO.status(identifier, owner(request)) if identifier else {}
-        if state.get("done") and state.get("state") == "complete":
-            return saved_status(RUNTIME, precision)
-    except JobNotFound:
-        pass
-    return gr.update()
-
-
 def assistant_status(identifier, request: gr.Request):
-    """Expose only this browser's job state to the mascot, without prompts/paths."""
-    from modules.aikimi_security.redaction import safe_error_message
-
     if not identifier:
         return ""
     try:
         state = STUDIO.status(identifier, owner(request))
     except JobNotFound:
+        state = None
+    return _assistant_html(identifier, state)
+
+
+def _assistant_html(identifier, state):
+    """Expose only this browser's job state to the mascot, without prompts/paths."""
+    from modules.aikimi_security.redaction import safe_error_message
+
+    if state is None:
         return '<span data-state="idle"></span>'
     stage = state.get("stage", "loading") if not state["done"] else state["state"]
     label = safe_error_message(state.get("message", ""), limit=240)
@@ -863,6 +857,10 @@ def lora_readiness(names, rows, identifier, request: gr.Request):
             running = not STUDIO.status(identifier, owner(request)).get("done")
         except JobNotFound:
             pass
+    return _lora_updates(names, rows, running=running)
+
+
+def _lora_updates(names, rows, *, running):
     heading, message, valid = "LoRA · なし", "", True
     if names:
         heading = f"LoRA · {len(names)}件"
@@ -1657,22 +1655,32 @@ def on_ui_tabs():
             concurrency_id="qwen-image21-submit",
             trigger_mode="once",
             **PRIVATE,
-        )
-        job.change(assistant_status, inputs=job, outputs=assistant, **PRIVATE)
-        timer.tick(
-            poll,
-            inputs=[job, result_variant],
-            outputs=[status, generate, stop, timer, output, files, use, edit_result, workspace_view, effective_prompt],
-            **PRIVATE,
-        ).then(assistant_status, inputs=job, outputs=assistant, **PRIVATE).then(
+        ).then(
             lora_readiness,
             inputs=[style_loras, lora_strengths, job],
             outputs=[lora_section, lora_gate, generate],
             **PRIVATE,
-        ).then(
-            refresh_saved_after_generation,
-            inputs=[job, precision],
-            outputs=save_status,
+        )
+        job.change(assistant_status, inputs=job, outputs=assistant, **PRIVATE)
+        timer.tick(
+            poll_generation,
+            inputs=[job, result_variant, precision, style_loras, lora_strengths],
+            outputs=[
+                status,
+                generate,
+                stop,
+                timer,
+                output,
+                files,
+                use,
+                edit_result,
+                workspace_view,
+                effective_prompt,
+                assistant,
+                lora_section,
+                lora_gate,
+                save_status,
+            ],
             **PRIVATE,
         )
         stop.click(cancel, inputs=job, outputs=[status, stop], queue=False, **PRIVATE)

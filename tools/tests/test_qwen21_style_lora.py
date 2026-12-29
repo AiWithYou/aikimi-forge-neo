@@ -317,6 +317,89 @@ class StyleLoraTests(unittest.TestCase):
         self.assertEqual(enabled[0]["label"], "LoRA · 1件")
         self.assertEqual(enabled[1], "")
 
+    def test_running_ticks_share_one_status_and_skip_lora_headers(self):
+        from modules_forge.qwen_image21 import core, service
+        from tools.tests.test_qwen_image21_service import load_ui
+
+        ui = load_ui()
+        self.enterContext(patch.object(ui, "RUNTIME", self.root))
+        other = self.path.with_name("other.safetensors")
+        other.write_bytes(self.path.read_bytes())
+        names = [self.path.name, other.name]
+        rows = [[name, 1.0] for name in names]
+        job = service.Job("job", ":owner", self.root)
+        self.enterContext(patch.dict(ui.STUDIO._jobs, {job.identifier: job}))
+        core.atomic_json(self.root / "progress.json", {"stage": "sampling", "message": "生成中", "progress": 0.5})
+        tab = ui.on_ui_tabs()[0][0]
+        self.addCleanup(tab.close)
+        tick = next(
+            fn
+            for fn in tab.fns.values()
+            if any(event == "tick" for _, event in fn.targets) and fn.outputs[0].elem_id == "qwen21-status"
+        )
+        callbacks = [tick]
+        for fn in tab.fns.values():
+            if fn.trigger_after == callbacks[-1]._id:
+                callbacks.append(fn)
+        values = {
+            None: job.identifier,
+            "qwen21-result-variant": "preferred",
+            "qwen21-precision": "int8",
+            "qwen21-style-lora": names,
+            "qwen21-lora-strengths": rows,
+        }
+        request = ui.gr.Request(session_hash="owner")
+
+        async def run_ticks(count):
+            for _ in range(count):
+                for fn in callbacks:
+                    inputs = [values[component.elem_id] for component in fn.inputs]
+                    result = await tab.call_function(fn, inputs, requests=request)
+            return result["prediction"]
+
+        with (
+            patch.object(ui.STUDIO, "status", wraps=ui.STUDIO.status) as status,
+            patch.object(service, "read_json", wraps=service.read_json) as read,
+            patch.object(style_lora, "read_header", wraps=style_lora.read_header) as header,
+        ):
+            result = asyncio.run(run_ticks(60))
+            self.assertEqual((status.call_count, read.call_count, header.call_count), (60, 60, 0))
+            self.assertEqual(len(callbacks), 1)
+        self.assertFalse(result[1]["interactive"])
+        self.assertTrue(result[3]["active"])
+        self.assertIn('data-state="sampling" data-progress="0.5"', result[10])
+
+        # A changed file must block the next generation even if the current job finishes.
+        other.write_bytes(b"broken")
+        job.final = {"state": "cancelled", "message": "停止"}
+        job.done.set()
+        result = asyncio.run(run_ticks(1))
+        self.assertIn("要確認", result[11]["label"])
+        self.assertIn(other.name, result[12])
+        self.assertFalse(result[1]["interactive"])
+
+    def test_lora_readiness_runs_on_submit_selection_and_strength_change(self):
+        from tools.tests.test_qwen_image21_service import load_ui
+
+        ui = load_ui()
+        self.enterContext(patch.object(ui, "RUNTIME", self.root))
+        tab = ui.on_ui_tabs()[0][0]
+        self.addCleanup(tab.close)
+        events = set()
+        for fn in tab.fns.values():
+            if fn.fn is ui.lora_readiness:
+                source = tab.fns[fn.trigger_after] if fn.trigger_after is not None else fn
+                for component, event in source.targets:
+                    if component is not None:
+                        events.add((tab.blocks[component].elem_id, event))
+        self.assertIn(("qwen21-generate", "click"), events)
+        self.assertIn(("qwen21-style-lora", "change"), events)
+        self.assertIn(("qwen21-lora-strengths", "input"), events)
+        self.path.write_bytes(b"broken")
+        result = ui.lora_readiness([self.path.name], [[self.path.name, 0.5]], "", ui.gr.Request())
+        self.assertIn(self.path.name, result[1])
+        self.assertFalse(result[2]["interactive"])
+
     def test_ui_add_remove_preserves_strength_by_name_not_row(self):
         from tools.tests.test_qwen_image21_service import load_ui
 

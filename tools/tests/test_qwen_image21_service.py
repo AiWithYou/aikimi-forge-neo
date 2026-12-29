@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import sys
 import tempfile
@@ -359,6 +360,15 @@ class QwenServiceTests(unittest.TestCase):
         self.residency.release_resource(service.ENGINE)
         self.assertTrue(self.worker.closed.is_set())
         core.runtime_lock(self.runtime).close()
+
+    def test_resident_progress_follows_service_debug_level(self):
+        logger = logging.getLogger(service.__name__)
+        self.addCleanup(logger.setLevel, logger.level)
+        for level in (logging.INFO, logging.DEBUG):
+            logger.setLevel(level)
+            identifier = self.studio.start(self.request(), "owner")
+            self.assertEqual(self.wait_done(identifier)["state"], "complete")
+            self.assertIs(self.worker.payload.get("verbose_progress", False), level == logging.DEBUG)
 
     def test_generation_selection_is_saved_only_in_isolated_fixture(self):
         from modules_forge import local_assets
@@ -858,12 +868,20 @@ class QwenUiTests(unittest.TestCase):
             "message": "完了",
             "elapsed": 2.5,
             "effective_prompt": "Expanded scene",
+            "output_path": str(output),
         }
         with (
-            patch.object(self.ui.STUDIO, "status", return_value=state),
+            patch.object(self.ui.STUDIO, "status", return_value=state) as status,
             patch.object(self.ui.STUDIO, "artifact", return_value=output),
+            patch.object(self.ui, "saved_status", return_value="saved") as saved,
         ):
-            result = self.ui.poll("completed-job", request)
+            result = self.ui.poll_generation("completed-job", request, "preferred", "int8", [], [])
+        status.assert_called_once_with("completed-job", ":session")
+        saved.assert_called_once_with(self.ui.RUNTIME, "int8")
+        self.assertIn('data-result="qwen21-output"', result[10])
+        self.assertNotIn("Expanded scene", result[10])
+        self.assertNotIn("output.png", result[10])
+        self.assertEqual(result[13], "saved")
         self.assertEqual(result[4], {"__type__": "update", "value": str(output), "label": "生成結果"})
         self.assertEqual(
             result[5],
@@ -872,6 +890,43 @@ class QwenUiTests(unittest.TestCase):
         self.assertFalse(result[3]["active"])
         self.assertTrue(result[6]["interactive"])
         self.assertEqual(result[9]["value"], "Expanded scene")
+
+    def test_saved_model_check_failure_does_not_lose_a_completed_image(self):
+        state = {"done": True, "state": "complete", "message": "完了", "elapsed": 1}
+        with (
+            patch.object(self.ui.STUDIO, "status", return_value=state),
+            patch.object(self.ui.STUDIO, "artifact", return_value=Path("job/output.png")),
+            patch.object(self.ui, "saved_status", side_effect=OSError("確認失敗")),
+        ):
+            result = self.ui.poll_generation("job", gr.Request(session_hash="owner"), "preferred", "int8")
+        self.assertFalse(result[3]["active"])
+        self.assertTrue(result[5]["visible"])
+        self.assertIn("確認失敗", result[13])
+
+    def test_terminal_tick_stops_without_exposing_another_session_or_error_paths(self):
+        request = gr.Request(username="user", session_hash="browser")
+        for stage in ("failed", "cancelled", "missing"):
+            state = {"done": True, "state": stage, "message": "停止 <report> /tmp/private/worker.log", "elapsed": 1}
+            missing = service.JobNotFound("gone") if stage == "missing" else None
+            with (
+                self.subTest(stage=stage),
+                patch.object(self.ui.STUDIO, "status", return_value=state, side_effect=missing) as status,
+                patch.object(self.ui, "saved_status") as saved,
+            ):
+                result = self.ui.poll_generation("job", request, "preferred", "int8", [], [])
+                status.assert_called_once_with("job", "user:browser")
+                saved.assert_not_called()
+                self.assertTrue(result[1]["interactive"])
+                self.assertFalse(result[2]["interactive"])
+                self.assertFalse(result[3]["active"])
+                if missing:
+                    self.assertEqual(result[0], "gone")
+                    self.assertEqual(result[10], '<span data-state="idle"></span>')
+                else:
+                    self.assertIn(state["message"], result[0])
+                    self.assertIn(f'data-state="{stage}"', result[10])
+                    self.assertIn("&lt;report&gt;", result[10])
+                    self.assertNotIn("worker.log", result[10])
 
     def test_new_generation_hides_downloads_without_unmounting(self):
         request = SimpleNamespace(session_hash="session", username=None)
