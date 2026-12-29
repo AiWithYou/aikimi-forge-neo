@@ -54,7 +54,7 @@ class CheckpointInfo:
     def cache_key(filename):
         return "checkpoint/" + os.path.normcase(os.path.abspath(filename))
 
-    def __init__(self, filename):
+    def __init__(self, filename, *, prefetched_metadata=..., prefetched_sha256_entry=...):
         self.filename = filename
         abspath: str = os.path.abspath(filename)
         abs_ckpt_dirs: list[str] = [os.path.abspath(_dir) for _dir in (*cmd_opts.ckpt_dirs, model_path)]
@@ -83,7 +83,9 @@ class CheckpointInfo:
         self.metadata = {}
         if self.is_safetensors:
             try:
-                self.metadata = cache.cached_data_for_file("safetensors-metadata", cache_key, filename, read_metadata)
+                self.metadata = cache.cached_data_for_file(
+                    "safetensors-metadata", cache_key, filename, read_metadata, prefetched_metadata
+                )
             except Exception as e:
                 errors.display(e, f"reading metadata for {filename}")
 
@@ -92,7 +94,7 @@ class CheckpointInfo:
         self.model_name = os.path.splitext(name.replace("/", "_").replace("\\", "_"))[0]
         self.hash = model_hash(filename)
 
-        self.sha256 = hashes.sha256_from_cache(self.filename, cache_key)
+        self.sha256 = hashes.sha256_from_cache(self.filename, cache_key, False, prefetched_sha256_entry)
         self.shorthash = self.sha256[0:10] if self.sha256 else None
 
         self.title = name if self.shorthash is None else f"{name} [{self.shorthash}]"
@@ -165,8 +167,24 @@ def list_models():
     model_list.update(path for path in library().get("forge_checkpoint", []) if os.path.isfile(path))
     model_list.update(path for path in selection("forge").get("checkpoints", {}).values() if os.path.isfile(path))
 
-    for filename in sorted(model_list, key=shared.natural_sort_key):
-        checkpoint_info = CheckpointInfo(filename)
+    if not model_list:
+        return
+
+    keys = {filename: CheckpointInfo.cache_key(filename) for filename in sorted(model_list, key=shared.natural_sort_key)}
+    metadata_keys = [key for filename, key in keys.items() if os.path.splitext(filename)[1].lower() == ".safetensors"]
+    try:
+        metadata = cache.cache("safetensors-metadata").get_many(metadata_keys) if metadata_keys else {}
+    except Exception:
+        # Preserve per-file error handling if a metadata record cannot be decoded.
+        metadata = None
+    sha256_entries = cache.cache("hashes").get_many(keys.values())
+
+    for filename, key in keys.items():
+        checkpoint_info = CheckpointInfo(
+            filename,
+            prefetched_metadata=metadata.get(key) if metadata is not None else ...,
+            prefetched_sha256_entry=sha256_entries.get(key),
+        )
         checkpoint_info.register()
 
 

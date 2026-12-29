@@ -47,8 +47,7 @@ def _hash_file_identity(filename):
     return cache_file_identity(filename)
 
 
-def sha256_from_cache(filename: os.PathLike, title: str, use_addnet_hash=False):
-    hashes = cache("hashes-addnet") if use_addnet_hash else cache("hashes")
+def sha256_from_cache(filename: os.PathLike, title: str, use_addnet_hash=False, prefetched_entry=...):
     try:
         file_identity = _hash_file_identity(filename)
     except FileNotFoundError:
@@ -56,8 +55,9 @@ def sha256_from_cache(filename: os.PathLike, title: str, use_addnet_hash=False):
     if file_identity[-1] is None:
         return None
 
-    # One database read; legacy entries are refreshed rather than trusted.
-    entry = hashes.get(title)
+    entry = prefetched_entry
+    if entry is ...:
+        entry = cache("hashes-addnet" if use_addnet_hash else "hashes").get(title)
     if not entry or entry.get("file_identity") != file_identity:
         return None
 
