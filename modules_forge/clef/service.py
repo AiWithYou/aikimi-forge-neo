@@ -25,6 +25,7 @@ from .core import (
     ROOT,
     RUNTIME,
     ClefError,
+    RunningResultReader,
     atomic_json,
     canonical_hash,
     export_csv,
@@ -144,6 +145,13 @@ class Job:
     state: dict = field(default_factory=lambda: {"status": "running", "message": "モデルを読み込み中"})
     thread: threading.Thread | None = None
     lease_held: bool = True
+    result_lock: threading.Lock = field(default_factory=threading.Lock)
+    reader: RunningResultReader = field(default_factory=RunningResultReader)
+
+    def finish(self):
+        with self.result_lock:
+            self.reader.reset()
+            self.done.set()
 
 
 class Studio:
@@ -280,7 +288,7 @@ class Studio:
                         lease.release()
                         job.lease_held = False
                     finally:
-                        job.done.set()
+                        job.finish()
             else:
                 lease.release()
             raise
@@ -410,7 +418,7 @@ class Studio:
             try:
                 atomic_json(job.directory / "status.json", job.state)
             finally:
-                job.done.set()
+                job.finish()
 
     def _close_worker(self):
         with self.guard:
@@ -426,8 +434,9 @@ class Studio:
 
     def status(self, identifier, owner):
         job = self._job(identifier, owner)
-        done = job.done.is_set()
-        result = read_result(job.directory)
+        with job.result_lock:
+            done = job.done.is_set()
+            result = read_result(job.directory) if done else job.reader.read(job.directory)
         state = dict(job.state)
         if not done:
             try:
