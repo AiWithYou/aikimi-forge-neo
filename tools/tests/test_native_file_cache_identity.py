@@ -12,7 +12,7 @@ import stat
 import struct
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -30,7 +30,7 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="file-version-日本語-")
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.path = self.root / "adapter.safetensors"
         header = {
             "__metadata__": {"ss_output_name": "old-alias"},
@@ -43,10 +43,11 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
             "modules/hashes.py", SimpleNamespace(cmd_opts=SimpleNamespace(no_hashing=False)), self.caches
         )
         self.metadata = MetadataCache(self.root / "metadata")
+        self.dump_cache = Mock()
         self.cached = load_definitions(
             "modules/cache.py",
             {"cached_data_for_file"},
-            {"os": os, "cache": lambda _: self.metadata, "dump_cache": lambda: None},
+            {"os": os, "cache": lambda _: self.metadata, "dump_cache": self.dump_cache},
         )["cached_data_for_file"]
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(local_assets, "LIBRARY", self.root / "assets/library.json"))
@@ -94,7 +95,29 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
             self.assertEqual(self.metadata.get_many(iter(keys)), {keys[0]: value, keys[-1]: False})
             self.assertEqual(connect.call_count, 3)
 
-    def listing(self, count):
+    def test_set_many_chunks_and_restores_encoded_entries(self):
+        for count, connections in ((0, 0), (1, 1), (500, 1), (501, 2)):
+            with self.subTest(count=count):
+                entries = {("model", i): {("alias", count): [("日本語", None), False]} for i in range(count)}
+                with patch.object(self.metadata, "_connect", wraps=self.metadata._connect) as connect:
+                    self.metadata.set_many(entries)
+                self.assertEqual(connect.call_count, connections)
+                self.assertEqual(MetadataCache(self.root / "metadata").get_many(entries), entries)
+
+    def test_set_many_keeps_last_duplicate_across_chunks(self):
+        self.metadata.set_many((i % 500, i) for i in range(501))
+        self.assertEqual(len(self.metadata), 500)
+        self.assertEqual(self.metadata[0], 500)
+
+    def test_set_many_encodes_all_entries_before_connecting(self):
+        items = [(i, i) for i in range(500)]
+        for invalid in ((object(), 0), ("bad", object())):
+            with self.subTest(invalid=invalid), patch.object(self.metadata, "_connect") as connect:
+                with self.assertRaises(TypeError):
+                    self.metadata.set_many([*items, invalid])
+                connect.assert_not_called()
+
+    def listing(self, count, *, cached=True):
         from modules.file_identity import cache_file_identity
 
         self.caches["safetensors-metadata"] = self.metadata
@@ -111,6 +134,7 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
                 "shared": SimpleNamespace(natural_sort_key=str.lower),
                 "cache": SimpleNamespace(cache=self.caches.__getitem__, cached_data_for_file=self.cached),
                 "read_metadata_from_safetensors": self.read_metadata,
+                "errors": Mock(),
                 "hashes": self.hashes,
                 "checkpoints_list": {},
                 "checkpoint_aliases": {},
@@ -123,14 +147,20 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
             path = self.root / f"{i}.safetensors"
             path.write_bytes(self.path.read_bytes().replace(b"old-alias", f"model-{i:03}".encode()))
             files.append(str(path))
-            key = ns["CheckpointInfo"].cache_key(path)
-            identity = cache_file_identity(str(path))
             metadata = self.read_metadata(path)
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            self.metadata[key] = {"file_identity": identity, "value": metadata}
-            self.caches["hashes"][key] = {"file_identity": identity, "sha256": digest}
+            digest = None
+            if cached:
+                key = ns["CheckpointInfo"].cache_key(path)
+                identity = cache_file_identity(str(path))
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.metadata[key] = {"file_identity": identity, "value": metadata}
+                self.caches["hashes"][key] = {"file_identity": identity, "sha256": digest}
             expected[str(path)] = (metadata, digest)
         return ns, expected
+
+    def assert_listing(self, ns, expected):
+        infos = ns["checkpoints_list"].values()
+        self.assertEqual({info.filename: (info.metadata, info.sha256) for info in infos}, expected)
 
     def test_listing_reads_each_database_once(self):
         for count in (36, 100):
@@ -138,12 +168,80 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
                 ns, expected = self.listing(count)
                 with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
                     ns["list_models"]()
-                infos = ns["checkpoints_list"].values()
-                self.assertEqual({info.filename: (info.metadata, info.sha256) for info in infos}, expected)
+                self.assert_listing(ns, expected)
                 self.assertCountEqual(
-                    [call.args[0] for call in connect.call_args_list],
-                    [self.metadata.filename, self.caches["hashes"].filename],
+                    [Path(call.args[0]).resolve() for call in connect.call_args_list],
+                    [Path(self.metadata.filename).resolve(), Path(self.caches["hashes"].filename).resolve()],
                 )
+
+    def test_listing_batches_misses_and_reuses_them_after_reopen(self):
+        for count, chunks in ((36, 1), (501, 2)):
+            with self.subTest(count=count):
+                self.metadata.clear()
+                ns, expected = self.listing(count, cached=False)
+                with (
+                    patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect,
+                    patch.object(self.metadata, "set_many", wraps=self.metadata.set_many) as save,
+                ):
+                    ns["list_models"]()
+                self.assertEqual(connect.call_count, 3 * chunks)  # Metadata and hash reads, then metadata writes.
+                save.assert_called_once()
+                self.dump_cache.assert_not_called()
+                self.assert_listing(ns, expected)
+                self.metadata = self.caches["safetensors-metadata"] = MetadataCache(self.root / "metadata")
+                ns["read_metadata_from_safetensors"] = Mock()
+                ns["list_models"]()
+                ns["read_metadata_from_safetensors"].assert_not_called()
+                self.assert_listing(ns, expected)
+
+    def test_listing_isolates_bad_files_and_leaves_database_writable_during_parsing(self):
+        ns, expected = self.listing(3, cached=False)
+        first, broken, last = expected
+        Path(broken).write_bytes(b"broken")
+
+        def read(path):
+            with closing(sqlite3.connect(self.metadata.filename, timeout=0)) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+            return self.read_metadata(path)
+
+        ns["read_metadata_from_safetensors"] = read
+        ns["list_models"]()
+        ns["errors"].display.assert_called_once()
+        self.assertEqual(set(self.metadata), {ns["CheckpointInfo"].cache_key(path) for path in (first, last)})
+        infos = {info.filename: info.metadata for info in ns["checkpoints_list"].values()}
+        self.assertEqual(infos, {first: expected[first][0], broken: {}, last: expected[last][0]})
+
+    def test_listing_isolates_metadata_that_cannot_be_encoded(self):
+        ns, expected = self.listing(3, cached=False)
+        first, _, last = expected
+        results = [expected[first][0], {"bad": object()}, expected[last][0]]
+        ns["read_metadata_from_safetensors"] = Mock(side_effect=results)
+        ns["list_models"]()
+        ns["errors"].display.assert_called_once()
+        self.assertEqual(set(self.metadata), {ns["CheckpointInfo"].cache_key(path) for path in (first, last)})
+
+    def test_listing_flushes_parsed_metadata_on_interruption(self):
+        ns, expected = self.listing(3, cached=False)
+        ns["model_hash"] = Mock(side_effect=["legacy", RuntimeError("interrupted")])
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            ns["list_models"]()
+        self.assertEqual(set(self.metadata), {ns["CheckpointInfo"].cache_key(path) for path in list(expected)[:2]})
+
+    def test_listing_cache_write_failure_does_not_mask_interruption(self):
+        ns, _ = self.listing(1, cached=False)
+        ns["model_hash"] = Mock(side_effect=RuntimeError("interrupted"))
+        with patch.object(self.metadata, "set_many", side_effect=sqlite3.OperationalError("read-only")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                ns["list_models"]()
+        ns["errors"].display.assert_called_once()
+
+    def test_standalone_checkpoint_writes_immediately(self):
+        ns, expected = self.listing(1, cached=False)
+        filename = next(iter(expected))
+        info = ns["CheckpointInfo"](filename)
+        self.dump_cache.assert_called_once_with()
+        reopened = MetadataCache(self.root / "metadata")
+        self.assertEqual(reopened[info.cache_key(filename)]["value"], expected[filename][0])
 
     def test_listing_does_not_query_misses_again(self):
         ns, expected = self.listing(1)

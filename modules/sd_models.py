@@ -54,7 +54,9 @@ class CheckpointInfo:
     def cache_key(filename):
         return "checkpoint/" + os.path.normcase(os.path.abspath(filename))
 
-    def __init__(self, filename, *, prefetched_metadata=..., prefetched_sha256_entry=...):
+    def __init__(
+        self, filename, *, prefetched_metadata=..., prefetched_sha256_entry=..., pending_metadata_writes=None
+    ):
         self.filename = filename
         abspath: str = os.path.abspath(filename)
         abs_ckpt_dirs: list[str] = [os.path.abspath(_dir) for _dir in (*cmd_opts.ckpt_dirs, model_path)]
@@ -84,7 +86,12 @@ class CheckpointInfo:
         if self.is_safetensors:
             try:
                 self.metadata = cache.cached_data_for_file(
-                    "safetensors-metadata", cache_key, filename, read_metadata, prefetched_metadata
+                    "safetensors-metadata",
+                    cache_key,
+                    filename,
+                    read_metadata,
+                    prefetched_metadata,
+                    pending_writes=pending_metadata_writes,
                 )
             except Exception as e:
                 errors.display(e, f"reading metadata for {filename}")
@@ -179,13 +186,29 @@ def list_models():
         metadata = None
     sha256_entries = cache.cache("hashes").get_many(keys.values())
 
-    for filename, key in keys.items():
-        checkpoint_info = CheckpointInfo(
-            filename,
-            prefetched_metadata=metadata.get(key) if metadata is not None else ...,
-            prefetched_sha256_entry=sha256_entries.get(key),
-        )
-        checkpoint_info.register()
+    pending_metadata_writes = {}
+    try:
+        for filename, key in keys.items():
+            checkpoint_info = CheckpointInfo(
+                filename,
+                prefetched_metadata=metadata.get(key) if metadata is not None else ...,
+                prefetched_sha256_entry=sha256_entries.get(key),
+                pending_metadata_writes=pending_metadata_writes,
+            )
+            checkpoint_info.register()
+    finally:
+        if pending_metadata_writes:
+            try:
+                cache.cache("safetensors-metadata").set_many(pending_metadata_writes)
+            except (TypeError, ValueError, RecursionError):
+                # Encoding failed before the first write. Isolate the bad record.
+                for key, entry in pending_metadata_writes.items():
+                    try:
+                        cache.cache("safetensors-metadata")[key] = entry
+                    except Exception as e:
+                        errors.display(e, f"saving metadata for {key}")
+            except Exception as e:
+                errors.display(e, "saving checkpoint metadata")
 
 
 def checkpoint_roots():
