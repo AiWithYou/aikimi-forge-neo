@@ -1,7 +1,7 @@
 import glob
-import os.path
+import os
+from collections import OrderedDict
 from copy import deepcopy
-from typing import OrderedDict
 
 import torch
 
@@ -40,7 +40,7 @@ def get_loaded_vae_hash() -> str:
 
 def store_base_vae(model):
     global base_vae, checkpoint_info
-    assert loaded_vae_file is None
+    assert loaded_vae_file is None  # noqa: S101 - internal invariant against nested VAE overrides
     memory_management.logger.debug("Storing Original VAE...")
     base_vae = deepcopy(model.first_stage_model.state_dict())
     checkpoint_info = model.sd_checkpoint_info
@@ -69,21 +69,27 @@ def get_filename(filepath: os.PathLike) -> str:
 
 def refresh_vae_list():
     vae_dict.clear()
-    paths = []
+    extensions = (".ckpt", ".pt", ".pth", ".bin", ".safetensors", ".sft", ".gguf")
+    model_extensions = tuple(f".vae{ext}" for ext in extensions)
 
-    file_extensions = ("ckpt", "pt", "pth", "bin", "safetensors", "sft", "gguf")
+    def matching_roots(path):
+        # Match directories only and strip trailing separators as glob did before "**".
+        for directory in glob.iglob(os.path.join(path, ""), recursive=True):
+            yield os.path.dirname(directory)
 
-    for ext in file_extensions:
-        paths.append(os.path.join(sd_models.model_path, f"**/*.vae.{ext}"))
-        paths.append(os.path.join(vae_path, f"**/*.{ext}"))
-
-    for _dir in shared.cmd_opts.vae_dirs:
-        for ext in file_extensions:
-            paths.append(os.path.join(_dir, f"**/*.{ext}"))
+    roots = dict.fromkeys(matching_roots(sd_models.model_path), model_extensions)
+    for path in (vae_path, *shared.cmd_opts.vae_dirs):
+        for root in matching_roots(path):
+            roots[root] = extensions
 
     candidates = set()
-    for path in paths:
-        candidates.update(glob.iglob(path, recursive=True))
+    for root, suffixes in roots.items():
+        for directory, dirs, files in os.walk(root, followlinks=True):
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
+            # The final glob wildcard also matched directory names and broken links.
+            for name in dirs + files:
+                if not name.startswith(".") and os.path.normcase(name).endswith(suffixes):
+                    candidates.add(os.path.join(directory, name))
 
     for filepath in sorted(candidates, key=lambda value: (shared.natural_sort_key(get_filename(value)), value)):
         name = get_filename(filepath)
