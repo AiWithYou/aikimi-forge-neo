@@ -1,7 +1,9 @@
-"""Checkpoint selection preserves model identity and shares validation only within one UI operation."""
+"""Checkpoint selection preserves model identity and shares validation only within one UI or job operation."""
 
 import json
+import os
 import struct
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -434,6 +436,62 @@ def test_compatibility_scope_uses_resolved_paths_and_returns_copies(nf4_checkpoi
     assert check.call_count == 3
 
 
+def test_manifest_scope_isolates_copies_and_keys(nf4_checkpoint, tmp_path, monkeypatch):
+    from modules_forge.clef import custom_source, local_source
+
+    root = tmp_path.resolve()
+    read = Mock(wraps=custom_source.custom_manifest)
+    monkeypatch.setattr(custom_source, "custom_manifest", read)
+    with local_source.manifest_scope():
+        _, first = local_source.checkpoint_manifest(root, "clef-24gb", nf4_checkpoint)
+        first["files"][0].clear()
+        with local_source.manifest_scope():
+            directory, second = local_source.checkpoint_manifest(
+                root / "models" / "..", "clef-24gb", f'"{nf4_checkpoint}"'
+            )
+            assert directory == nf4_checkpoint and second["files"][0]["path"]
+            second["files"].clear()
+        assert local_source.checkpoint_manifest(root, "clef-24gb", nf4_checkpoint)[1]["files"]
+        read.assert_called_once_with(nf4_checkpoint, "clef-24gb")
+        local_source.checkpoint_manifest(root, "clef-16gb", nf4_checkpoint)
+        local_source.checkpoint_manifest(root / "other", "clef-24gb", nf4_checkpoint)
+        assert read.call_count == 3
+    local_source.checkpoint_manifest(root, "clef-24gb", nf4_checkpoint)
+    local_source.checkpoint_manifest(root, "clef-24gb", nf4_checkpoint)
+    assert read.call_count == 5
+
+
+@pytest.mark.parametrize(("name", "flag"), [("inference.py", "verify_code"), ("model.safetensors", "verify_hashes")])
+def test_manifest_scope_rechecks_stricter_flags_and_retries_errors(tmp_path, monkeypatch, name, flag):
+    from modules_forge.clef import local_source
+
+    root = tmp_path.resolve()
+    path = bundle(local_source.bundle_directory(root, "flash-int8")) / name
+    change_tensor(path)
+    read = Mock(wraps=local_source.read_bundle)
+    monkeypatch.setattr(local_source, "read_bundle", read)
+    with local_source.manifest_scope():
+        local_source.checkpoint_manifest(root, "flash-int8", **{flag: False})
+        local_source.checkpoint_manifest(root, "flash-int8", " official:flash-int8 ", **{flag: False})
+        read.assert_called_once()
+        with pytest.raises(ClefError, match="SHA-256"):
+            local_source.checkpoint_manifest(root, "flash-int8", **{flag: True})
+        change_tensor(path)
+        local_source.checkpoint_manifest(root, "flash-int8", **{flag: True})
+
+
+def test_manifest_scope_retries_missing_local_directory(tmp_path):
+    from modules_forge.clef import local_source
+
+    root = tmp_path.resolve()
+    path = root / "missing"
+    with local_source.manifest_scope():
+        with pytest.raises(ClefError, match="フォルダー"):
+            local_source.checkpoint_manifest(root, "flash-int8", path)
+        bundle(path)
+        assert local_source.checkpoint_manifest(root, "flash-int8", path)[0] == path
+
+
 def test_missing_checkpoint_is_cached_only_until_scope_exit(tmp_path, monkeypatch):
     from modules_forge.clef import local_source
 
@@ -563,6 +621,50 @@ def test_default_profile_also_snapshots_actual_model_before_launch(tmp_path):
     result = studio.start(value, [], "owner")
     assert result["request"]["model_identity"]["path"] == str(selected.resolve())
     assert result["model"]["path"] == str(selected.resolve())
+
+
+@pytest.mark.parametrize("operation", ["start", "resume"])
+@pytest.mark.parametrize("checkpoint", ["custom", "", "official:flash-int8"], ids=["local", "default", "official"])
+def test_job_validates_manifest_once_and_rechecks_changes(tmp_path, monkeypatch, checkpoint, operation):
+    from modules_forge.clef import bundle as bundles
+    from modules_forge.clef import custom_source, local_source
+    from modules_forge.clef.service import Studio
+
+    root = tmp_path.resolve()
+    monkeypatch.setattr(local_source.local_assets, "HASH_CACHE", root / "hashes.json")
+    directory = bundle(bundles.bundle_directory(root, "flash-int8"))
+    custom = checkpoint == "custom"
+    if custom:
+        checkpoint = str(directory)
+    python = root / "worker-env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    expected = local_source.checkpoint_identity(root, "flash-int8", checkpoint)
+    studio = Studio(root, root / "outputs")
+    studio._dependencies = lambda: None
+    studio._launch = lambda result, directory, python, owner: (result, python)
+    if operation == "resume":
+        saved, _ = studio.start(request(checkpoint), [], "owner")
+        saved["status"] = "cancelled"
+        atomic_json(studio.outputs / saved["id"] / "result.json", saved)
+        run = partial(studio.resume, saved["id"], "owner")
+    else:
+        run = partial(studio.start, request(checkpoint), [], "owner")
+
+    manifest = Mock(wraps=custom_source.custom_manifest)
+    check = Mock(wraps=custom_source.check_processor)
+    read = Mock(wraps=bundles.read_bundle)
+    monkeypatch.setattr(custom_source, "custom_manifest", manifest)
+    monkeypatch.setattr(custom_source, "check_processor", check)
+    monkeypatch.setattr(bundles, "read_bundle", read)
+    monkeypatch.setattr(local_source, "read_bundle", read)
+    result, executable = run()
+    assert result["model"] == result["request"]["model_identity"] == expected
+    assert executable == str(python)
+    assert (manifest.call_count, check.call_count, read.call_count) == ((1, 1, 0) if custom else (0, 0, 1))
+    atomic_json(directory / "tokenizer.json", {})
+    with pytest.raises(ClefError, match="語彙" if custom else r"tokenizer\.json"):
+        run()
 
 
 @pytest.mark.parametrize("expected", [None, {}, [], ""])
