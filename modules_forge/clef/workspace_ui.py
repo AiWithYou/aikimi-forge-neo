@@ -51,6 +51,7 @@ from .ui import (
     run_heading,
     schema_update,
     selected_token,
+    table_item_ids,
     table_view,
     visible_selection,
 )
@@ -622,7 +623,7 @@ def workbench(profile, outputs_root, checkpoint):
         table = table_view(run, order, review, visibility, rules, conditions["mode"])
         total_pages = max(1, math.ceil(len(table["data"]) / 12))
         page_number = max(1, min(int(page_number or 1), total_pages))
-        visible_ids = [selected_token(run, row)[1] for row in table["data"]]
+        visible_ids = table_item_ids(run, table)
         page_ids = visible_ids[(page_number - 1) * 12 : page_number * 12] if image_mode else visible_ids
         item = visible_selection(run, token, page_ids)
         index = run["items"].index(item) if item else None
@@ -964,7 +965,7 @@ def workbench(profile, outputs_root, checkpoint):
         order, visibility, conditions, page_number = view
         conditions = filter_state(run, conditions)
         table = table_view(run, order, review, visibility, active_rules(conditions), conditions["mode"])
-        ids = [selected_token(run, row)[1] for row in table["data"]]
+        ids = table_item_ids(run, table)
         if token[1] not in ids:
             raise ClefError("表示が更新されています。現在の一覧から選び直してください。")
         if is_image_run(run):
