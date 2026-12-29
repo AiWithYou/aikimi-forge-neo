@@ -2,6 +2,8 @@
 
 import json
 import struct
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from modules_forge import local_assets
@@ -13,6 +15,9 @@ QUANTIZED_KEYS = frozenset(
     for layer in range(42)
     for projection in ("q", "k", "v", "o", "ffn_up_gate", "ffn_down")
 )
+_PRECISION_CACHE = OrderedDict()
+_PRECISION_LOCK = threading.Lock()
+_MAX_PRECISION_CACHE = 32
 
 
 def expected_shapes():
@@ -101,14 +106,40 @@ def header_precision(header):
 
 
 def precision(path):
-    """Check every W4A8 descriptor as well as the architecture header."""
-    header = local_assets.read_header(path)
+    """Reuse validated precision only for an unchanged file with a reliable change time."""
+    resolved = Path(path).resolve()
+    try:
+        before = local_assets.file_version(resolved)
+    except OSError:
+        # A failed cache probe must still go through normal checkpoint validation.
+        cache_key = None
+    else:
+        cache_key = (str(resolved), before) if before[2] is not None else None
+    if cache_key is not None:
+        with _PRECISION_LOCK:
+            cached = _PRECISION_CACHE.get(cache_key)
+            if cached is not None:
+                _PRECISION_CACHE.move_to_end(cache_key)
+                return cached
+
+    header = local_assets.read_header(resolved)
     result = header_precision(header)
-    if result != "w4a8":
-        return result
+    if result == "w4a8":
+        _validate_w4a8(resolved, header)
+
+    if cache_key is not None and local_assets.file_version(resolved) == before:
+        with _PRECISION_LOCK:
+            _PRECISION_CACHE[cache_key] = result
+            _PRECISION_CACHE.move_to_end(cache_key)
+            if len(_PRECISION_CACHE) > _MAX_PRECISION_CACHE:
+                _PRECISION_CACHE.popitem(last=False)
+    return result
+
+
+def _validate_w4a8(path, header):
     if "_quantization_metadata" in header.get("__metadata__", {}):
         raise MossImageError("旧形式とW4A8の量子化設定を同時に指定できません。")
-    with Path(path).open("rb") as stream:
+    with path.open("rb") as stream:
         data_start = 8 + struct.unpack("<Q", stream.read(8))[0]
         for key in QUANTIZED_KEYS:
             descriptor = header[key.removesuffix(".weight") + ".comfy_quant"]
@@ -131,7 +162,6 @@ def precision(path):
                 or ("convrot" in config and config["convrot"] is not True)
             ):
                 raise MossImageError("MOSS Imageで未対応のW4A8量子化設定です。")
-    return result
 
 
 def validate_name(name):
