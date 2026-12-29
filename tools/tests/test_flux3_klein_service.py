@@ -1,4 +1,4 @@
-"""Uploaded pixels, completed artifacts and confirmed worker exit own the GPU lease."""
+"""Validate output pixels, reference hashes and header sizes before releasing the GPU lease."""
 
 import hashlib
 import json
@@ -7,12 +7,34 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
-from PIL import Image, PngImagePlugin
+from PIL import Image, PngImagePlugin, UnidentifiedImageError
 
-from modules_forge.flux3_klein.core import validate_request
+from modules_forge.flux3_klein import conditioning
+from modules_forge.flux3_klein.core import Flux3Error, validate_request
 from modules_forge.flux3_klein.service import Service
+
+
+def write_result(root, references, output_size, **options):
+    paths = [str(path) for path in references]
+    request = validate_request({"prompt": "a fox", "seed": 7, "images": paths, **options})
+    request["reference_sha256"] = [hashlib.sha256(path.read_bytes()).hexdigest() for path in references]
+    record = {key: request[key] for key in ("model", "precision", "steps", "cfg", "seed", "boxes")}
+    record.update(
+        input_prompt=request["prompt"],
+        prompt=request["prompt"],
+        reference_hashes=request["reference_sha256"],
+        width=output_size[0],
+        height=output_size[1],
+        lora=None,
+    )
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_text("flux3_klein", json.dumps(record))
+    Image.new("RGB", output_size).save(root / "output.png", pnginfo=metadata)
+    (root / "request.json").write_text(json.dumps(request), encoding="utf-8")
+    record["image_path"] = str(root / "output.png")
+    (root / "result.json").write_text(json.dumps(record), encoding="utf-8")
 
 
 class ServiceTests(unittest.TestCase):
@@ -42,9 +64,9 @@ class ServiceTests(unittest.TestCase):
         from modules_forge.flux3_klein.api import public_result
 
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             service = Service(root)
-            job = {"id": "job", "directory": temporary, "status": "running", "error": ""}
+            job = {"id": "job", "directory": str(root), "status": "running", "error": ""}
             service.jobs["job"] = job
             original = Path.read_text
 
@@ -68,7 +90,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_transparent_reference_pixels_survive_until_stage_preprocessing(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             service = Service(root, outputs=root / "outputs")
             lease = Mock()
             lease.acquire.return_value = True
@@ -85,7 +107,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_reference_pixels_are_snapshotted_in_order(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             service = Service(root, outputs=root / "outputs")
             lease = Mock()
             lease.acquire.return_value = True
@@ -110,7 +132,8 @@ class ServiceTests(unittest.TestCase):
 
     def test_caller_paths_are_rejected_without_reading(self):
         with tempfile.TemporaryDirectory() as temporary:
-            service = Service(Path(temporary))
+            root = Path(temporary).resolve()
+            service = Service(root)
             with (
                 patch("modules_forge.flux3_klein.service.Image.open") as opener,
                 self.assertRaisesRegex(ValueError, "アップロード"),
@@ -121,13 +144,14 @@ class ServiceTests(unittest.TestCase):
     def test_spawn_failure_confirms_exit_before_releasing(self):
         events = []
         with tempfile.TemporaryDirectory() as temporary:
-            service = Service(Path(temporary))
+            root = Path(temporary).resolve()
+            service = Service(root)
             service.worker = Mock()
             service.worker.start.side_effect = RuntimeError("spawn failed")
             service.worker.close.side_effect = lambda: events.append("stopped")
             lease = Mock()
             lease.release.side_effect = lambda: events.append("released")
-            job = {"id": "job", "directory": temporary, "status": "running", "error": ""}
+            job = {"id": "job", "directory": str(root), "status": "running", "error": ""}
             with patch("modules_forge.gpu_ownership.release_forge_vram"), patch("modules_forge.gpu_residency.register"):
                 service.execute(job, lease)
             self.assertEqual(events, ["stopped", "released"])
@@ -135,7 +159,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_success_requires_a_real_png_and_matching_dimensions(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             service = Service(root)
             Image.new("RGB", (64, 64)).save(root / "output.png")
             (root / "result.json").write_text(
@@ -144,26 +168,48 @@ class ServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "サイズ"):
                 service.validate_result(root)
 
+    def test_validation_reads_each_reference_once_and_only_decodes_the_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            references = [root / f"reference-{i:02d}.png" for i in range(2)]
+            for path, size in zip(references, [(101, 75), (80, 64)], strict=True):
+                Image.new("RGBA", size).save(path)
+            original_open = Path.open
+            streams = []
+
+            def track_open(path, *args, **kwargs):
+                stream = original_open(path, *args, **kwargs)
+                if path in references:
+                    streams.append(stream)
+                return stream
+
+            for count, output_size in ((1, (101, 75)), (2, (96, 64))):
+                paths = references[:count]
+                write_result(root, paths, output_size)
+                streams.clear()
+                with (
+                    self.subTest(count=count),
+                    patch.object(Path, "open", track_open),
+                    patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
+                    patch.object(Image, "open", wraps=Image.open) as opened,
+                    patch.object(Image.Image, "load", autospec=True, side_effect=Image.Image.load) as loaded,
+                    patch.object(conditioning, "prepare_images", wraps=conditioning.prepare_images) as prepared,
+                ):
+                    self.assertEqual(Service.validate_result(root)["seed"], 7)
+                    self.assertEqual([Path(stream.name) for stream in streams], paths)
+                    self.assertEqual(digest.call_args_list, [call(stream, "sha256") for stream in streams])
+                    sources = [entry.args[0] for entry in opened.call_args_list]
+                    self.assertEqual(sources, [root / "output.png", *streams])
+                    filenames = {getattr(args[0], "filename", "") for args, _ in loaded.call_args_list}
+                    self.assertEqual(filenames, {str(root / "output.png")})
+                    prepared.assert_not_called()
+
     def test_completion_rechecks_reference_content_and_redirects(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             reference = root / "reference-00.png"
             Image.new("RGB", (64, 64), "red").save(reference)
-            digest = hashlib.sha256(reference.read_bytes()).hexdigest()
-            request = validate_request({"prompt": "a fox", "width": 64, "height": 64, "seed": 7})
-            request.update(images=[str(reference)], reference_sha256=[digest])
-            record = {
-                key: request[key] for key in ("model", "precision", "width", "height", "steps", "cfg", "seed", "boxes")
-            }
-            record.update(
-                input_prompt=request["prompt"], prompt=request["prompt"], reference_hashes=[digest], lora=None
-            )
-            metadata = PngImagePlugin.PngInfo()
-            metadata.add_text("flux3_klein", json.dumps(record))
-            Image.new("RGB", (64, 64)).save(root / "output.png", pnginfo=metadata)
-            (root / "request.json").write_text(json.dumps(request), encoding="utf-8")
-            record["image_path"] = str(root / "output.png")
-            (root / "result.json").write_text(json.dumps(record), encoding="utf-8")
+            write_result(root, [reference], (64, 64), width=64, height=64)
             self.assertEqual(Service.validate_result(root)["seed"], 7)
             original = Path.lstat
 
@@ -171,15 +217,48 @@ class ServiceTests(unittest.TestCase):
                 return SimpleNamespace(st_mode=stat.S_IFLNK) if path == reference else original(path)
 
             with self.subTest(mutation="redirect"), patch.object(Path, "lstat", redirected):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "linked paths"):
                     Service.validate_result(root)
             Image.new("RGB", (64, 64), "blue").save(reference)
-            with self.subTest(mutation="pixels"), self.assertRaisesRegex(ValueError, "参照画像"):
+            with (
+                self.subTest(mutation="pixels"),
+                self.assertRaisesRegex(Flux3Error, "参照画像が元の入力と一致しません"),
+            ):
                 Service.validate_result(root)
+
+    def test_validation_preserves_unreadable_and_non_image_errors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            reference = root / "reference-00.png"
+            reference.write_bytes(b"not an image")
+            write_result(root, [reference], (64, 64))
+            with self.assertRaises(UnidentifiedImageError) as original:
+                Image.open(reference)
+            with self.assertRaises(UnidentifiedImageError) as invalid:
+                Service.validate_result(root)
+            self.assertEqual(invalid.exception.args, original.exception.args)
+            reference.unlink()
+            with self.assertRaises(FileNotFoundError):
+                Service.validate_result(root)
+
+    def test_validation_checks_exif_crop_and_explicit_output_dimensions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            reference = root / "reference-00.png"
+            exif = Image.Exif()
+            exif[274] = 6
+            Image.new("RGB", (101, 75)).save(reference, exif=exif)
+            write_result(root, [reference], (75, 101))
+            self.assertEqual(Service.validate_result(root)["seed"], 7)
+            for size, options in (((101, 75), {}), ((80, 112), {}), ((75, 101), {"width": 128, "height": 64})):
+                with self.subTest(size=size, options=options):
+                    write_result(root, [reference], size, **options)
+                    with self.assertRaisesRegex(Flux3Error, "出力サイズが元の生成条件と一致しません"):
+                        Service.validate_result(root)
 
     def test_worker_result_must_match_the_original_request(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             service = Service(root)
             request = {
                 "prompt": "a fox",
@@ -233,12 +312,12 @@ class ServiceTests(unittest.TestCase):
 
     def test_cancelled_job_is_not_published_as_complete(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             service = Service(root)
             service.worker = Mock()
             (root / "cancel").touch()
             lease = Mock()
-            job = {"id": "job", "directory": temporary, "status": "running", "error": ""}
+            job = {"id": "job", "directory": str(root), "status": "running", "error": ""}
             with patch("modules_forge.gpu_ownership.release_forge_vram"), patch("modules_forge.gpu_residency.register"):
                 service.execute(job, lease)
             self.assertEqual(job["status"], "cancelled")
@@ -247,11 +326,12 @@ class ServiceTests(unittest.TestCase):
 
     def test_failure_to_write_error_record_still_returns_stopped_gpu(self):
         with tempfile.TemporaryDirectory() as temporary:
-            service = Service(Path(temporary))
+            root = Path(temporary).resolve()
+            service = Service(root)
             service.worker = Mock()
             service.worker.start.side_effect = RuntimeError("spawn failed")
             lease = Mock()
-            job = {"id": "job", "directory": temporary, "status": "running", "error": ""}
+            job = {"id": "job", "directory": str(root), "status": "running", "error": ""}
             with (
                 patch("modules_forge.gpu_ownership.release_forge_vram"),
                 patch("modules_forge.gpu_residency.register"),
@@ -265,10 +345,10 @@ class ServiceTests(unittest.TestCase):
 
     def test_cancellation_during_worker_response_wins_before_publication(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             service = Service(root)
             service.worker = Mock()
-            job = {"id": "job", "directory": temporary, "status": "running", "error": ""}
+            job = {"id": "job", "directory": str(root), "status": "running", "error": ""}
             service.jobs["job"] = job
 
             def response():

@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from . import checkpoints, lora
 from .core import ROOT, RUNTIME, Flux3Error, atomic_json, model_ready, python_path, validate_request
@@ -103,24 +103,25 @@ class Service:
         expected_lora = lora.record(request)
         if result.get("lora") != expected_lora:
             raise Flux3Error("LoRAの生成条件が元の要求と一致しません。")
-        from .conditioning import prepare_images
+        from .conditioning import exif_transposed_size, expected_output_size
 
-        references, reference_hashes = [], []
+        reference_sizes, reference_hashes = [], []
         for value in request.get("images", []):
             source = canonical_path(value)
             if source.parent != directory:
                 raise Flux3Error("参照画像の保存場所が一致しません。")
             with source.open("rb") as stream:
                 reference_hashes.append(hashlib.file_digest(stream, "sha256").hexdigest())
-            with Image.open(source) as reference:
-                references.append(reference.copy())
+                stream.seek(0)
+                try:
+                    with Image.open(stream) as reference:
+                        reference_sizes.append(exif_transposed_size(reference))
+                except UnidentifiedImageError as exc:
+                    # Keep the path-based diagnostic instead of exposing the stream representation.
+                    raise UnidentifiedImageError(f"cannot identify image file {str(source)!r}") from exc
         if reference_hashes != request.get("reference_sha256", []):
             raise Flux3Error("参照画像が元の入力と一致しません。")
-        prepared = prepare_images(references, request.get("width"), request.get("height"))
-        expected_size = (prepared.width, prepared.height)
-        if prepared.crop is not None:
-            left, top, right, bottom = prepared.crop
-            expected_size = (right - left, bottom - top)
+        expected_size = expected_output_size(reference_sizes, request.get("width"), request.get("height"))
         if (result["width"], result["height"]) != expected_size:
             raise Flux3Error("出力サイズが元の生成条件と一致しません。")
         if not embedded:

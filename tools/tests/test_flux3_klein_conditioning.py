@@ -1,4 +1,8 @@
+"""FLUX 3 conditioning and header-only checks of the final output size."""
+
+import io
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -6,6 +10,63 @@ from modules_forge.flux3_klein import conditioning as c
 
 
 class ConditioningTests(unittest.TestCase):
+    def test_expected_output_size_matches_preparation_and_final_crop(self):
+        cases = [
+            ([], None, None),
+            ([], 64, 4096),
+            ([(101, 75)], None, None),
+            ([(101, 75)], 256, None),
+            ([(101, 75)], None, 128),
+            ([(101, 75)], 256, 128),
+            ([(80, 64)], None, None),
+            ([(7, 11)], None, None),
+            ([(3840, 2160)], None, None),
+            ([(2400, 1200), (64, 80)], None, None),
+            ([(64, 80), (101, 75)], 256, 128),
+        ]
+        for count in range(2, 11):
+            cases.append(([(101, 75)] + [(64, 80)] * (count - 1), None, None))
+        for sizes, width, height in cases:
+            with self.subTest(sizes=sizes, width=width, height=height):
+                prepared = c.prepare_images([Image.new("RGB", size) for size in sizes], width, height)
+                expected = (prepared.width, prepared.height)
+                if prepared.crop is not None:
+                    left, top, right, bottom = prepared.crop
+                    expected = (right - left, bottom - top)
+                self.assertEqual(c.expected_output_size(sizes, width, height), expected)
+
+    def test_expected_output_size_matches_preparation_errors(self):
+        cases = [
+            ([(64, 64)] * 11, None, None),
+            ([(15, 64), (64, 64)], None, None),
+            ([(64, 64), (64, 15)], 128, 128),
+            ([(32, 64), (64, 64)], None, None),
+        ]
+        for side in (False, True, 64.0, "64", 48, 65, 4112):
+            cases.extend([([], side, None), ([(101, 75)], None, side)])
+        for sizes, width, height in cases:
+            with self.subTest(sizes=sizes, width=width, height=height):
+                with self.assertRaises(ValueError) as original:
+                    c.prepare_images([Image.new("RGB", size) for size in sizes], width, height)
+                with self.assertRaises(ValueError) as predicted:
+                    c.expected_output_size(sizes, width, height)
+                self.assertEqual(predicted.exception.args, original.exception.args)
+
+    def test_exif_size_reads_only_the_png_header(self):
+        for orientation in (None, *range(1, 9)):
+            with self.subTest(orientation=orientation):
+                exif = Image.Exif()
+                if orientation is not None:
+                    exif[274] = orientation
+                buffer = io.BytesIO()
+                Image.new("RGB", (101, 75)).save(buffer, "PNG", exif=exif)
+                with Image.open(buffer) as image:
+                    with patch.object(image, "load", side_effect=AssertionError("decoded reference pixels")):
+                        size = c.exif_transposed_size(image)
+                    self.assertEqual(size, (75, 101) if orientation in {5, 6, 7, 8} else (101, 75))
+                    prepared = c.prepare_images([image])
+                    self.assertEqual(c.expected_output_size([size]), prepared.references[0].crop(prepared.crop).size)
+
     def test_single_reference_padding_and_optional_crop(self):
         source = Image.new("RGB", (101, 75), "red")
         prepared = c.prepare_images([source])
@@ -17,11 +78,12 @@ class ConditioningTests(unittest.TestCase):
         self.assertEqual(source.size, (101, 75))
 
     def test_reference_limits_order_and_resolution(self):
-        first = Image.new("RGB", (2400, 1200), "red")
+        first = Image.linear_gradient("L").resize((2400, 1200)).convert("RGB")
         second = Image.new("RGB", (64, 80), "blue")
         prepared = c.prepare_images([first, second])
-        self.assertLessEqual(prepared.references[0].width * prepared.references[0].height, 1024**2)
-        self.assertEqual(prepared.references[0].width % 16, 0)
+        resized = first.resize((1448, 724), Image.Resampling.LANCZOS)
+        self.assertEqual(prepared.references[0], resized.crop((4, 2, 1444, 722)))
+        self.assertEqual(c.multi_reference_size(*first.size), prepared.references[0].size)
         self.assertEqual(prepared.references[1].getpixel((0, 0)), (0, 0, 255))
         with self.assertRaises(ValueError):
             c.prepare_images([second] * 11)
@@ -31,6 +93,8 @@ class ConditioningTests(unittest.TestCase):
     def test_exif_orientation_precedes_preparation(self):
         image = Image.new("RGB", (80, 64))
         image.getexif()[274] = 6
+        with patch.object(image, "load", side_effect=AssertionError("decoded reference pixels")):
+            self.assertEqual(c.exif_transposed_size(image), (64, 80))
         prepared = c.prepare_images([image])
         self.assertEqual((prepared.width, prepared.height), (64, 80))
 
