@@ -142,20 +142,32 @@ class ControlNetForForgeOfficial(scripts.Script):
 
         if os.path.isdir(batch_dir):
             matched_path: os.PathLike = None
-
-            control_files = list(
-                util.walk_files(
-                    batch_dir,
-                    allowed_extensions=(".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".avif"),
-                )
+            idx = None
+            cache_key = (
+                os.path.normcase(os.path.abspath(batch_dir)),
+                bool(getattr(shared.opts, "list_hidden_files", False)),
             )
+            if not hasattr(p, "_batch_dir_files_cache"):
+                p._batch_dir_files_cache = {}
+            if cache_key not in p._batch_dir_files_cache:
+                p._batch_dir_files_cache[cache_key] = list(
+                    util.walk_files(
+                        batch_dir,
+                        allowed_extensions=(".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".avif"),
+                    )
+                )
+            control_files = p._batch_dir_files_cache[cache_key]
 
             if os.path.isfile(src_path):
+                if not hasattr(p, "_batch_dir_stem_cache"):
+                    p._batch_dir_stem_cache = {}
+                if cache_key not in p._batch_dir_stem_cache:
+                    stems = {}
+                    for fp in control_files:
+                        stems.setdefault(os.path.splitext(os.path.basename(fp))[0], fp)
+                    p._batch_dir_stem_cache[cache_key] = stems
                 src_stem = os.path.splitext(os.path.basename(src_path))[0]
-                for fp in control_files:
-                    if os.path.splitext(os.path.basename(fp))[0] == src_stem:
-                        matched_path = fp
-                        break
+                matched_path = p._batch_dir_stem_cache[cache_key].get(src_stem)
 
             if not matched_path and control_files:
                 if not hasattr(p, "_cnet_batch_dir_idx"):
@@ -164,13 +176,17 @@ class ControlNetForForgeOfficial(scripts.Script):
                 i = p._cnet_batch_dir_idx.pop(unit._idx, 0)
                 p._cnet_batch_dir_idx[unit._idx] = i + 1
 
+                idx = i
                 matched_path = control_files[i % len(control_files)]
 
             if matched_path:
                 try:
-                    img = Image.open(matched_path)
-                    image = HWC3(np.asarray(img))
-                    logger.info(f"[Batch Dir] (unit={unit._idx}, idx={i}) {os.path.basename(src_path)} <- {os.path.basename(matched_path)}")
+                    with Image.open(matched_path) as img:
+                        image = HWC3(np.asarray(img))
+                    logger.info(
+                        f"[Batch Dir] (unit={unit._idx}, idx={idx}) "
+                        f"{os.path.basename(src_path)} <- {os.path.basename(matched_path)}"
+                    )
                     using_a1111_data = False
                 except Exception as e:
                     logger.error(f'[Batch Dir] Failed to load "{matched_path}"\n{e}')
