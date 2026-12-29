@@ -17,6 +17,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from .collection import read_image_bytes, verify_image_bytes
 from .core import (
     OUTPUTS,
     PREPROCESSING_VERSION,
@@ -56,23 +57,19 @@ def snapshot_inputs(paths, directory):
             )
             continue
         path = Path(record.get("path", source))
-        if not path.is_file() or path.stat().st_size > 32 * 1024**2:
-            raise ClefError(f"画像がないか、32MBを超えています: {path.name}")
-        target = directory / "inputs" / f"{index:03d}{path.suffix.lower()}"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, target)
+        data = read_image_bytes(path, size_error=f"画像がないか、32MBを超えています: {path.name}")
         try:
-            with Image.open(target) as image:
-                if image.format not in {"PNG", "JPEG", "WEBP", "BMP"} or image.width * image.height > 40_000_000:
-                    raise ValueError("PNG/JPEG/WebP/BMP、40メガピクセルまで対応します。")
-                image.verify()
+            _, digest = verify_image_bytes(data)
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             raise ClefError(f"{path.name}: 画像を読み込めません。{exc}") from exc
-        digest = sha256(target)
         if record.get("sha256") and digest != record["sha256"]:
             raise ClefError(
                 f"{record.get('name', path.name)}: 読み込み後に画像が変更されました。フォルダを読み直してください。"
             )
+        target = directory / "inputs" / f"{index:03d}{path.suffix.lower()}"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        del data
         items.append(
             {
                 "id": str(index),

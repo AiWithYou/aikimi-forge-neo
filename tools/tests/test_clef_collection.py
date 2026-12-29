@@ -1,11 +1,16 @@
 """Folder and record inputs retain identity and never alter their sources."""
 
+import builtins
+import hashlib
+import io
 import json
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
 
-from modules_forge.clef.collection import generation_metadata, parse_records, scan_folder
+from modules_forge.clef.collection import generation_metadata, inspect_image, parse_records, scan_folder
 from modules_forge.clef.core import ClefError, canonical_hash, sha256
 from modules_forge.clef.service import snapshot_inputs
 
@@ -14,6 +19,97 @@ def image(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (12, 16), "blue").save(path)
     return path
+
+
+@pytest.mark.parametrize("stage", ["inspect", "snapshot"])
+def test_image_stage_reads_only_the_source_once(tmp_path, monkeypatch, stage):
+    path = image(tmp_path / "source.png").resolve()
+    data = path.read_bytes()
+    record = {
+        "kind": "image",
+        "name": "nested/source.png",
+        "path": str(path),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": len(data),
+        "source_size": [12, 16],
+    }
+    opened, reads = [], []
+    original_open = io.open
+
+    def track_open(file, mode="r", *args, **kwargs):
+        stream = original_open(file, mode, *args, **kwargs)
+        if mode == "rb" and Path(file).suffix == ".png":
+            opened.append(Path(file))
+            read = stream.read
+
+            def track_read(size=-1):
+                chunk = read(size)
+                reads.append((size, len(chunk)))
+                return chunk
+
+            stream.read = track_read
+        return stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", track_open)
+        patch.setattr(io, "open", track_open)
+        if stage == "inspect":
+            assert inspect_image(path, record["name"]) == record
+        else:
+            (item,) = snapshot_inputs([record], tmp_path / "run")
+            assert item["sha256"] == record["sha256"]
+    assert opened == [path]
+    assert reads == [(32 * 1024**2 + 1, len(data))]
+
+
+@pytest.mark.parametrize("stage", ["inspect", "snapshot"])
+@pytest.mark.parametrize("condition", ["missing", "oversized", "growing"])
+def test_image_size_limit_before_and_during_read(tmp_path, monkeypatch, stage, condition):
+    path = tmp_path / "source.png"
+    if condition != "missing":
+        image(path)
+    original_open = Path.open
+
+    def enlarge():
+        with original_open(path, "ab") as stream:
+            stream.truncate(32 * 1024**2 + 1)
+
+    def open_file(file, mode="r", *args, **kwargs):
+        if file == path and mode == "rb":
+            assert condition == "growing"
+            enlarge()
+        return original_open(file, mode, *args, **kwargs)
+
+    if condition == "oversized":
+        enlarge()
+    monkeypatch.setattr(Path, "open", open_file)
+    if stage == "inspect":
+        with pytest.raises(ClefError, match="^ファイルがないか、32MiBを超えています。$"):
+            inspect_image(path)
+    else:
+        with pytest.raises(ClefError, match=r"^画像がないか、32MBを超えています: source\.png$"):
+            snapshot_inputs([path], tmp_path / "run")
+        assert not (tmp_path / "run" / "inputs").exists()
+
+
+def test_image_byte_and_pixel_limits_are_inclusive(tmp_path):
+    path = tmp_path / "limit.png"
+    Image.new("1", (8000, 5000)).save(path)
+    with path.open("ab") as stream:
+        stream.truncate(32 * 1024**2)
+    item = inspect_image(path)
+    assert item["bytes"] == 32 * 1024**2
+    assert item["source_size"] == [8000, 5000]
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError, Image.DecompressionBombError])
+def test_inspect_image_propagates_pillow_errors(tmp_path, monkeypatch, error):
+    path = image(tmp_path / "source.png")
+    problem = error("unreadable")
+    monkeypatch.setattr(Image, "open", Mock(side_effect=problem))
+    with pytest.raises(error) as raised:
+        inspect_image(path)
+    assert raised.value is problem
 
 
 def test_folder_scan_preserves_relative_names_and_explicit_recursion(tmp_path):
@@ -46,7 +142,7 @@ def test_folder_path_must_be_explicit_and_absolute(path):
         scan_folder(path)
 
 
-def test_folder_link_outside_root_is_reported(tmp_path):
+def test_folder_link_outside_root_is_reported_without_opening_the_image(tmp_path, monkeypatch):
     folder = tmp_path / "source"
     folder.mkdir()
     outside = image(tmp_path / "outside.png")
@@ -54,16 +150,22 @@ def test_folder_link_outside_root_is_reported(tmp_path):
         (folder / "linked.png").symlink_to(outside)
     except OSError:
         pytest.skip("Windows symlink permission unavailable")
+    inspect = Mock()
+    monkeypatch.setattr("modules_forge.clef.collection.inspect_image", inspect)
     scanned = scan_folder(str(folder))
-    assert not scanned["items"] and "フォルダ外" in scanned["skipped"][0]["reason"]
+    inspect.assert_not_called()
+    assert not scanned["items"]
+    assert scanned["skipped"] == [{"name": "linked.png", "reason": "フォルダ外へのリンク"}]
 
 
 def test_source_changed_after_scan_cannot_become_a_different_fixed_input(tmp_path):
-    path = image(tmp_path / "source" / "one.png")
-    scanned = scan_folder(str(path.parent))
+    path = image(tmp_path / "source" / "nested" / "one.png")
+    scanned = scan_folder(str(tmp_path / "source"), recursive=True)
     Image.new("RGB", (12, 16), "red").save(path)
-    with pytest.raises(ClefError, match="変更"):
+    with pytest.raises(ClefError) as raised:
         snapshot_inputs(scanned["items"], tmp_path / "run")
+    assert str(raised.value) == "nested/one.png: 読み込み後に画像が変更されました。フォルダを読み直してください。"
+    assert not (tmp_path / "run" / "inputs").exists()
 
 
 def test_record_formats_are_explicit_and_have_individual_snapshots(tmp_path):
