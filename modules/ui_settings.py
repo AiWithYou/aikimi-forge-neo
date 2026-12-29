@@ -210,7 +210,7 @@ class UiSettings:
                 with gr.TabItem("Defaults", id="defaults", elem_id="settings_tab_defaults"):
                     loadsave.create_ui()
 
-                with gr.TabItem("Diagnostics", id="diagnostics", elem_id="settings_tab_diagnostics"):
+                with gr.TabItem("Diagnostics", id="diagnostics", elem_id="settings_tab_diagnostics") as diagnostics_tab:
                     gr.Markdown(
                         "Review the local runtime, storage, security boundary, and built-in workflows. "
                         "This check does not download models, run generation, or recompute large model hashes."
@@ -221,7 +221,7 @@ class UiSettings:
                         elem_id="aikimi_diagnostics_refresh",
                     )
                     diagnostics_output = gr.HTML(
-                        value=aikimi_diagnostics.render_diagnostics_html,
+                        value='<p role="status">System check results will appear here.</p>',
                         elem_id="aikimi_system_check",
                     )
 
@@ -305,6 +305,14 @@ class UiSettings:
                 fn=check_file,
                 inputs=[sysinfo_check_file],
                 outputs=[sysinfo_check_output],
+            )
+
+            diagnostics_tab.select(
+                fn=aikimi_diagnostics.render_diagnostics_html,
+                inputs=[],
+                outputs=[diagnostics_output],
+                queue=False,
+                show_progress=False,
             )
 
             diagnostics_refresh.click(
