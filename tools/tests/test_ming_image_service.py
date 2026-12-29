@@ -9,10 +9,32 @@ from PIL import Image
 
 from modules_forge.ming_image import core, inference, references, service
 from modules_forge.ming_image.service import SERVICE
-from tools.tests.test_moss_image_service import check_invalid_references, guard_reference_reads
+from tools.tests.test_moss_image_service import (
+    check_invalid_references,
+    check_snapshot_files,
+    forbid_snapshot_reads,
+    guard_reference_reads,
+)
 
 
 class ContractTests(unittest.TestCase):
+    def test_snapshot_hashes_stripped_rgba_in_order_without_rereading(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source = Image.new("RGBA", (32, 16), (1, 2, 3, 4))
+        source.putpixel((0, 0), (5, 6, 7, 0))
+        source.getexif()[274] = 6
+        source.info["icc_profile"] = b"input profile"
+        expected = Image.new("RGBA", (16, 32), (1, 2, 3, 4))
+        expected.putpixel((15, 0), (5, 6, 7, 0))
+        second = Image.new("RGB", (16, 16), "blue")
+        request = {"images": [source, second]}
+        with forbid_snapshot_reads():
+            references.snapshot(root, request)
+        self.assertEqual(request["images"], ["reference-0.png", "reference-1.png"])
+        check_snapshot_files(self, root, request, [expected, second.convert("RGBA")])
+        self.assertEqual(source.info["icc_profile"], b"input profile")
+        self.assertEqual(source.getpixel((0, 0)), (5, 6, 7, 0))
+
     def test_reference_pixels_are_loaded_only_before_generation(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         output = root / "public"

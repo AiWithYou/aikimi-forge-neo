@@ -14,6 +14,7 @@ from PIL import Image, PngImagePlugin, UnidentifiedImageError
 from modules_forge.flux3_klein import conditioning
 from modules_forge.flux3_klein.core import Flux3Error, validate_request
 from modules_forge.flux3_klein.service import Service
+from tools.tests.test_moss_image_service import check_snapshot_files, forbid_snapshot_reads
 
 
 def write_result(root, references, output_size, **options):
@@ -105,30 +106,30 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(image.mode, "RGBA")
                 self.assertEqual(image.getpixel((0, 0)), (255, 0, 0, 0))
 
-    def test_reference_pixels_are_snapshotted_in_order(self):
+    def test_snapshot_hashes_oriented_rgba_in_order_without_rereading(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             service = Service(root, outputs=root / "outputs")
             lease = Mock()
             lease.acquire.return_value = True
+            source = Image.new("RGB", (32, 16), "red")
+            source.putpixel((0, 0), (0, 255, 0))
+            source.getexif()[274] = 6
+            source.info["icc_profile"] = b"input profile"
+            expected = source.transpose(Image.Transpose.ROTATE_270).convert("RGBA")
+            second = Image.new("RGBA", (16, 16), (0, 0, 255, 128))
             with (
                 patch("modules_forge.flux3_klein.service.model_ready", return_value=True),
                 patch("modules_forge.gpu_ownership.GPUOwnership", return_value=lease),
                 patch("modules_forge.flux3_klein.service.threading.Thread"),
+                forbid_snapshot_reads(),
             ):
-                job = service.start(
-                    {
-                        "prompt": "preserve order",
-                        "pup": False,
-                        "images": [Image.new("RGB", (16, 16), "red"), Image.new("RGB", (32, 16), "blue")],
-                    }
-                )
-            request = json.loads((root / "outputs" / job / "request.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(request["images"]), 2)
-            for path, expected in zip(request["images"], [(255, 0, 0), (0, 0, 255)], strict=True):
-                with Image.open(path) as image:
-                    self.assertEqual(image.convert("RGB").getpixel((0, 0)), expected)
-            self.assertEqual(len(request["reference_sha256"]), 2)
+                job = service.start({"prompt": "preserve order", "pup": False, "images": [source, second]})
+            directory = service.outputs / job
+            request = json.loads((directory / "request.json").read_text(encoding="utf-8"))
+            self.assertEqual(request["images"], [str(directory / f"reference-{i:02d}.png") for i in range(2)])
+            check_snapshot_files(self, directory, request, [expected, second])
+            self.assertEqual(source.getpixel((0, 0)), (0, 255, 0))
 
     def test_caller_paths_are_rejected_without_reading(self):
         with tempfile.TemporaryDirectory() as temporary:

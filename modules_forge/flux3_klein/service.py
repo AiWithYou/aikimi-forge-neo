@@ -12,6 +12,8 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from modules_forge.local_assets import save_png_with_sha256
+
 from . import checkpoints, lora
 from .core import ROOT, RUNTIME, Flux3Error, atomic_json, model_ready, python_path, validate_request
 from .paths import canonical_path
@@ -57,9 +59,8 @@ class Service:
             for index, image in enumerate(images):
                 image = ImageOps.exif_transpose(image).convert("RGBA")
                 path = directory / f"reference-{index:02d}.png"
-                image.save(path)
+                hashes.append(save_png_with_sha256(image, path))
                 paths.append(str(path))
-                hashes.append(hashlib.sha256(path.read_bytes()).hexdigest())
             request.update(images=paths, reference_sha256=hashes)
             atomic_json(directory / "request.json", request)
             job = {"id": identifier, "directory": str(directory), "status": "running", "error": ""}

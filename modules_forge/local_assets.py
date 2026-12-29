@@ -251,6 +251,36 @@ def identity(path: Path) -> dict:
     return {"path": str(path), "sha256": digest, "files": records}
 
 
+class _HashingWriter:
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+
+    def write(self, data: bytes) -> int:
+        written = self.stream.write(data)
+        if written != len(data):
+            raise OSError("PNGの書き込みが完了しませんでした。")
+        self.digest.update(data)
+        return written
+
+    def flush(self) -> None:
+        self.stream.flush()
+
+
+def save_png_with_sha256(image, path: Path) -> str:
+    """Hash the encoded PNG as it is written, without buffering or reopening it."""
+    stream = path.open("wb")
+    try:
+        with stream:
+            writer = _HashingWriter(stream)
+            image.save(writer, format="PNG")
+    except BaseException:
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+        raise
+    return writer.digest.hexdigest()
+
+
 def library() -> dict:
     try:
         data = json.loads(LIBRARY.read_text(encoding="utf-8"))
@@ -290,7 +320,9 @@ def selection(engine: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def update_selection(engine: str, updater: Callable[[dict], dict], *, remember_category=None, remember_paths=()) -> None:
+def update_selection(
+    engine: str, updater: Callable[[dict], dict], *, remember_category=None, remember_paths=()
+) -> None:
     """Update a selection and its optional paths under one lock, saving only changes."""
     with _LOCK:
         data = library()
