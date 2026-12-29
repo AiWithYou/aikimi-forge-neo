@@ -40,7 +40,11 @@ class Runner:
 
         def progress(stage, current=0, total=1):
             check()
-            core.atomic_json(work_dir / "progress.json", {"stage": stage, "current": current, "total": total})
+            core.atomic_json(
+                work_dir / "progress.json",
+                {"stage": stage, "current": current, "total": total},
+                fsync=(stage == "complete"),
+            )
 
         check()
         progress("verifying")

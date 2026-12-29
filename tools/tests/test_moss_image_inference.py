@@ -57,8 +57,16 @@ class MossImageInferenceTests(unittest.TestCase):
                 patch.object(core, "model_ready", return_value=True),
                 patch("modules_forge.moss_image.inference.lora.bind"),
                 patch("modules_forge.moss_image.inference.lora.record", return_value=[]),
+                patch.object(core, "atomic_json", wraps=core.atomic_json) as write,
             ):
                 result = Runner(Path(temp), runtime=FakeRuntime()).run(directory, request)
+            syncs = [
+                (data.get("stage", path.name), kwargs.get("fsync", True))
+                for (path, data), kwargs in write.call_args_list
+            ]
+            self.assertEqual(
+                syncs, [("verifying", False), ("sampling", False), ("result.json", True), ("complete", True)]
+            )
             self.assertEqual(Path(result["image_path"]), directory / "output.png")
             self.assertEqual(json.loads((directory / "result.json").read_text(encoding="utf-8")), result)
             with Image.open(result["image_path"]) as image:

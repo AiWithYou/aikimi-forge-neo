@@ -47,14 +47,15 @@ def integer(value, label: str, lower: int, upper: int) -> int:
     return number
 
 
-def atomic_json(path: Path, value) -> None:
+def atomic_json(path: Path, value, *, fsync: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as stream:
             json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.flush()
-            os.fsync(stream.fileno())
+            if fsync:
+                os.fsync(stream.fileno())
         # Windows readers briefly prevent replacement of an existing file even
         # though the new contents are already safely written. Resident workers
         # and their supervisors read these records concurrently. Keep the old

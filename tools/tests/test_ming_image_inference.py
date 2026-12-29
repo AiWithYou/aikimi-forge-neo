@@ -45,11 +45,14 @@ class ContractTests(unittest.TestCase):
             def generate(value, progress, check, images):
                 self.assertEqual(len(images), 1)
                 self.assertEqual(images[0].getpixel((0, 0)), (20, 30, 40, 50))
+                progress("sampling", 1, value["steps"])
+                fsync.assert_not_called()
                 return Image.new("RGBA", (512, 512), (8, 10, 12, 17))
 
             runner = inference.Runner(directory, SimpleNamespace(generate=generate))
-            with patch.object(core, "model_ready", return_value=True):
+            with patch.object(core, "model_ready", return_value=True), patch("os.fsync") as fsync:
                 runner.run(output, request, work_dir=directory)
+            self.assertEqual(fsync.call_count, 2)  # result.json and complete progress only
             self.assertEqual(service.Service.validate_result(output, directory, request)["seed"], request["seed"])
             for path in output.iterdir():
                 for private in (b"dummy-secret", b"H:/private", str(directory).encode()):
