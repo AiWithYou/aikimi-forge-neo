@@ -113,6 +113,23 @@ class WorkspaceRegressionTests(unittest.TestCase):
         write_json(gallery.favorites_path, identifiers)
         return gallery
 
+    def test_gallery_resolves_root_once_when_validating_saved_favorites(self):
+        from modules_forge import aikimi_gallery
+
+        keys = [f"outputs/clip-{i}.wav" for i in range(500)]
+        self._create_gallery_files(keys)
+        gallery = aikimi_gallery.Gallery(self.root)
+        with (
+            patch.object(gallery, "_read_favorites", return_value=keys),
+            patch.object(aikimi_gallery, "managed_path", wraps=aikimi_gallery.managed_path) as validate,
+            patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve,
+        ):
+            self.assertEqual(gallery._favorites(), set(keys))
+        self.assertCountEqual([call.args for call in validate.call_args_list], [(self.root, key) for key in keys])
+        self.assertCountEqual(
+            [call.args[0] for call in resolve.call_args_list], [self.root, *(self.root / key for key in keys)]
+        )
+
     def test_gallery_empty_favorites_skip_all_output_directories(self):
         from modules_forge import aikimi_gallery
 
@@ -204,6 +221,11 @@ class WorkspaceRegressionTests(unittest.TestCase):
         result = gallery.list_items(favorites=True)
         self.assertEqual(result["total"], 1)
         self.assertEqual([item["id"] for item in result["items"]], [good])
+        with self.assertRaisesRegex(ValueError, "リンク"):
+            gallery.favorite(good, False)
+        with self.assertRaisesRegex(ValueError, "リンク"):
+            gallery.quarantine(good)
+        self.assertTrue((self.root / good).is_file())
 
     def test_gallery_favorites_filter_before_validation_and_scan_budget(self):
         from modules_forge import aikimi_gallery

@@ -394,7 +394,10 @@ class Gallery:
 
     def _favorites(self):
         values = self._read_favorites()
-        return {key for key in values if _is_gallery_result(managed_path(self.root, key).relative_to(self.root))}
+        with resolved_root(self.root) as base:
+            if str(base) != str(self.root):
+                raise ValueError("管理対象外です。")
+            return {key for key in values if _is_gallery_result(managed_path(self.root, key).relative_to(self.root))}
 
     def _favorites_for_listing(self):
         # These IDs are only lookup keys. The scan and media_path validate the files.

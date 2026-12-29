@@ -65,17 +65,19 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(paths, [root / "clip.wav" for root in roots])
         self.assertCountEqual([call.args[0] for call in resolve.call_args_list], roots + paths)
 
-    def test_gallery_rejects_replaced_root_before_reading_favorites(self):
+    def test_gallery_rejects_replaced_root_for_listing_and_favorite_updates(self):
         from modules_forge import aikimi_gallery
 
-        root = self.root / "gallery"
+        root = self.root.resolve() / "gallery"
         root.mkdir()
         gallery = aikimi_gallery.Gallery(root)
-        moved = root.rename(self.root / "moved")
+        moved = root.rename(root.with_name("moved"))
         self._link_directory(moved, root)
         with mock.patch.object(aikimi_gallery, "read_json") as read, self.assertRaises(ValueError):
             gallery.list_items()
         read.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "管理対象外"):
+            gallery._favorites()
 
     def test_gallery_rechecks_root_when_it_becomes_a_link_during_listing(self):
         from modules_forge.aikimi_gallery import Gallery
