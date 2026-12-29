@@ -8,7 +8,7 @@ import os
 import struct
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
@@ -257,6 +257,93 @@ class LocalAssetsTests(unittest.TestCase):
             local_assets.save_selection("engine", {"model": "X:/missing/model.safetensors"})
             self.assertEqual(local_assets.selection("engine")["model"], "X:/missing/model.safetensors")
             self.assertEqual(len(local_assets.choices("model")), 1)
+
+    def test_standalone_library_updates_create_once_and_skip_identical_values(self):
+        for save, key, value in (
+            (local_assets.remember, "model", ["missing.safetensors"]),
+            (local_assets.save_selection, "selected_model", {"checkpoint": "missing.safetensors"}),
+        ):
+            with (
+                self.subTest(key=key),
+                TemporaryDirectory() as folder,
+                patch.object(local_assets, "LIBRARY", Path(folder).resolve() / "library.json"),
+            ):
+                save("model", value)
+                self.assertEqual(local_assets.library(), {key: value})
+                with patch.object(Path, "write_text") as write, patch.object(os, "replace") as replace:
+                    save("model", value)
+                    write.assert_not_called()
+                    replace.assert_not_called()
+
+
+class CheckpointLibraryTests(unittest.TestCase):
+    """Register the path and save the preset together, without rewriting unchanged selections."""
+
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(local_assets, "LIBRARY", root / "library.json"))
+        self.ui, self.opts, _ = load_main_entry()
+        self.refresh = self.enterContext(patch.object(self.ui, "refresh_model_loading_parameters"))
+        self.current = str(tensor_file(root / "current.safetensors").resolve())
+        self.other = str(tensor_file(root / "other.safetensors").resolve())
+        missing = str((root / "missing.safetensors").resolve())
+        records = {path: SimpleNamespace(filename=path) for path in (self.current, self.other)}
+        self.ui.sd_models.get_closet_checkpoint_match = records.get
+        self.opts.sd_model_checkpoint = self.current
+        self.opts.data["forge_checkpoint_xl"] = self.current
+        self.expected = {
+            "forge_checkpoint": [missing, self.current],
+            "selected_forge": {"checkpoints": {"xl": self.current, "krea": missing}, "extra": True},
+            "selected_other": {"checkpoint": missing},
+        }
+        json_file(local_assets.LIBRARY, self.expected)
+
+    @contextmanager
+    def assert_library_io(self, reads, writes):
+        with (
+            patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read,
+            patch.object(Path, "write_text", autospec=True, side_effect=Path.write_text) as write,
+            patch.object(os, "replace", wraps=os.replace) as replace,
+        ):
+            yield
+        self.assertEqual((read.call_count, write.call_count, replace.call_count), (reads, writes, writes))
+
+    def test_reselect_reads_once_without_saving(self):
+        with self.assert_library_io(reads=1, writes=0):
+            self.assertFalse(self.ui.checkpoint_change(self.current, "xl"))
+        self.assertEqual(self.opts.set_calls, [])
+        self.assertEqual(self.opts.save_calls, [])
+        self.refresh.assert_called_once_with(refresh=True)
+
+    def test_reselect_saves_when_only_the_path_or_preset_is_missing(self):
+        expected = {"forge_checkpoint": [self.current], "selected_forge": {"checkpoints": {"xl": self.current}}}
+        for key, value in expected.items():
+            with self.subTest(present=key):
+                json_file(local_assets.LIBRARY, {key: value})
+                with self.assert_library_io(reads=1, writes=1):
+                    self.assertFalse(self.ui.checkpoint_change(self.current, "xl"))
+                self.assertEqual(local_assets.library(), expected)
+        self.assertEqual(self.opts.save_calls, [])
+
+    def test_switch_saves_once_and_keeps_missing_paths_and_other_presets(self):
+        with self.assert_library_io(reads=1, writes=1):
+            self.assertTrue(self.ui.checkpoint_change(self.other, "xl"))
+        self.expected["forge_checkpoint"].append(self.other)
+        self.expected["selected_forge"]["checkpoints"]["xl"] = self.other
+        self.assertEqual(local_assets.library(), self.expected)
+        self.assertEqual(
+            self.opts.set_calls, [("sd_model_checkpoint", self.other, {}), ("forge_checkpoint_xl", self.other, {})]
+        )
+        self.assertEqual(self.opts.save_calls, ["config.json"])
+        self.refresh.assert_called_once_with(refresh=True)
+
+    def test_restore_changes_options_without_touching_the_library(self):
+        with self.assert_library_io(reads=0, writes=0):
+            self.assertTrue(self.ui.checkpoint_change(self.other, "xl", save=False, refresh=False))
+        self.assertEqual(self.opts.data["sd_model_checkpoint"], self.other)
+        self.assertEqual(self.opts.data["forge_checkpoint_xl"], self.other)
+        self.assertEqual(self.opts.save_calls, [])
+        self.refresh.assert_called_once_with(refresh=False)
 
 
 class QwenLocalSourceTests(unittest.TestCase):
