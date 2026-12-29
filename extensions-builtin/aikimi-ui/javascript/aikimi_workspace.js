@@ -305,6 +305,8 @@
         detail.className = "aikimi-gallery-detail";
         let offset = 0, generation = 0, selected = -1;
         let items = [];
+        const inFlight = new Map();
+        let pendingStart = null;
         const prev = element("button", "前へ"), next = element("button", "次へ");
 
         function updateTile(index) {
@@ -353,11 +355,11 @@
             const starLabel = () => item.favorite ? "★ 解除" : "☆ お気に入り";
             const star = action(starLabel(), async () => {
                 const result = await api("gallery/favorite", "POST", {id: item.id, enabled: !item.favorite});
-                if (items[index] !== item) return;
+                if (items[index] !== item) return refreshAfterMutation();
                 item.favorite = result.favorite;
                 star.textContent = starLabel();
                 updateTile(index);
-                if (favorite.checked && !item.favorite) await refresh(offset);
+                await refreshAfterMutation(favorite.checked && !item.favorite);
             }, feedback);
             const actions = row(star);
             if (item.metadata.prompt) {
@@ -379,7 +381,7 @@
             const quarantine = action("隔離", async () => {
                 if (!window.confirm(name + " を隔離しますか？")) return;
                 await api("gallery/quarantine", "POST", {id: item.id});
-                await refresh(offset);
+                await refreshAfterMutation();
             }, feedback);
             info.append(send, actions, feedback, conditions(item.metadata), quarantine);
             detail.setAttribute("aria-label", title.textContent);
@@ -420,14 +422,22 @@
             list.append(button);
             updateTile(index);
         }
+        function refreshAfterMutation(reload = true) {
+            inFlight.clear();
+            if (reload || pendingStart !== null) return refresh(pendingStart ?? offset);
+        }
         async function refresh(start = 0) {
             const version = ++generation;
             const params = new URLSearchParams({studio: studio.value, media: media.value, query: query.value,
                 favorites: favorite.checked, order: sort.value, offset: start, limit: pageSize});
             prev.disabled = next.disabled = true;
             message.textContent = "検索中…";
+            const url = "gallery?" + params;
+            const request = inFlight.get(url) ?? api(url);
+            inFlight.set(url, request);
+            pendingStart = start;
             try {
-                const result = await api("gallery?" + params);
+                const result = await request;
                 if (version !== generation) return;
                 if (start && !result.items.length) return refresh(Math.max(0, start - pageSize));
                 if (detail.open) detail.close();
@@ -445,6 +455,9 @@
                 if (version !== generation) return;
                 message.textContent = error.message;
                 if (detail.open) detail.querySelector("output").textContent = error.message;
+            } finally {
+                if (version === generation) pendingStart = null;
+                if (inFlight.get(url) === request) inFlight.delete(url);
             }
         }
         prev.onclick = () => refresh(offset - pageSize);
