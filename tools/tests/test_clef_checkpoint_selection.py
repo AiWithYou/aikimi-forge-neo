@@ -1,4 +1,4 @@
-"""Checkpoint selection must reach the loader and distinguish actual model content."""
+"""Checkpoint selection preserves model identity and shares validation only within one UI operation."""
 
 import json
 import struct
@@ -10,7 +10,7 @@ import pytest
 
 from modules_forge.clef.bundle import REQUIRED_FILES
 from modules_forge.clef.cache import identity
-from modules_forge.clef.core import TEMPLATES, ClefError, atomic_json, sha256, validate_request
+from modules_forge.clef.core import PROFILES, TEMPLATES, ClefError, atomic_json, sha256, validate_request
 
 
 def write_tensors(path, values):
@@ -41,12 +41,17 @@ def miniature_schema(monkeypatch):
         "lm_head.weight": ["BF16", [1]],
     }
     monkeypatch.setitem(custom_source.MODEL_SCHEMAS, ("clef-flash", "int8"), custom_source.schema_digest(schema))
-    monkeypatch.setitem(
-        custom_source.HEAD_SCHEMAS, "clef-flash", custom_source.schema_digest({"test.weight": ["BF16", [1]]})
-    )
+    schema["language_model.layers.0.linear_attn.in_proj_a.weight"] = ["U8", [1]]
+    monkeypatch.setitem(custom_source.MODEL_SCHEMAS, ("clef", "nf4"), custom_source.schema_digest(schema))
+    head = custom_source.schema_digest({"test.weight": ["BF16", [1]]})
+    for model in ("clef-flash", "clef"):
+        monkeypatch.setitem(custom_source.HEAD_SCHEMAS, model, head)
 
 
 def bundle(directory, profile="flash-int8"):
+    nf4 = PROFILES[profile]["precision"] == "nf4"
+    hidden = 5120 if nf4 else 4096
+    layers = 64 if nf4 else 32
     directory.mkdir(parents=True)
     for name in REQUIRED_FILES | {"model.safetensors"}:
         path = directory / name
@@ -54,19 +59,19 @@ def bundle(directory, profile="flash-int8"):
         path.write_text("fixture", encoding="utf-8")
     text = {
         "model_type": "qwen3_5_text",
-        "hidden_size": 4096,
-        "num_hidden_layers": 32,
-        "intermediate_size": 12288,
+        "hidden_size": hidden,
+        "num_hidden_layers": layers,
+        "intermediate_size": 17408 if nf4 else 12288,
         "vocab_size": 248320,
-        "num_attention_heads": 16,
+        "num_attention_heads": 24 if nf4 else 16,
         "num_key_value_heads": 4,
         "head_dim": 256,
         "linear_key_head_dim": 128,
         "linear_value_head_dim": 128,
         "linear_num_key_heads": 16,
-        "linear_num_value_heads": 32,
+        "linear_num_value_heads": 48 if nf4 else 32,
         "linear_conv_kernel_dim": 4,
-        "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 8,
+        "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * (layers // 4),
         "tie_word_embeddings": False,
         "attn_output_gate": True,
         "full_attention_interval": 4,
@@ -87,7 +92,7 @@ def bundle(directory, profile="flash-int8"):
         "hidden_size": 1152,
         "intermediate_size": 4304,
         "num_heads": 16,
-        "out_hidden_size": 4096,
+        "out_hidden_size": hidden,
         "patch_size": 16,
         "spatial_merge_size": 2,
         "temporal_patch_size": 2,
@@ -107,15 +112,22 @@ def bundle(directory, profile="flash-int8"):
         "vision_end_token_id": 248054,
         "quantization_config": {
             "quant_method": "bitsandbytes",
-            "load_in_8bit": True,
-            "load_in_4bit": False,
+            "load_in_8bit": not nf4,
+            "load_in_4bit": nf4,
             "llm_int8_skip_modules": ["visual", "lm_head"],
         },
     }
+    if nf4:
+        config["quantization_config"].update(
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype="bfloat16",
+            bnb_4bit_quant_storage="uint8",
+        )
     atomic_json(directory / "config.json", config)
     atomic_json(
         directory / "joint_head_config.json",
-        {"hidden_size": 4096, "width": 1024, "routing_layers": 2, "layers": 4, "heads": 16, "feedforward": 4096},
+        {"hidden_size": hidden, "width": 1024, "routing_layers": 2, "layers": 4, "heads": 16, "feedforward": 4096},
     )
     atomic_json(
         directory / "tokenizer_config.json", {"tokenizer_class": "Qwen2Tokenizer", "image_token": "<|image_pad|>"}
@@ -155,7 +167,7 @@ def bundle(directory, profile="flash-int8"):
     main = {
         "language_model.embed_tokens.weight": "BF16",
         "visual.patch_embed.proj.weight": "BF16",
-        "language_model.layers.0.linear_attn.in_proj_a.weight": "I8",
+        "language_model.layers.0.linear_attn.in_proj_a.weight": "U8" if nf4 else "I8",
     }
     write_tensors(directory / "model.safetensors", main)
     write_tensors(directory / "lm-head.safetensors", {"lm_head.weight": "BF16"})
@@ -384,6 +396,111 @@ def test_broken_manifest_and_other_architecture_are_refused(tmp_path):
     assert compatible_profiles(external) == []
 
 
+@pytest.fixture
+def nf4_checkpoint(tmp_path, monkeypatch):
+    from modules_forge import model_catalog
+
+    root = tmp_path.resolve()
+    monkeypatch.setattr(model_catalog, "ROOT", root)
+    return bundle(root / "models" / "Clef" / "checkpoints" / "custom", "clef-24gb")
+
+
+def test_nf4_profiles_validate_each_model_and_precision_once(nf4_checkpoint, monkeypatch):
+    from modules_forge.clef import local_source
+
+    manifest = Mock(wraps=local_source.checkpoint_manifest)
+    monkeypatch.setattr(local_source, "checkpoint_manifest", manifest)
+    assert local_source.compatible_profiles(nf4_checkpoint) == ["clef-24gb", "clef-16gb"]
+    assert [call.args[1] for call in manifest.call_args_list] == ["flash-int8", "clef-24gb", "flash-bf16", "clef-bf16"]
+    assert all(call.kwargs == {"verify_code": False} for call in manifest.call_args_list)
+    atomic_json(nf4_checkpoint / "tokenizer.json", {})
+    assert local_source.compatible_profiles(nf4_checkpoint) == []
+
+
+def test_compatibility_scope_uses_resolved_paths_and_returns_copies(nf4_checkpoint, tmp_path, monkeypatch):
+    from modules_forge.clef import custom_source, local_source
+
+    check = Mock(wraps=custom_source.check_processor)
+    monkeypatch.setattr(custom_source, "check_processor", check)
+    root = tmp_path.resolve()
+    with local_source.compatibility_scope():
+        local_source.compatible_profiles(nf4_checkpoint, root).clear()
+        profiles = local_source.compatible_profiles(f'"{nf4_checkpoint}"', root / "models" / "..")
+        assert profiles == ["clef-24gb", "clef-16gb"]
+        check.assert_called_once_with(nf4_checkpoint)
+        assert local_source.compatible_profiles(nf4_checkpoint, root / "other") == profiles
+        assert check.call_count == 2
+    assert local_source.compatible_profiles(nf4_checkpoint, root) == profiles
+    assert check.call_count == 3
+
+
+def test_missing_checkpoint_is_cached_only_until_scope_exit(tmp_path, monkeypatch):
+    from modules_forge.clef import local_source
+
+    path = tmp_path.resolve() / "missing"
+    manifest = Mock(wraps=local_source.checkpoint_manifest)
+    monkeypatch.setattr(local_source, "checkpoint_manifest", manifest)
+    with local_source.compatibility_scope():
+        assert local_source.compatible_profiles(path) == []
+        calls = manifest.call_count
+        assert local_source.compatible_profiles(str(path)) == []
+        assert manifest.call_count == calls
+    bundle(path)
+    assert local_source.compatible_profiles(path) == ["flash-int8"]
+
+
+@pytest.mark.parametrize("load_saved", [True, False])
+def test_ui_validates_selected_nf4_once_per_load_or_refresh(nf4_checkpoint, monkeypatch, load_saved):
+    from modules_forge.clef import custom_source, local_source, workspace_ui
+
+    path = str(nf4_checkpoint)
+    monkeypatch.setattr(local_source.local_assets, "selection", lambda _: {"checkpoint": path, "profile": "clef-16gb"})
+    check = Mock(wraps=custom_source.check_processor)
+    monkeypatch.setattr(custom_source, "check_processor", check)
+    if load_saved:
+        checkpoints, profiles = workspace_ui._load_checkpoints()
+    else:
+        checkpoints, profiles = workspace_ui._checkpoint_updates(path, "clef-16gb")
+    check.assert_called_once_with(nf4_checkpoint)
+    assert checkpoints["value"] == path and ("custom", path) in checkpoints["choices"]
+    assert profiles["value"] == "clef-16gb"
+    assert [value for _, value in profiles["choices"]] == ["clef-24gb", "clef-16gb"]
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_manual_refresh_rechecks_broken_nf4(nf4_checkpoint, monkeypatch, selected):
+    from modules_forge.clef import custom_source, local_source, workspace_ui
+
+    path = str(nf4_checkpoint)
+    selection = (path, "clef-24gb") if selected else (local_source.DEFAULT_CHECKPOINT, "flash-int8")
+    checkpoints, _ = workspace_ui._checkpoint_updates(*selection)
+    assert ("custom", path) in checkpoints["choices"]
+    atomic_json(nf4_checkpoint / "tokenizer.json", {})
+    check = Mock(wraps=custom_source.check_processor)
+    monkeypatch.setattr(custom_source, "check_processor", check)
+    checkpoints, profiles = workspace_ui._checkpoint_updates(*selection)
+    check.assert_called_once_with(nf4_checkpoint)
+    if selected:
+        # Keep the explicit selection, but discard the previously compatible profiles.
+        assert checkpoints["value"] == path
+        assert [value for _, value in profiles["choices"]] == list(PROFILES)
+    else:
+        assert path not in [value for _, value in checkpoints["choices"]]
+
+
+def test_official_profiles_need_no_manifest(monkeypatch):
+    from modules_forge.clef import local_source
+
+    manifest = Mock(side_effect=AssertionError("official selections do not need local files"))
+    monkeypatch.setattr(local_source, "checkpoint_manifest", manifest)
+    with local_source.compatibility_scope():
+        for profile in PROFILES:
+            expected = ["clef-24gb", "clef-16gb"] if profile in ("clef-24gb", "clef-16gb") else [profile]
+            assert local_source.compatible_profiles("official:" + profile) == expected
+        assert local_source.compatible_profiles("official:unknown") == []
+    manifest.assert_not_called()
+
+
 def test_discovery_does_not_hash_weights_or_import_models(tmp_path, monkeypatch):
     from modules_forge import model_catalog
     from modules_forge.clef import local_source
@@ -584,9 +701,11 @@ def test_file_identity_rehashes_without_change_counter(tmp_path, monkeypatch):
 def test_ui_restores_without_writing_and_passes_checkpoint_to_submit(tmp_path, monkeypatch):
     import gradio as gr
 
-    from modules_forge.clef import local_source, workspace_ui
+    from modules_forge.clef import custom_source, local_source, workspace_ui
 
+    tmp_path = tmp_path.resolve()
     external = bundle(tmp_path / "external")
+    monkeypatch.setattr(local_source, "checkpoint_roots", lambda _: (external,))
     monkeypatch.setattr(
         "modules_forge.local_assets.selection",
         lambda _: {"checkpoint": str(external), "search_directory": str(tmp_path), "profile": "flash-int8"},
@@ -595,8 +714,11 @@ def test_ui_restores_without_writing_and_passes_checkpoint_to_submit(tmp_path, m
     monkeypatch.setattr("modules_forge.local_assets.save_selection", save)
     monkeypatch.setattr(workspace_ui, "environment_status", lambda: "ready")
     assert local_source.load_selection() == (str(external), "flash-int8")
+    check = Mock(wraps=custom_source.check_processor)
+    monkeypatch.setattr(custom_source, "check_processor", check)
     with gr.Blocks() as app:
         workspace_ui.build(tmp_path / "outputs")
+    check.assert_called_once_with(external)
     components = {getattr(component, "label", ""): component for component in app.blocks.values()}
     selected = components["チェックポイント"]
     assert selected.value == str(external) and selected.do_not_save_to_config
