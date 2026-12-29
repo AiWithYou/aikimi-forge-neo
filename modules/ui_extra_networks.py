@@ -770,25 +770,27 @@ def create_ui(interface: gr.Blocks, unrelated_tabs, tabname):
     for tab in unrelated_tabs:
         tab.select(fn=None, _js=f"function(){{extraNetworksUnrelatedTabSelected('{tabname}');}}", show_progress=False)
 
-    for page, tab in zip(ui.stored_extra_pages, related_tabs):
+    def bind_page_events(page_index, page, tab, page_elem):
         jscode = "function(){{" f"extraNetworksTabSelected('{tabname}', '{tabname}_{page.extra_networks_tabname}_prompts', {str(page.allow_prompt).lower()}, {str(page.allow_negative_prompt).lower()}, '{tabname}_{page.extra_networks_tabname}');" f"applyExtraNetworkFilter('{tabname}_{page.extra_networks_tabname}');" "}}"
         tab.select(fn=None, _js=jscode, show_progress=False)
 
         def refresh():
-            for pg in ui.stored_extra_pages:
-                pg.refresh()
-            create_html()
-            return ui.pages_contents
+            page.refresh()
+            content = page.create_html(ui.tabname)
+            # Keep the cache empty until pages_html() has populated every page.
+            if len(ui.pages_contents) == len(ui.stored_extra_pages):
+                ui.pages_contents[page_index] = content
+            return content
 
         button_refresh = gr.Button("Refresh", elem_id=f"{tabname}_{page.extra_networks_tabname}_extra_refresh_internal", visible=False)
-        button_refresh.click(fn=refresh, outputs=ui.pages).then(fn=lambda: None, _js="function(){ " + f"applyExtraNetworkFilter('{tabname}_{page.extra_networks_tabname}');" + " }").then(fn=lambda: None, _js="() => window.setupAllResizeHandles?.()")
+        button_refresh.click(fn=refresh, outputs=[page_elem]).then(fn=lambda: None, _js="function(){ " + f"applyExtraNetworkFilter('{tabname}_{page.extra_networks_tabname}');" + " }").then(fn=lambda: None, _js="() => window.setupAllResizeHandles?.()")
 
-    def create_html():
-        ui.pages_contents = [pg.create_html(ui.tabname) for pg in ui.stored_extra_pages]
+    for page_index, page in enumerate(ui.stored_extra_pages):
+        bind_page_events(page_index, page, related_tabs[page_index], ui.pages[page_index])
 
     def pages_html():
         if not ui.pages_contents:
-            create_html()
+            ui.pages_contents = [pg.create_html(ui.tabname) for pg in ui.stored_extra_pages]
         return ui.pages_contents
 
     interface.load(fn=pages_html, outputs=ui.pages).then(fn=lambda: None, _js="() => window.setupAllResizeHandles?.()")
