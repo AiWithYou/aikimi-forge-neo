@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +35,7 @@ from anima3b.semantic_v2 import QualityAnchoredSemanticConnectorV2
 from anima3b.standard_lora import (
     apply_standard_lora_selection,
     apply_standard_lora_selections,
+    required_standard_lora_names,
 )
 
 
@@ -342,9 +344,49 @@ class Anima38ExtensionTests(unittest.TestCase):
                 },
             }
             self.assertEqual(found, expected)
+            selected = {name: path for name, path in expected.items() if path in {str(paths[2]), str(paths[5])}}
+            with (
+                patch("anima3b.files.lora_roots", return_value=[*roots, roots[0] / "portrait"]),
+                patch("anima3b.files.safe_open", wraps=safe_open) as opened,
+            ):
+                self.assertEqual(standard_anima_loras(names=iter([*selected, "style"])), selected)
+            self.assertCountEqual([args[0] for args, _ in opened.call_args_list], [paths[2], paths[5]])
+
             processing = SimpleNamespace(prompt="portrait", all_prompts=["portrait"], extra_generation_params={})
             self.assertTrue(apply_standard_lora_selections(processing, [(name, 0.5) for name in found], found))
             self.assertEqual(processing.prompt.count("<lora:"), len(expected))
+
+    def test_empty_standard_lora_request_skips_discovery(self):
+        with patch("anima3b.files.lora_roots") as roots:
+            self.assertEqual(standard_anima_loras(names=iter(())), {})
+        roots.assert_not_called()
+
+    def test_requested_loras_respect_reserved_names_and_reject_invalid_headers(self):
+        with TemporaryDirectory() as directory:
+            first, second = Path(directory) / "first", Path(directory) / "second"
+            first.mkdir()
+            second.mkdir()
+            (first / "portrait.pt").touch()
+            (first / "landscape.ckpt").touch()
+            tensors = {f"blocks.{block}.cross_attn.q.lora_down.weight": torch.ones(1) for block in range(28)}
+            for name in ("portrait", "landscape", "unused"):
+                save_file(tensors, second / f"{name}.safetensors", metadata={"modelspec.architecture": "anima"})
+            save_file(tensors, second / "unrelated.safetensors")
+            (second / "broken.safetensors").write_bytes(b"broken")
+            with (
+                patch("anima3b.files.lora_roots", return_value=[first, second]),
+                patch("anima3b.files.safe_open", wraps=safe_open) as opened,
+            ):
+                names = {"second/portrait", "second/landscape", "unrelated", "broken", "missing"}
+                found = standard_anima_loras(names=names)
+            self.assertEqual(
+                found,
+                {f"second/{name}": str(second / f"{name}.safetensors") for name in ("portrait", "landscape")},
+            )
+            self.assertCountEqual(
+                [args[0] for args, _ in opened.call_args_list],
+                [second / f"{name}.safetensors" for name in ("portrait", "landscape", "unrelated", "broken")],
+            )
 
     def test_lora_discovery_before_settings_are_ready_ignores_hidden_folders(self):
         from anima3b.files import _lora_files
@@ -451,6 +493,30 @@ class Anima38ExtensionTests(unittest.TestCase):
             processing.extra_generation_params["Anima 3.8B standard LoRA"],
             "regular-anima:1.25",
         )
+
+    def test_selected_standard_lora_rejects_registered_prompt_alias_for_same_file(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "style.safetensors"
+            save_file(
+                {f"blocks.{block}.cross_attn.q.lora_down.weight": torch.ones(1) for block in range(28)},
+                path,
+                metadata={"modelspec.architecture": "anima"},
+            )
+            networks = SimpleNamespace(
+                available_networks={}, available_network_aliases={"alias": SimpleNamespace(filename=str(path))}
+            )
+            processing = SimpleNamespace(prompt="portrait", all_prompts=["<lora:alias:1>"], extra_generation_params={})
+            selections = [("style", 0.8)]
+            with (
+                patch.dict(sys.modules, {"networks": networks}),
+                patch("anima3b.files.lora_roots", return_value=[path.parent]),
+            ):
+                names = required_standard_lora_names(processing, selections)
+                self.assertEqual(names, {"style"})
+                with self.assertRaisesRegex(ValueError, "プロンプト"):
+                    apply_standard_lora_selections(processing, selections, standard_anima_loras(names=names))
+            self.assertEqual(processing.prompt, "portrait")
+            self.assertEqual(processing.extra_generation_params, {})
 
     def test_standard_lora_selection_rejects_stale_or_nonfinite_values(self):
         processing = SimpleNamespace(

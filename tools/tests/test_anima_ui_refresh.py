@@ -142,6 +142,7 @@ class AnimaStandardLoraProcessTests(unittest.TestCase):
             ("Style A", float("inf")),
             ("Style A", float("-inf")),
             ("Style A", 0.0, "Style A", float("nan")),
+            ("Style A", 0.8, "Style B", float("nan")),
         ):
             with self.subTest(values=values):
                 with self.assertRaisesRegex(ValueError, "Standard Anima LoRA strength must be finite"):
@@ -160,7 +161,7 @@ class AnimaStandardLoraProcessTests(unittest.TestCase):
         ):
             with self.subTest(values=values):
                 processing = self.process(*values)
-                self.scan.assert_called_once_with()
+                self.scan.assert_called_once_with({"Style A"})
                 self.assertEqual(processing.prompt, f"portrait <lora:{expected}>")
                 self.assertEqual(processing.all_prompts, [processing.prompt])
                 self.assertEqual(processing.extra_generation_params, {"Anima 3.8B standard LoRA": expected})
@@ -168,7 +169,30 @@ class AnimaStandardLoraProcessTests(unittest.TestCase):
     def test_active_selection_still_rejects_prompt_overlap(self):
         with self.assertRaisesRegex(ValueError, "プロンプト"):
             self.process("Style A", 0.8, prompt="portrait <lora:Style A:0.7>")
-        self.scan.assert_called_once_with()
+        self.scan.assert_called_once_with({"Style A"})
+
+    def test_discovery_requests_active_slots_and_only_unregistered_prompt_tags(self):
+        second = Path(self.scan.return_value["Style A"]).with_name("second.safetensors")
+        second.touch()
+        self.scan.return_value["Style B"] = str(second)
+        known = SimpleNamespace(filename=str(second.with_name("known.safetensors")))
+        networks = SimpleNamespace(available_networks={"Known": known}, available_network_aliases={"Alias": known})
+        processing = SimpleNamespace(
+            prompt=["<lora:Known:1>", "<lora:  folder/unknown  :0.5>"],
+            all_prompts=["<lora:Alias:0.3> <lora:expanded:1>", "<lora:expanded:0.8>"],
+            extra_generation_params={},
+        )
+        with patch.dict(sys.modules, {"networks": networks}):
+            self.script.process(
+                processing, True, "adapter", 1.0, False, 1.0, False, "Style A", "0.8", "Skip", 0, "Style B", -0.5
+            )
+        self.scan.assert_called_once_with({"Style A", "Style B", "folder/unknown", "expanded"})
+        self.assertEqual(processing.extra_generation_params["Anima 3.8B standard LoRA"], "Style A:0.8, Style B:-0.5")
+
+    def test_unregistered_prompt_tag_is_requested_without_networks(self):
+        with patch.dict(sys.modules, {"networks": None}):
+            self.process("Style A", 0.8, prompt="portrait <lora:other:0.7>")
+        self.scan.assert_called_once_with({"Style A", "other"})
 
 
 class AnimaUIRefreshTests(unittest.TestCase):

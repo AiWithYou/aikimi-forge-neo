@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import math
-
 import gradio as gr
 from anima3b.files import adapters, standard_anima_loras
 from anima3b.standard_lora import (
     NO_STANDARD_LORA,
+    active_standard_lora_selections,
     apply_standard_lora_selections,
+    required_standard_lora_names,
 )
 
 from modules import scripts
@@ -39,15 +39,7 @@ def _standard_lora_selection_pairs(
 
 
 def _has_active_standard_lora(selections: list[tuple[str | None, float]]) -> bool:
-    for name, strength in selections:
-        if name in {None, "", NO_STANDARD_LORA}:
-            continue
-        value = float(strength)
-        if not math.isfinite(value):
-            raise ValueError("Standard Anima LoRA strength must be finite.")
-        if value != 0:
-            return True
-    return False
+    return any(active_standard_lora_selections(selections))
 
 
 def _runtime_for(model):
@@ -316,10 +308,11 @@ class Anima3BScript(scripts.Script):
         )
         if not _has_active_standard_lora(selections):
             return
+        names = required_standard_lora_names(p, selections)
         apply_standard_lora_selections(
             p,
             selections,
-            standard_anima_loras(),
+            standard_anima_loras(names),
         )
 
     def process_batch(

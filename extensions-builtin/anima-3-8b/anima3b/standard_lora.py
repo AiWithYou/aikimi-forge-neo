@@ -3,11 +3,47 @@ from __future__ import annotations
 import math
 import re
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 NO_STANDARD_LORA = "None"
+
+
+def active_standard_lora_selections(
+    selections: Iterable[tuple[str | None, float]],
+) -> Iterator[tuple[str, float]]:
+    """Yield the first nonzero weight for each selected LoRA."""
+    seen: set[str] = set()
+    for name, strength in selections:
+        if name in {None, "", NO_STANDARD_LORA} or name in seen:
+            continue
+        strength = float(strength)
+        if not math.isfinite(strength):
+            raise ValueError("Standard Anima LoRA strength must be finite.")
+        if strength == 0:
+            continue
+        seen.add(name)
+        yield name, strength
+
+
+def _prompt_lora_networks(processing: Any) -> dict[str, Any]:
+    prompts = processing.prompt if isinstance(processing.prompt, list) else [processing.prompt]
+    tags = re.findall(r"<lora:\s*([^:>]+?)\s*:", "\n".join([*prompts, *processing.all_prompts]))
+    networks = sys.modules.get("networks")
+    registered = getattr(networks, "available_networks", {})
+    aliases = getattr(networks, "available_network_aliases", {})
+    return {tag: registered.get(tag) or aliases.get(tag) for tag in tags}
+
+
+def required_standard_lora_names(
+    processing: Any,
+    selections: Iterable[tuple[str | None, float]],
+) -> set[str]:
+    """Include unresolved prompt tags so duplicate files can still be detected."""
+    names = {name for name, _ in active_standard_lora_selections(selections)}
+    names.update(tag for tag, known in _prompt_lora_networks(processing).items() if not known)
+    return names
 
 
 def _append_lora_tag(prompt: str, name: str, strength: float) -> str:
@@ -52,22 +88,12 @@ def apply_standard_lora_selections(
     """Inject UI-selected LoRAs into standard Forge prompt processing."""
 
     validated: list[tuple[str, float]] = []
-    seen: set[str] = set()
     paths: set[Path] = set()
     local_paths = set(getattr(processing, "_local_lora_paths", ()))
     own_paths = set(getattr(processing, "_anima_standard_lora_paths", ()))
-    prompts = processing.prompt if isinstance(processing.prompt, list) else [processing.prompt]
-    tags = re.findall(r"<lora:\s*([^:>]+?)\s*:", "\n".join([*prompts, *processing.all_prompts]))
-    networks = sys.modules.get("networks")
+    tags = _prompt_lora_networks(processing)
 
-    for name, strength in selections:
-        if name in {None, "", NO_STANDARD_LORA} or name in seen:
-            continue
-        strength = float(strength)
-        if not math.isfinite(strength):
-            raise ValueError("Standard Anima LoRA strength must be finite.")
-        if strength == 0:
-            continue
+    for name, strength in active_standard_lora_selections(selections):
         if name not in available:
             raise FileNotFoundError(f"Standard Anima LoRA '{name}' is unavailable. Refresh Forge and select it again.")
         path = Path(available[name]).resolve()
@@ -76,10 +102,7 @@ def apply_standard_lora_selections(
 
         if path in paths or path in local_paths:
             raise ValueError(f"Anima欄とLoRA選択欄に同じファイルがあります: {path.name}")
-        for tag in tags:
-            known = None
-            if networks is not None:
-                known = networks.available_networks.get(tag) or networks.available_network_aliases.get(tag)
+        for tag, known in tags.items():
             tagged_path = (
                 Path(known.filename).resolve()
                 if known
@@ -90,7 +113,6 @@ def apply_standard_lora_selections(
             if tagged_path == path and path not in own_paths:
                 raise ValueError(f"プロンプトとAnima欄に同じファイルがあります: {path.name}")
 
-        seen.add(name)
         paths.add(path)
         validated.append((name, strength))
 

@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 from safetensors import SafetensorError, safe_open
@@ -114,9 +115,14 @@ def _lora_files(root: Path):
         yield from (Path(directory) / name for name in sorted(filenames, key=natural_key))
 
 
-def standard_anima_loras() -> dict[str, str]:
+def standard_anima_loras(names: Iterable[str] | None = None) -> dict[str, str]:
     """Find complete 28-, 40-, or 52-block Anima LoRAs from their headers."""
 
+    requested = None if names is None else set(names)
+    if requested is not None and not requested:
+        return {}
+
+    # All candidates reserve their Forge names before we filter the headers.
     candidates: dict[str, Path] = {}
     seen: set[str] = set()
     for root in lora_roots():
@@ -136,6 +142,8 @@ def standard_anima_loras() -> dict[str, str]:
 
     found: dict[str, str] = {}
     for name, path in candidates.items():
+        if requested is not None and name not in requested:
+            continue
         if path.suffix.lower() != ".safetensors":
             continue
         try:
