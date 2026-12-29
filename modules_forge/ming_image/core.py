@@ -221,12 +221,26 @@ def check_checkout_paths(directory):
     if not (directory / ".git").is_dir():
         raise MingImageError("ComfyUI の Git チェックアウトが見つかりません。")
 
-    def raise_walk_error(error):
-        raise error
-
-    for folder, dirs, files in os.walk(directory, onerror=raise_walk_error):
-        if any(_linked(Path(folder) / name) for name in (*dirs, *files)):
-            raise MingImageError("ComfyUI にリンクやジャンクションがあります。")
+    stack = [Path(directory)]
+    while stack:
+        with os.scandir(stack.pop()) as entries:
+            for entry in entries:
+                if os.name == "nt":
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode) or bool(
+                        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    ):
+                        raise MingImageError("ComfyUI にリンクやジャンクションがあります。")
+                    if stat.S_ISDIR(info.st_mode):
+                        stack.append(entry.path)
+                else:
+                    try:
+                        if entry.is_symlink():
+                            raise MingImageError("ComfyUI にリンクやジャンクションがあります。")
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except FileNotFoundError:
+                        continue
 
 
 def checkout_changed(status):
