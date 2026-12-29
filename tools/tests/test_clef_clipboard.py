@@ -1,12 +1,20 @@
 """Clipboard additions share file imports and preserve folder input without GPU work."""
 
 import copy
+import os
+import time
+from collections import OrderedDict
+from unittest.mock import call, patch
 
 import gradio as gr
+import pytest
 from PIL import Image
 
+from modules.file_identity import cache_file_identity
+from modules_forge.clef import collection
 from modules_forge.clef import workspace_ui as workspace
-from modules_forge.clef.collection import scan_folder
+from modules_forge.clef.collection import scan_files, scan_folder
+from modules_forge.clef.core import ClefError
 
 
 def build(tmp_path, monkeypatch):
@@ -83,3 +91,113 @@ def test_same_path_is_not_added_twice_but_identical_images_at_other_paths_are_di
     result = callback(app, "load_files").fn(base, [path, other, other])
     assert [item["name"] for item in result[0]["items"]] == ["one.png", "same.png"]
     assert [item["id"] for item in result[0]["items"]] == ["0", "1"]
+
+
+def test_workbench_inspects_only_new_individual_files_across_both_imports(tmp_path, monkeypatch):
+    app = build(tmp_path, monkeypatch)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    base = scan_folder(str(folder))
+    paths = [image(tmp_path / f"{i}.png") for i in range(4)]
+    with patch.object(collection, "inspect_image", wraps=collection.inspect_image) as inspect:
+        for count in range(1, len(paths) + 1):
+            callback(app, "load_files").fn(base, paths[:count])
+        callback(app, "load_folder").fn(str(folder), False, paths)
+        assert inspect.call_args_list == [call(path) for path in paths]
+        other = build(tmp_path, monkeypatch)
+        callback(other, "load_files").fn(base, paths[:1])
+        assert inspect.call_count == len(paths) + 1
+
+
+def test_cached_items_keep_alias_names_and_follow_symlink_changes(tmp_path):
+    first, second = tmp_path / "first.png", tmp_path / "second.png"
+    image(first)
+    image(second, "red")
+    alias = tmp_path / "alias.png"
+    try:
+        alias.symlink_to(first)
+    except OSError:
+        pytest.skip("Symlink permission unavailable")
+    cache = OrderedDict()
+    with patch.object(collection, "inspect_image", wraps=collection.inspect_image) as inspect:
+        original, linked = scan_files([first, alias], cache=cache)["items"]
+        assert linked == {**original, "name": alias.name, "id": "1"}
+        inspect.assert_called_once_with(first)
+        alias.unlink()
+        alias.symlink_to(second)
+        updated = scan_files([alias], cache=cache)["items"][0]
+        assert updated["name"] == alias.name and updated["path"] == str(second.resolve())
+        assert updated["sha256"] != original["sha256"]
+        assert inspect.call_count == 2
+
+
+def test_scan_results_cannot_mutate_cached_metadata(tmp_path):
+    path = image(tmp_path / "source.png")
+    expected = scan_files([path])
+    cache = OrderedDict()
+    for _ in range(2):
+        item = scan_files([path], cache=cache)["items"][0]
+        item["sha256"] = "edited"
+        item["source_size"][0] = 0
+    assert scan_files([path], cache=cache) == expected
+
+
+def test_same_size_rewrite_with_restored_mtime_invalidates_scan(tmp_path):
+    path = tmp_path / "source.bmp"
+    image(path)
+    cache = OrderedDict()
+    original = scan_files([path], cache=cache)["items"][0]
+    before = cache_file_identity(path)
+    time.sleep(0.02)  # Let the filesystem clock advance before restoring the original mtime.
+    image(path, "red")
+    os.utime(path, ns=(before[1], before[1]))
+    after = cache_file_identity(path)
+    assert before[1:3] == after[1:3] and before[4] == after[4]
+    assert before[-1] != after[-1]
+    updated = scan_files([path], cache=cache)["items"][0]
+    assert updated["sha256"] != original["sha256"]
+
+
+@pytest.mark.parametrize("condition", ["no_change_time", "stat_error", "changed_during_read", "restat_error"])
+def test_unreliable_file_identity_never_caches_an_inspection(tmp_path, condition):
+    path = tmp_path / "source.png"
+    image(path)
+    expected = scan_files([path])
+    before = (*cache_file_identity(path)[:-1], 1)
+    identities = {
+        "no_change_time": [(*before[:-1], None)],
+        "stat_error": [OSError()],
+        "changed_during_read": [before, (*before[:-1], 2)],
+        "restat_error": [before, OSError()],
+    }[condition]
+    cache = OrderedDict()
+    with (
+        patch.object(collection, "cache_file_identity", side_effect=identities * 2),
+        patch.object(collection, "inspect_image", wraps=collection.inspect_image) as inspect,
+    ):
+        for _ in range(2):
+            assert scan_files([path], cache=cache) == expected
+        assert inspect.call_count == 2
+        assert not cache
+
+
+def test_corrupt_files_are_never_cached(tmp_path):
+    path = tmp_path / "broken.png"
+    path.write_bytes(b"broken")
+    cache = OrderedDict()
+    with patch.object(collection, "inspect_image", wraps=collection.inspect_image) as inspect:
+        for _ in range(2):
+            with pytest.raises(ClefError, match="broken.png"):
+                scan_files([path], cache=cache)
+        assert inspect.call_count == 2
+        assert not cache
+
+
+def test_scan_evicts_the_least_recently_used_of_256_files(tmp_path):
+    paths = [image(tmp_path / f"{i}.png") for i in range(257)]
+    cache = OrderedDict()
+    scan_files(paths[:256], cache=cache)
+    with patch.object(collection, "inspect_image", wraps=collection.inspect_image) as inspect:
+        scan_files([paths[0], paths[256], paths[0], paths[1]], cache=cache)
+        assert inspect.call_args_list == [call(paths[256]), call(paths[1])]
+    assert len(cache) == 256
