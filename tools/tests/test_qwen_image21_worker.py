@@ -158,6 +158,34 @@ class WorkerJobTests(unittest.TestCase):
             result = worker.resident_run(self.payload)
         return result, loader
 
+    def test_resident_progress_is_file_only_unless_debug_and_cli_still_emits_events(self):
+        self.request["steps"] = 50
+        self.pipe.timesteps = list(range(50))
+        self.write_request()
+        payload = self.root / "payload.json"
+        payload.write_text(json.dumps(self.payload), encoding="utf-8")
+        for mode in ("debug", "resident", "cli"):
+            worker.clear_runtime()
+            with (
+                self.subTest(mode=mode),
+                mock.patch.object(worker, "_load_runtime", return_value=self.runtime),
+                mock.patch.object(worker, "_atomic_json", wraps=worker._atomic_json) as write,
+                redirect_stdout(io.StringIO()) as output,
+                mock.patch.object(output, "flush", wraps=output.flush) as flush,
+            ):
+                if mode == "cli":
+                    with mock.patch.object(sys, "argv", ["worker", "--request", str(payload)]):
+                        self.assertEqual(worker.main(), 0)
+                else:
+                    worker.resident_run({**self.payload, "verbose_progress": mode == "debug"})
+                events = [event for (path, event), _ in write.call_args_list if path.name == "progress.json"]
+                self.assertEqual(sum(e["stage"] == "sampling" for e in events), 50)
+                self.assertEqual(events[-1]["stage"], "complete")
+                self.assertEqual(json.loads((self.job / "progress.json").read_text(encoding="utf-8")), events[-1])
+                expected = "".join("QWEN_IMAGE21_EVENT " + json.dumps(e, ensure_ascii=False) + "\n" for e in events)
+                self.assertEqual(output.getvalue(), "" if mode == "resident" else expected)
+                self.assertEqual(flush.call_count, 0 if mode == "resident" else len(events))
+
     def test_lora_snapshot_is_checked_after_load_inference_and_during_save(self):
         from modules_forge.local_assets import file_identity
 

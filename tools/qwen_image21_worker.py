@@ -15,6 +15,7 @@ import os
 import sys
 import time
 import traceback
+from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
 from types import MethodType
@@ -41,6 +42,7 @@ DIFFUSERS_REVISION = "6256aa7666cedd47443adc8f82da9a10e110b09c"
 MODEL_ID = "Qwen/Qwen-Image-2.1"
 PROFILES = {**TURBO_PROFILES, "base_q4_k_m": (REGULAR_MODEL_ID, REGULAR_REVISION)}
 EVENT_PREFIX = "QWEN_IMAGE21_EVENT "
+_PROGRESS_STDOUT = ContextVar("progress_stdout", default=True)
 # Keep the small input/output and timestep projections in BF16. Attention and
 # feed-forward projections inside every denoising block use LLM.int8().
 _RESIDENT_RUNTIME: dict[str, Any] | None = None
@@ -63,8 +65,9 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
 def _progress(job: Path, stage: str, message: str, progress: float, **extra: Any) -> None:
     event = {"stage": stage, "message": message, "progress": max(0.0, min(1.0, progress)), **extra}
     _atomic_json(job / "progress.json", event)
-    sys.stdout.write(EVENT_PREFIX + json.dumps(event, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    if _PROGRESS_STDOUT.get():
+        sys.stdout.write(EVENT_PREFIX + json.dumps(event, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 
 
 def _check_cancel(job: Path) -> None:
@@ -1185,7 +1188,12 @@ def run_request(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def resident_run(payload: dict[str, Any]) -> dict[str, Any]:
-    return run_request(payload)
+    # Studio reads progress.json. The standalone CLI also streams every event.
+    token = _PROGRESS_STDOUT.set(payload.get("verbose_progress") is True)
+    try:
+        return run_request(payload)
+    finally:
+        _PROGRESS_STDOUT.reset(token)
 
 
 def main() -> int:

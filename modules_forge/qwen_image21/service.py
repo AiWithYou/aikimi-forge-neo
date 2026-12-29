@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import logging
 import threading
 import time
 import uuid
@@ -304,6 +305,7 @@ class Studio:
                     "precision": request.precision,
                     "memory_mode": request.memory_mode,
                     "job_dir": str(job.directory.resolve()),
+                    "verbose_progress": logging.getLogger(__name__).isEnabledFor(logging.DEBUG),
                 },
                 job.directory / "worker.log",
             )
