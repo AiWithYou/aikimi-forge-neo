@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import tempfile
 import threading
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from tools import aikimi_setup
 from tools.aikimi_setup import (
     ArtifactSpec,
     DiskSpaceError,
@@ -114,8 +117,10 @@ class AikimiSetupTests(unittest.TestCase):
         from tools.aikimi_setup import main
 
         output = io.StringIO()
-        with tempfile.TemporaryDirectory() as folder, redirect_stdout(output), mock.patch(
-            "modules.aikimi_capabilities.h3_image_files", return_value=(False, True, False)
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            redirect_stdout(output),
+            mock.patch("modules.aikimi_capabilities.h3_image_files", return_value=(False, True, False)),
         ):
             self.assertEqual(main(["status", "--json"], repository_root=Path(folder)), 0)
         states = {item["model"]: item["available"] for item in json.loads(output.getvalue())["profiles"]}
@@ -398,6 +403,179 @@ class AikimiSetupTests(unittest.TestCase):
                 installer = self.make_installer(root, fixture_profile(url))
                 with self.assertRaisesRegex(SetupError, "escapes the repository root"):
                     installer.install("fixture", dry_run=False, keep_source=False)
+
+
+class RepairVerificationTests(unittest.TestCase):
+    """Only the install inside one repair may reuse its successful checks."""
+
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        profile = fixture_profile("https://example.com/artifact.bin")
+        self.model = root / profile.artifacts[0].relative_path
+        self.model.parent.mkdir(parents=True)
+        self.model.write_bytes(FIXTURE_BYTES)
+
+        header = b'{"weight": {}}'
+        data = len(header).to_bytes(8, "little") + header + FIXTURE_BYTES
+        generated = GeneratedArtifactSpec(
+            "models/fixture/int8.safetensors", len(data), ("weight",), (), "models/fixture/int8.sha256"
+        )
+        self.converted = root / generated.relative_path
+        self.converted.write_bytes(data)
+        self.sidecar = root / generated.sidecar_relative_path
+        self.sidecar.write_text(f"{hashlib.sha256(data).hexdigest()}  {self.converted.name}\n", encoding="ascii")
+        self.profile = replace(profile, generated=generated)
+        self.installer = Installer(root, {"fixture": self.profile}, stdout=io.StringIO(), disk_usage=ample_disk)
+        self.sha256 = self.enterContext(mock.patch.object(aikimi_setup, "_sha256", wraps=aikimi_setup._sha256))
+
+    def repair(self):
+        return self.installer.repair("fixture", dry_run=False, keep_source=False)
+
+    def test_repair_hashes_each_ready_file_once_per_operation(self) -> None:
+        for _ in range(2):
+            self.sha256.reset_mock()
+            report = self.repair()
+            self.assertEqual(report["install"]["skipped"], [self.profile.artifacts[0].relative_path])
+            self.assertEqual(report["install"]["installed"], [])
+            self.assertEqual(self.sha256.call_args_list, [mock.call(self.model), mock.call(self.converted)])
+
+        self.sha256.reset_mock()
+        self.assertTrue(self.installer.verify(["fixture"])["ok"])
+        self.installer.install("fixture", dry_run=False, keep_source=False)
+        self.assertEqual(
+            self.sha256.call_args_list,
+            [mock.call(self.model), mock.call(self.converted), mock.call(self.converted), mock.call(self.model)],
+        )
+
+    def test_repair_hashes_only_the_new_download_after_quarantine(self) -> None:
+        with fixture_server() as (server, handler):
+            bad = replace(
+                self.profile.artifacts[0],
+                artifact_id="broken",
+                relative_path="models/fixture/broken.bin",
+                url=f"http://127.0.0.1:{server.server_port}/artifact.bin",
+            )
+            target = self.installer.root / bad.relative_path
+            target.write_bytes(b"broken")
+            profile = replace(self.profile, artifacts=(*self.profile.artifacts, bad))
+            self.installer = Installer(
+                self.installer.root,
+                {"fixture": profile},
+                stdout=io.StringIO(),
+                disk_usage=ample_disk,
+                allow_test_http=True,
+            )
+            report = self.repair()
+            self.assertEqual(handler.ranges, [None])
+            self.assertEqual(report["install"]["installed"], [bad.relative_path])
+            self.assertEqual((self.installer.root / report["quarantined"][0]).read_bytes(), b"broken")
+            self.assertEqual(
+                self.sha256.call_args_list,
+                [mock.call(self.model), mock.call(self.converted), mock.call(Path(f"{target}.part"))],
+            )
+
+    def test_dry_run_keeps_the_existing_verification_and_planning_steps(self) -> None:
+        with mock.patch.object(aikimi_setup, "_file_identity", side_effect=AssertionError("unexpected cache lookup")):
+            report = self.installer.repair("fixture", dry_run=True, keep_source=False)
+        self.assertEqual(report["install_plan"]["planned_paths"], [])
+        self.assertEqual(self.sha256.call_args_list, [mock.call(self.model), mock.call(self.converted)])
+
+    def test_repair_rechecks_files_that_changed_during_verification(self) -> None:
+        def identity(path):
+            changed = int(mock.call(path) in self.sha256.call_args_list)
+            return (1, 2, changed, 3, 4)
+
+        with mock.patch.object(aikimi_setup, "_file_identity", side_effect=identity):
+            self.repair()
+        self.assertEqual(self.sha256.call_args_list.count(mock.call(self.model)), 2)
+        self.assertEqual(self.sha256.call_args_list.count(mock.call(self.converted)), 2)
+
+    def test_repair_rechecks_when_identity_is_unavailable(self) -> None:
+        for result in (
+            {"return_value": None},
+            {"return_value": (1, 2, None, 3, 4)},
+            {"return_value": (1, 2, 3, None, 4)},
+            {"side_effect": OSError},
+        ):
+            with self.subTest(result=result), mock.patch.object(aikimi_setup, "_file_identity", **result):
+                self.sha256.reset_mock()
+                self.repair()
+                self.assertEqual(self.sha256.call_args_list.count(mock.call(self.model)), 2)
+                self.assertEqual(self.sha256.call_args_list.count(mock.call(self.converted)), 2)
+
+    @unittest.skipUnless(os.name == "nt", "requires the Windows file-information API")
+    def test_windows_change_time_failure_never_uses_creation_time(self) -> None:
+        import ctypes
+
+        with mock.patch.object(ctypes.windll.kernel32, "GetFileInformationByHandleEx", return_value=0):
+            self.assertIsNone(aikimi_setup._file_identity(self.model)[2])
+
+    def repair_with_change(self, change) -> None:
+        install = self.installer.install
+
+        def retry(*args, **kwargs):
+            change()
+            return install(*args, **kwargs)
+
+        with mock.patch.object(self.installer, "install", side_effect=retry):
+            self.repair()
+
+    def test_repair_rejects_same_size_rewrites_with_restored_mtime(self) -> None:
+        def rewrite(path):
+            info = path.stat()
+            with path.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b"!")
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+        for path in (self.model, self.converted):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                with self.assertRaises(IntegrityError):
+                    self.repair_with_change(lambda path=path: rewrite(path))
+                path.write_bytes(original)
+
+    def test_repair_rechecks_replaced_sidecar_with_identical_text(self) -> None:
+        replacement = self.sidecar.with_suffix(".new")
+        replacement.write_bytes(self.sidecar.read_bytes())
+        self.repair_with_change(lambda: replacement.replace(self.sidecar))
+        self.assertEqual(self.sha256.call_args_list.count(mock.call(self.model)), 1)
+        self.assertEqual(self.sha256.call_args_list.count(mock.call(self.converted)), 2)
+
+    def test_repair_checks_sidecar_digest_even_if_identity_matches(self) -> None:
+        def change_digest():
+            self.sidecar.write_text(f"{'0' * 64}  {self.converted.name}\n", encoding="ascii")
+
+        with (
+            mock.patch.object(aikimi_setup, "_file_identity", return_value=(1, 2, 3, 4, 5)),
+            self.assertRaises(IntegrityError),
+        ):
+            self.repair_with_change(change_digest)
+
+    def test_repair_requires_the_full_spec_to_match(self) -> None:
+        artifact = replace(self.profile.artifacts[0], header_markers=("other",))
+        generated = replace(self.profile.generated, header_markers=("other",))
+        for profile in (replace(self.profile, artifacts=(artifact,)), replace(self.profile, generated=generated)):
+            with self.subTest(profile=profile), self.assertRaises(IntegrityError):
+                self.repair_with_change(lambda profile=profile: self.installer.profiles.update(fixture=profile))
+            self.installer.profiles["fixture"] = self.profile
+
+    def test_repair_rejects_symlinks_to_verified_files(self) -> None:
+        for path in (self.model, self.converted, self.sidecar):
+            with self.subTest(path=path.name):
+                original = path.with_suffix(".original")
+
+                def link(path=path, original=original):
+                    path.rename(original)
+                    try:
+                        path.symlink_to(original)
+                    except OSError as error:
+                        self.skipTest(f"file symlinks unavailable: {error}")
+
+                with self.assertRaises(IntegrityError):
+                    self.repair_with_change(link)
+                path.unlink()
+                original.rename(path)
 
 
 if __name__ == "__main__":

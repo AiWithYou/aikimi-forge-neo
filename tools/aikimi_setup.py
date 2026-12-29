@@ -20,9 +20,20 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TextIO
 
-HUB_FEATURES = {"krea2": "krea2", "anima38": "anima38", "h3": "minimax_h3",
-                "h3-image": "minimax_h3_image", "p-h3": "minimax_h3_image", "qwen21": "qwen_image21",
-                "flux3": "flux3", "moss": "moss_image", "ming": "ming_image", "irodori": "irodori", "yue2": "yue2", "clef": "clef"}
+HUB_FEATURES = {
+    "krea2": "krea2",
+    "anima38": "anima38",
+    "h3": "minimax_h3",
+    "h3-image": "minimax_h3_image",
+    "p-h3": "minimax_h3_image",
+    "qwen21": "qwen_image21",
+    "flux3": "flux3",
+    "moss": "moss_image",
+    "ming": "ming_image",
+    "irodori": "irodori",
+    "yue2": "yue2",
+    "clef": "clef",
+}
 
 SCHEMA_VERSION = 1
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -101,6 +112,7 @@ class ArtifactStatus:
     state: str
     detail: str
     bytes_present: int = 0
+    verified_sha256: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -265,6 +277,68 @@ def _display_url(value: str) -> str:
     if parsed.port:
         host = f"{host}:{parsed.port}"
     return urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, "", parsed.fragment))
+
+
+_FileIdentity = tuple[int, int, int | None, int, int]
+
+
+def _windows_change_time(fd: int) -> int | None:
+    """Python's Windows ctime is the creation time, not NTFS ChangeTime."""
+    try:
+        import ctypes
+        import msvcrt
+
+        class FileBasicInfo(ctypes.Structure):
+            _fields_ = [
+                ("created", ctypes.c_longlong),
+                ("accessed", ctypes.c_longlong),
+                ("written", ctypes.c_longlong),
+                ("changed", ctypes.c_longlong),
+                ("attributes", ctypes.c_ulong),
+            ]
+
+        info = FileBasicInfo()
+        if ctypes.windll.kernel32.GetFileInformationByHandleEx(
+            ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            return info.changed or None
+    except (AttributeError, ImportError, OSError, ValueError):
+        return None
+    return None
+
+
+def _file_identity(path: Path) -> _FileIdentity | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        fd = stream.fileno()
+        info = os.fstat(fd)
+        changed = _windows_change_time(fd) if os.name == "nt" else info.st_ctime_ns
+        return info.st_size, info.st_mtime_ns, changed, info.st_ino, info.st_dev
+
+
+def _repair_identity(path: Path) -> _FileIdentity | None:
+    """Missing or weak metadata always requires normal verification."""
+    try:
+        identity = _file_identity(path)
+    except OSError:
+        return None
+    return identity if identity is not None and None not in identity else None
+
+
+@dataclass(frozen=True)
+class _GeneratedIdentity:
+    spec: GeneratedArtifactSpec
+    target: Path
+    sidecar: Path
+    target_identity: _FileIdentity
+    sidecar_identity: _FileIdentity
+
+    def matches_checksum(self, digest: str) -> bool:
+        try:
+            return self.sidecar.read_text(encoding="ascii").strip() == f"{digest}  {self.target.name}"
+        except (OSError, UnicodeError):
+            return False
 
 
 def _sha256(path: Path) -> str:
@@ -494,6 +568,17 @@ class Installer:
             "artifact is not installed",
         )
 
+    def _generated_identity(self, generated: GeneratedArtifactSpec | None) -> _GeneratedIdentity | None:
+        if generated is None:
+            return None
+        target = self._target(generated.relative_path)
+        sidecar = self._target(generated.sidecar_relative_path)
+        target_identity = _repair_identity(target)
+        sidecar_identity = _repair_identity(sidecar)
+        if target_identity is None or sidecar_identity is None:
+            return None
+        return _GeneratedIdentity(generated, target, sidecar, target_identity, sidecar_identity)
+
     def _verify_generated(self, profile: ProfileSpec) -> ArtifactStatus | None:
         generated = profile.generated
         if generated is None:
@@ -539,6 +624,7 @@ class Installer:
             "ready",
             "converted artifact and sidecar verified",
             generated.size,
+            verified_sha256=match.group(1),
         )
 
     def _runtime_revision_status(self, profile: ProfileSpec) -> ArtifactStatus | None:
@@ -846,6 +932,8 @@ class Installer:
         keep_source: bool,
         _lock: bool = True,
         _missing_paths: frozenset[Path] = frozenset(),
+        _verified_artifacts: Mapping[tuple[ArtifactSpec, Path], _FileIdentity] | None = None,
+        _verified_generated: tuple[_GeneratedIdentity, str] | None = None,
     ) -> dict[str, object]:
         if not dry_run and _lock:
             with self._mutation_lock():
@@ -884,14 +972,25 @@ class Installer:
                 "licenses": list(profile.licenses),
             }
 
-        generated_status = self._verify_generated(profile)
-        generated_ready = generated_status is not None and generated_status.state == "ready"
+        generated_ready = False
+        if _verified_generated is not None:
+            files, digest = _verified_generated
+            generated_ready = self._generated_identity(profile.generated) == files and files.matches_checksum(digest)
+        if not generated_ready:
+            generated_status = self._verify_generated(profile)
+            generated_ready = generated_status is not None and generated_status.state == "ready"
         self._disk_preflight(profile, generated_ready=generated_ready)
         installed: list[str] = []
         skipped: list[str] = []
         for artifact in profile.artifacts:
             if artifact.temporary and generated_ready:
                 continue
+            if _verified_artifacts:
+                target = self._target(artifact.relative_path)
+                verified = _verified_artifacts.get((artifact, target))
+                if verified is not None and _repair_identity(target) == verified:
+                    skipped.append(artifact.relative_path)
+                    continue
             status = self._artifact_status(artifact)
             if status.state == "ready":
                 skipped.append(artifact.relative_path)
@@ -968,6 +1067,9 @@ class Installer:
         profile = self._profile(profile_name)
         quarantined: list[str] = []
         missing_paths: set[Path] = set()
+        # _target returns normalized absolute Paths. Keep verification local to this locked repair.
+        verified_artifacts: dict[tuple[ArtifactSpec, Path], _FileIdentity] = {}
+        verified_generated = None
 
         def quarantine(path: Path) -> None:
             quarantined.append(self._quarantine(profile, path, dry_run=dry_run))
@@ -976,7 +1078,10 @@ class Installer:
         for artifact in profile.artifacts:
             target = self._target(artifact.relative_path)
             partial = Path(f"{target}.part")
+            before = None if dry_run else _repair_identity(target)
             status = self._artifact_status(artifact)
+            if status.state == "ready" and before is not None and _repair_identity(target) == before:
+                verified_artifacts[artifact, target] = before
             if status.state == "invalid":
                 if target.is_symlink():
                     raise SetupError(f"Refusing to repair a symbolic-link target: {artifact.relative_path}")
@@ -986,9 +1091,17 @@ class Installer:
                 # files cannot be authenticated until every byte is present.
                 quarantine(partial)
 
+        generated_before = None if dry_run else self._generated_identity(profile.generated)
         generated_status = self._verify_generated(profile)
         if profile.generated is not None and generated_status is not None:
             generated = profile.generated
+            if (
+                generated_status.state == "ready"
+                and generated_before is not None
+                and generated_status.verified_sha256 is not None
+                and self._generated_identity(generated) == generated_before
+            ):
+                verified_generated = generated_before, generated_status.verified_sha256
             checksum_remnants = []
             if generated_status.state != "ready":
                 for relative in (generated.sidecar_relative_path, f"{generated.sidecar_relative_path}.part"):
@@ -1038,6 +1151,8 @@ class Installer:
             dry_run=False,
             keep_source=keep_source,
             _lock=False,
+            _verified_artifacts=verified_artifacts,
+            _verified_generated=verified_generated,
         )
         return {
             "schema_version": SCHEMA_VERSION,
@@ -1108,7 +1223,9 @@ def _print_human(report: Mapping[str, object], stdout: TextIO) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Install and verify pinned Aikimi Forge Neo model profiles safely.")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("status", help="Inspect installed studios offline").add_argument("--json", action="store_true")
+    subparsers.add_parser("status", help="Inspect installed studios offline").add_argument(
+        "--json", action="store_true"
+    )
 
     list_parser = subparsers.add_parser("list", help="List available profiles")
     list_parser.add_argument("--json", action="store_true", help="Emit JSON")
@@ -1155,7 +1272,11 @@ def main(
                 if model in variants:
                     available = variants[model]
                     state = "ready" if available else "blocked"
-                    summary = "必要なモデルファイルを確認しました。" if available else "モデルまたは実行環境が不足しています。"
+                    summary = (
+                        "必要なモデルファイルを確認しました。"
+                        if available
+                        else "モデルまたは実行環境が不足しています。"
+                    )
                 else:
                     try:
                         check = feature_check(feature, paths)
