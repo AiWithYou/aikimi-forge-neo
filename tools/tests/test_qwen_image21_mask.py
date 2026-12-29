@@ -1,10 +1,16 @@
-"""Explicit edit masks preserve every outside RGBA byte and both result variants."""
+"""Only active masks are submitted. Editing keeps both mask sources and all outside RGBA bytes."""
 
 from __future__ import annotations
 
+import base64
+import json
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from itertools import product
 from pathlib import Path
 from unittest.mock import call, patch
 
@@ -481,7 +487,7 @@ class EditMaskTests(unittest.TestCase):
         self.assertEqual(len(request.annotation_layers), 1)
         self.assertEqual(request.edit_mask_reference, 0)
 
-    def test_mask_surface_is_cleared_on_source_change_but_kept_when_not_applied(self):
+    def test_mask_surface_is_cleared_only_for_a_new_or_closed_reference(self):
         ui = load_ui()
         other = self.root / "other.png"
         Image.new("RGBA", (256, 256), "blue").save(other)
@@ -492,11 +498,147 @@ class EditMaskTests(unittest.TestCase):
         self.assertEqual(changed[0], str(other))
         self.assertIsNone(changed[2])
         self.assertIsNone(changed[3])
-        disabled = ui.refresh_mask(paths, str(other), str(other), False)
-        self.assertEqual(disabled[0], str(other))
-        self.assertNotIn("value", disabled[2])
-        self.assertNotIn("value", disabled[3])
-        self.assertEqual(ui.refresh_mask(paths, "", str(other), False), ("", None, None, None))
+        same = ui.refresh_mask(paths, str(other), str(other))
+        self.assertEqual(same[0], str(other))
+        for update in same[1:]:
+            self.assertNotIn("value", update)
+        self.assertEqual(ui.refresh_mask(paths, "", str(other)), ("", None, None, None))
+
+    def test_mask_toggles_do_not_rebuild_the_file_backed_canvas(self):
+        ui = load_ui()
+        blocks = ui.on_ui_tabs()[0][0]
+        events = blocks.get_config_file()["dependencies"]
+        refresh = [dep for dep in events if blocks.fns[dep["id"]].fn is ui.refresh_mask]
+        annotation_target = refresh[0]["inputs"][1]
+        self.assertEqual([target for dep in refresh for target in dep["targets"]], [(annotation_target, "change")])
+
+    def mask_submit_event(self):
+        ui = load_ui()
+        blocks = ui.on_ui_tabs()[0][0]
+        config = blocks.get_config_file()
+        ids = {item["props"].get("elem_id"): item["id"] for item in config["components"]}
+        events = config["dependencies"]
+        (generate,) = (dep for dep in events if (ids["qwen21-generate"], "click") in dep["targets"])
+        self.assertIs(blocks.fns[generate["id"]].fn, ui.start_canvas)
+        # Both canvases use the same labels, so identify the mask pair by its refresh event.
+        refresh = next(dep for dep in events if blocks.fns[dep["id"]].fn is ui.refresh_mask)
+        _, background, foreground, upload = refresh["outputs"]
+        self.assertEqual(upload, ids["qwen21-mask-upload"])
+        controls = [ids[f"qwen21-{name}"] for name in ("preserve-unmasked", "control-inpaint", "mask-source")]
+        indices = [generate["inputs"].index(i) for i in (*controls, background, foreground, upload)]
+        inputs = [blocks.blocks[i] for i in generate["inputs"]]
+        return ui, generate["js"], inputs, indices
+
+    def test_generate_js_indexes_only_the_six_mask_inputs(self):
+        _, js, inputs, indices = self.mask_submit_event()
+        self.assertIsInstance(js, str)
+        self.assertEqual({int(i) for i in re.findall(r"(?:args|res)\[(\d+)\]", js)}, set(indices))
+        self.assertFalse(any(isinstance(inputs[i], gr.State) for i in indices))
+
+    def run_mask_submit_js(self, js, rows):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node.js is required to run the Gradio submit callback")
+        script = f"""
+            const submit = {js};
+            const rows = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const before = JSON.stringify(rows);
+            const result = rows.map(args => submit(...args));
+            require("assert").strictEqual(JSON.stringify(rows), before);
+            process.stdout.write(JSON.stringify(result));
+        """
+        result = subprocess.run(  # noqa: S603 - local Gradio callback with fixture data on stdin
+            [node, "-e", script], input=json.dumps(rows), capture_output=True, encoding="utf-8", timeout=10
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_generate_filters_mask_transport_before_preprocessing_and_preserves_validation(self):
+        ui, js, inputs, (preserve, inpaint, source, bg, fg, upload) = self.mask_submit_event()
+        inputs[bg].GRADIO_CACHE = str(self.root / "cache")
+        args = [None if isinstance(component, gr.State) else i for i, component in enumerate(inputs)]
+        with annotations.annotation_preview(str(self.original)) as preview, Image.open(self.mask) as mask:
+            args[bg] = inputs[bg].postprocess(preview)
+            preview.putalpha(mask)
+            args[fg] = inputs[fg].postprocess(preview)
+        args[upload] = {"path": str(self.mask)}
+
+        def row(fixed, control, mode):
+            values = args.copy()
+            values[preserve], values[inpaint], values[source] = fixed, control, mode
+            return values
+
+        cases = []
+        for fixed, control, mode in product((False, True), (False, True), ("paint", "upload", "other")):
+            error = "マスクの指定方法が不正です。" if (fixed or control) and mode == "other" else ""
+            cases.append((row(fixed, control, mode), error))
+        with Image.new("RGBA", (256, 256), "red") as stale:
+            args[bg] = inputs[bg].postprocess(stale)
+        cases.append((row(True, False, "paint"), "画像が変わりました"))
+        with Image.new("L", (256, 256)) as empty:
+            empty.save(self.root / "empty.png")
+        args[upload] = {"path": str(self.root / "empty.png")}
+        cases.append((row(False, True, "upload"), "編集マスクが空です"))
+
+        results = self.run_mask_submit_js(js, [values for values, _ in cases])
+        open_image = Image.open
+        for (original, error), sent in zip(cases, results, strict=True):
+            fixed, control, mode = original[preserve], original[inpaint], original[source]
+            with self.subTest(preserve=fixed, inpaint=control, source=mode, error=error):
+                active = fixed or control
+                keep_paint = active and mode != "upload"
+                keep_upload = active and mode != "paint"
+                expected = original.copy()
+                if not keep_paint:
+                    expected[bg] = expected[fg] = None
+                if not keep_upload:
+                    expected[upload] = None
+                self.assertEqual(sent, expected)
+
+                with (
+                    ExitStack() as images,
+                    patch("builtins.open", wraps=open) as files,
+                    patch.object(base64, "b64decode", wraps=base64.b64decode) as decoded,
+                    patch.object(Image, "open", side_effect=lambda fp: images.enter_context(open_image(fp))) as opened,
+                ):
+                    background = inputs[bg].preprocess(sent[bg])
+                    foreground = inputs[fg].preprocess(sent[fg])
+                    self.assertEqual(
+                        (files.call_count, decoded.call_count, opened.call_count),
+                        (1, 1, 2) if keep_paint else (0, 0, 0),
+                    )
+                    data = inputs[upload].data_model(**sent[upload]) if sent[upload] else None
+                    uploaded = inputs[upload].preprocess(data)
+                    self.assertEqual(files.call_count, int(keep_paint) + int(keep_upload))
+
+                with patch.object(ui.STUDIO, "start", side_effect=lambda request, owner: request.resolved()):
+                    result = ui.start_canvas(
+                        "edit",
+                        [str(self.original)],
+                        "reference",
+                        False,
+                        "int8",
+                        "offload",
+                        "1",
+                        2,
+                        gr.Request(session_hash="owner"),
+                        image_mode="img2img",
+                        mask_target=str(self.original),
+                        preserve_unmasked=sent[preserve],
+                        control_inpaint=sent[inpaint],
+                        mask_source=sent[source],
+                        mask_background=background,
+                        mask_foreground=foreground,
+                        mask_upload=uploaded,
+                        control_kind="canny" if control else "off",
+                        control_image=str(self.original),
+                    )
+                if error:
+                    self.assertIn(error, result[1])
+                else:
+                    self.assertIsInstance(result[0], core.Request, result)
+                    self.assertEqual(result[0].edit_mask_reference, 0 if active else -1)
+                    self.assertEqual(result[0].edit_mask_path == str(self.mask), active and mode == "upload")
 
     def test_uploaded_mask_uses_selected_reference_and_rejects_stale_paint_background(self):
         ui = load_ui()

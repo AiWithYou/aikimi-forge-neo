@@ -538,6 +538,30 @@ def canvas_inputs_for_mode(mode, gallery, annotation_target, preserve_unmasked, 
     return gallery, annotation_target, preserve_unmasked, control_inpaint, resolution
 
 
+def mask_submit_js(inputs, preserve_unmasked, control_inpaint, mask_source, mask_canvas, mask_upload):
+    """Filter only the submitted copy. Gradio exposes State inputs as null in JavaScript."""
+    preserve = inputs.index(preserve_unmasked)
+    inpaint = inputs.index(control_inpaint)
+    source = inputs.index(mask_source)
+    background = inputs.index(mask_canvas.background)
+    foreground = inputs.index(mask_canvas.foreground)
+    upload = inputs.index(mask_upload)
+    return f"""(...args) => {{
+        const res = [...args];
+        if (!res[{preserve}] && !res[{inpaint}]) {{
+            res[{background}] = null;
+            res[{foreground}] = null;
+            res[{upload}] = null;
+        }} else if (res[{source}] === "upload") {{
+            res[{background}] = null;
+            res[{foreground}] = null;
+        }} else if (res[{source}] === "paint") {{
+            res[{upload}] = null;
+        }}
+        return res;
+    }}"""
+
+
 def start_canvas(
     prompt,
     gallery,
@@ -670,8 +694,8 @@ def switch_workspace(view):
     )
 
 
-def refresh_mask(gallery, annotation_target, current_target, preserve_unmasked=True, control_inpaint=False):
-    """Keep the mask layer when its application is off; clear it for a new source."""
+def refresh_mask(gallery, annotation_target, current_target):
+    """Keep the mask layer for the current reference and clear it for a new one."""
     paths = reference_paths(gallery)
     if not annotation_target:
         return "", None, None, None
@@ -1613,43 +1637,47 @@ def on_ui_tabs():
             outputs=[lora_section, lora_gate, generate],
             **PRIVATE,
         )
+        generate_inputs = [
+            prompt,
+            gallery,
+            resolution,
+            transparent,
+            precision,
+            memory_mode,
+            seed,
+            steps,
+            annotation_target,
+            annotation_canvas.background,
+            annotation_canvas.foreground,
+            output,
+            rewrite_prompt,
+            rewrite_edit_prompt,
+            preserve_unmasked,
+            mask_target,
+            mask_canvas.background,
+            mask_canvas.foreground,
+            mask_upload,
+            mask_source,
+            mask_feather,
+            control_kind,
+            control_image,
+            control_strength,
+            control_inpaint,
+            fun_acc,
+            width,
+            height,
+            style_loras,
+            lora_strengths,
+            local_model,
+            local_components,
+            workspace.mode,
+        ]
         generate.click(
             start_canvas,
-            inputs=[
-                prompt,
-                gallery,
-                resolution,
-                transparent,
-                precision,
-                memory_mode,
-                seed,
-                steps,
-                annotation_target,
-                annotation_canvas.background,
-                annotation_canvas.foreground,
-                output,
-                rewrite_prompt,
-                rewrite_edit_prompt,
-                preserve_unmasked,
-                mask_target,
-                mask_canvas.background,
-                mask_canvas.foreground,
-                mask_upload,
-                mask_source,
-                mask_feather,
-                control_kind,
-                control_image,
-                control_strength,
-                control_inpaint,
-                fun_acc,
-                width,
-                height,
-                style_loras,
-                lora_strengths,
-                local_model,
-                local_components,
-                workspace.mode,
-            ],
+            inputs=generate_inputs,
+            js=mask_submit_js(
+                generate_inputs, preserve_unmasked, control_inpaint, mask_source, mask_canvas, mask_upload
+            ),
             outputs=[job, status, generate, stop, timer, output, files, use, edit_result, effective_prompt],
             concurrency_limit=1,
             concurrency_id="qwen-image21-submit",
@@ -1691,13 +1719,14 @@ def on_ui_tabs():
                 outputs=resolution,
                 **PRIVATE,
             )
-        for component in (annotation_target, preserve_unmasked, control_inpaint):
-            component.change(
-                refresh_mask,
-                inputs=[gallery, annotation_target, mask_target, preserve_unmasked, control_inpaint],
-                outputs=[mask_target, mask_canvas.background, mask_canvas.foreground, mask_upload],
-                **PRIVATE,
-            )
+        # Even an empty gr.update() rebuilds LogicalImage and loses its registered
+        # cache files. Toggling mask application must leave both surfaces intact.
+        annotation_target.change(
+            refresh_mask,
+            inputs=[gallery, annotation_target, mask_target],
+            outputs=[mask_target, mask_canvas.background, mask_canvas.foreground, mask_upload],
+            **PRIVATE,
+        )
         for component in (job, output):
             component.change(
                 result_variants,
