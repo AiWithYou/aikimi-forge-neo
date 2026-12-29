@@ -497,15 +497,16 @@ def test_worker_reloads_same_path_when_model_content_changes(tmp_path, monkeypat
     from modules_forge.clef.local_source import checkpoint_identity
     from tools import clef_worker
 
+    tmp_path = tmp_path.resolve()
     external = bundle(tmp_path / "external")
     directory = tmp_path / "job"
+    atomic_json(directory / "result.json", {"request": request(external), "items": [], "status": "running"})
     atomic_json(
         directory / "request.json",
         {**request(external), "model_identity": checkpoint_identity(tmp_path / "runtime", "flash-int8", str(external))},
     )
     monkeypatch.setattr(clef_worker, "_RUNNER", None)
     monkeypatch.setattr(clef_worker, "_KEY", None)
-    monkeypatch.setattr(clef_worker, "process_run", lambda *args: {})
     for name in ("reset_peak_memory_stats", "max_memory_allocated", "max_memory_reserved"):
         monkeypatch.setattr(torch.cuda, name, lambda: 0)
     created = []
