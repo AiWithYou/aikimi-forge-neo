@@ -20,7 +20,25 @@ class NetworkOnDisk:
         # A known miss is None. Keys omitted from a batch still need a lookup.
         return {key: entries.get(key) for key in keys}
 
-    def __init__(self, name, filename, *, prefetched_metadata=..., prefetched_sha256_entry=...):
+    @staticmethod
+    def flush_metadata(pending):
+        if not pending:
+            return
+        try:
+            cache.cache("safetensors-metadata").set_many(pending)
+        except (TypeError, ValueError, RecursionError):
+            # Encoding failed before the first write. Isolate the bad record.
+            for key, entry in pending.items():
+                try:
+                    cache.cache("safetensors-metadata")[key] = entry
+                except Exception as e:
+                    errors.display(e, f"saving metadata for {key}")
+        except Exception as e:
+            errors.display(e, "saving LoRA metadata")
+
+    def __init__(
+        self, name, filename, *, prefetched_metadata=..., prefetched_sha256_entry=..., pending_metadata_writes=None
+    ):
         self.name: str = name
         self.filename: os.PathLike = filename
         self.metadata: dict[str, str] = {}
@@ -37,6 +55,7 @@ class NetworkOnDisk:
                     filename,
                     read_metadata,
                     prefetched_entry=prefetched_metadata,
+                    pending_writes=pending_metadata_writes,
                 )
                 if not isinstance(metadata, dict) or not isinstance(metadata.get("ss_output_name", self.name), str):
                     raise ValueError("Invalid LoRA metadata")

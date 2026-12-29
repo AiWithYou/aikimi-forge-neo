@@ -272,33 +272,41 @@ def process_network_files(names: list[str] | None = None):
         sha256_entries = prefetch("hashes-addnet", addnet) or {}
         sha256_entries.update(prefetch("hashes", regular) or {})
 
-    # Resolve again against successful registrations: a failed file reserves no name.
-    for name, filename, canonical, root in selected(files):
-        key = "lora/" + name
-        options = {}
-        if prefetch is not None and filenames.get(key) == filename:
-            options["prefetched_metadata"] = metadata.get(key, ...)
-            options["prefetched_sha256_entry"] = sha256_entries.get(key, ...)
-        try:
-            entry = network.NetworkOnDisk(name, filename, **options)
-        except OSError:  # should catch FileNotFoundError and PermissionError etc.
-            errors.report(f"Failed to load network {name} from {filename}", exc_info=True)
-            continue
+    flush_metadata = getattr(network.NetworkOnDisk, "flush_metadata", None)
+    pending_metadata_writes = {} if flush_metadata is not None else None
+    try:
+        # Resolve again against successful registrations: a failed file reserves no name.
+        for name, filename, canonical, root in selected(files):
+            key = "lora/" + name
+            options = {}
+            if prefetch is not None and filenames.get(key) == filename:
+                options["prefetched_metadata"] = metadata.get(key, ...)
+                options["prefetched_sha256_entry"] = sha256_entries.get(key, ...)
+            if pending_metadata_writes is not None:
+                options["pending_metadata_writes"] = pending_metadata_writes
+            try:
+                entry = network.NetworkOnDisk(name, filename, **options)
+            except OSError:  # should catch FileNotFoundError and PermissionError etc.
+                errors.report(f"Failed to load network {name} from {filename}", exc_info=True)
+                continue
 
-        available_networks[name] = entry
-        if root is None:
+            available_networks[name] = entry
+            if root is None:
+                available_network_aliases[name] = entry
+                continue
+
+            previous = available_network_aliases.get(name)
+            if previous is not None and previous is not entry and os.path.normcase(os.path.realpath(previous.filename)) != canonical:
+                forbidden_network_aliases.add(name.lower())
             available_network_aliases[name] = entry
-            continue
-
-        previous = available_network_aliases.get(name)
-        if previous is not None and previous is not entry and os.path.normcase(os.path.realpath(previous.filename)) != canonical:
-            forbidden_network_aliases.add(name.lower())
-        available_network_aliases[name] = entry
-        previous = available_network_aliases.get(entry.alias)
-        if previous is not None and previous is not entry and os.path.normcase(os.path.realpath(previous.filename)) != canonical:
-            forbidden_network_aliases.add(entry.alias.lower())
-        else:
-            available_network_aliases[entry.alias] = entry
+            previous = available_network_aliases.get(entry.alias)
+            if previous is not None and previous is not entry and os.path.normcase(os.path.realpath(previous.filename)) != canonical:
+                forbidden_network_aliases.add(entry.alias.lower())
+            else:
+                available_network_aliases[entry.alias] = entry
+    finally:
+        if pending_metadata_writes:
+            flush_metadata(pending_metadata_writes)
 
 
 def update_available_networks_by_names(names: list[str]):
