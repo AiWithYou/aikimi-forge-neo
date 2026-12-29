@@ -611,6 +611,7 @@ def workbench(profile, outputs_root, checkpoint):
         result_content,
         view_state,
     ]
+    table_output = result_outputs.index(results)
     image_output = result_outputs.index(selected_image)
     gallery_output = result_outputs.index(result_gallery)
 
@@ -722,6 +723,7 @@ def workbench(profile, outputs_root, checkpoint):
                 selected_index,
                 tuple((path, caption, _file_signature(path)) for path, caption in previews),
             )
+            table_key = canonical_hash((run["id"], table))
             with displayed_media_lock:
                 previous = displayed_media.get(session_hash)
                 if skip_unchanged_media and previous is not None:
@@ -729,7 +731,9 @@ def workbench(profile, outputs_root, checkpoint):
                         outputs[image_output] = gr.skip()
                     if gallery_key == previous[1]:
                         outputs[gallery_output] = gr.skip()
-                displayed_media[session_hash] = (image_key, gallery_key)
+                    if table_key == previous[2]:
+                        outputs[table_output] = gr.skip()
+                displayed_media[session_hash] = (image_key, gallery_key, table_key)
                 displayed_media.move_to_end(session_hash)
                 if len(displayed_media) > 64:
                     displayed_media.popitem(last=False)
