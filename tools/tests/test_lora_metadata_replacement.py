@@ -1,61 +1,252 @@
+"""LoRA scans batch SQLite reads while preserving file identity, names and aliases."""
+
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
+import sqlite3
+import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from modules.metadata_cache import MetadataCache
+from modules.file_identity import cache_file_identity
+from modules.metadata_cache import MetadataCache, _pack
+from modules_forge import local_assets
+from tools.tests.test_hash_preview_efficiency import load_module
 from tools.tests.test_runtime_efficiency import load_definitions
 
 
 class LoraMetadataReplacementTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="LoRA 日本語 "))).resolve()
+        self.caches = {
+            name: MetadataCache(self.root / name) for name in ("safetensors-metadata", "hashes-addnet", "hashes")
+        }
+        self.metadata = self.caches["safetensors-metadata"]
+        self.reads = Mock(side_effect=self.read_metadata)
+        self.errors = Mock()
+        self.opts = SimpleNamespace(lora_dir=str(self.root / "loras"), lora_dirs=[])
+        shared = SimpleNamespace(cmd_opts=self.opts, opts=SimpleNamespace(list_hidden_files=True))
+        shared.walk_files = load_definitions(
+            "modules/util.py", {"natural_sort_key", "walk_files"}, {"os": os, "re": re, "shared": shared}
+        )["walk_files"]
+        cache = SimpleNamespace(cache=self.caches.__getitem__)
+        cache.cached_data_for_file = load_definitions(
+            "modules/cache.py", {"cached_data_for_file"}, {"cache": cache.cache, "dump_cache": lambda: None}
+        )["cached_data_for_file"]
+        self.hashes = load_module("modules/hashes.py", shared, self.caches)
+        self.network = load_definitions(
+            "extensions-builtin/sd_forge_lora/network.py",
+            {"NetworkOnDisk"},
+            {
+                "os": os,
+                "sd_models": SimpleNamespace(read_metadata_from_safetensors=self.reads),
+                "cache": cache,
+                "hashes": self.hashes,
+                "errors": self.errors,
+            },
+        )["NetworkOnDisk"]
+        self.registry = load_definitions(
+            "extensions-builtin/sd_forge_lora/networks.py",
+            {"process_network_files", "list_available_networks"},
+            {
+                "os": os,
+                "shared": shared,
+                "network": SimpleNamespace(NetworkOnDisk=self.network),
+                "errors": self.errors,
+                "available_networks": {},
+                "available_network_aliases": {},
+                "available_network_hash_lookup": {},
+                "forbidden_network_aliases": set(),
+            },
+        )
+        self.entries = self.registry["available_networks"]
+        self.scan = self.registry["list_available_networks"]
+        self.selected = []
+        self.enterContext(patch.object(local_assets, "selection", return_value={"loras": self.selected}))
+        self.enterContext(patch.dict(sys.modules, networks=SimpleNamespace(**self.registry)))
+
+    def write(self, relative, alias="style", embedded=None):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.suffix.lower() == ".safetensors":
+            metadata = {"ss_output_name": alias}
+            if embedded:
+                metadata["sshs_model_hash"] = embedded
+            save_file({"layer.lora_up.weight": torch.ones((1, 1))}, str(path), metadata=metadata)
+        else:
+            path.write_bytes(b"weights")
+        return path
+
+    def cache_hash(self, name, path, digest):
+        section = "hashes-addnet" if path.suffix.lower() == ".safetensors" else "hashes"
+        self.caches[section]["lora/" + name] = {"file_identity": cache_file_identity(path), "sha256": digest}
+
     def test_persistent_lora_alias_cache_refreshes_after_same_size_same_time_replacement(self):
-        with tempfile.TemporaryDirectory(prefix="LoRA 日本語 ") as temporary:
-            root = Path(temporary)
-            filename = root / "adapter.safetensors"
-            replacement = root / "replacement.safetensors"
-            tensor = {"layer.lora_up.weight": torch.ones((1, 1))}
-            save_file(tensor, str(filename), metadata={"ss_output_name": "old-alias"})
-            cache = MetadataCache(root / "cache")
-            reads = Mock(side_effect=self.read_metadata)
-            cache_function = load_definitions(
-                "modules/cache.py",
-                {"cached_data_for_file"},
-                {"os": os, "cache": lambda _name: cache, "dump_cache": lambda: None},
-            )["cached_data_for_file"]
-            network = load_definitions(
-                "extensions-builtin/sd_forge_lora/network.py",
-                {"NetworkOnDisk"},
-                {
-                    "os": os,
-                    "sd_models": SimpleNamespace(read_metadata_from_safetensors=reads),
-                    "cache": SimpleNamespace(cached_data_for_file=cache_function),
-                    "hashes": SimpleNamespace(sha256_from_cache=Mock(return_value=None)),
-                    "errors": Mock(),
-                },
-            )["NetworkOnDisk"]
+        filename = self.write("adapter.safetensors", "old-alias")
+        self.assertEqual(self.network("adapter", str(filename)).alias, "old-alias")
+        self.assertEqual(self.network("adapter", str(filename)).alias, "old-alias")
+        self.assertEqual(self.reads.call_count, 1)
+        old = filename.stat()
+        replacement = self.write("replacement.safetensors", "new-alias")
+        self.assertEqual(replacement.stat().st_size, old.st_size)
+        os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+        replacement.replace(filename)
+        self.assertNotEqual(filename.stat().st_ino, old.st_ino)
+        self.metadata.close()
+        self.caches["safetensors-metadata"] = MetadataCache(self.root / "safetensors-metadata")
 
-            self.assertEqual(network("adapter", str(filename)).alias, "old-alias")
-            self.assertEqual(network("adapter", str(filename)).alias, "old-alias")
-            self.assertEqual(reads.call_count, 1)
-            old = filename.stat()
-            save_file(tensor, str(replacement), metadata={"ss_output_name": "new-alias"})
-            self.assertEqual(replacement.stat().st_size, old.st_size)
-            os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
-            replacement.replace(filename)
-            self.assertNotEqual(filename.stat().st_ino, old.st_ino)
-            cache.close()
-            cache = MetadataCache(root / "cache")
+        self.assertEqual(self.network("adapter", str(filename)).alias, "new-alias")
+        self.assertEqual(self.reads.call_count, 2)
 
-            self.assertEqual(network("adapter", str(filename)).alias, "new-alias")
-            self.assertEqual(reads.call_count, 2)
+    def test_mixed_listing_batches_501_addnet_hashes_and_skips_embedded_hashes(self):
+        expected = {}
+        rows = {"safetensors-metadata": {}, "hashes-addnet": {}}
+        for i in range(501):
+            name, alias, digest = f"adapter-{i}", f"alias-{i}", f"{i:012x}" + "0" * 52
+            path = self.write(f"loras/{name}.safetensors", alias)
+            identity = cache_file_identity(path)
+            metadata = {"ss_output_name": alias}
+            rows["safetensors-metadata"]["lora/" + name] = {"file_identity": identity, "value": metadata}
+            rows["hashes-addnet"]["lora/" + name] = {"file_identity": identity, "sha256": digest}
+            expected[name] = (alias, metadata, digest, digest[:12])
+        # Seed each database in one transaction instead of opening 1,002 connections.
+        for section, records in rows.items():
+            db = self.caches[section]
+            with closing(db._connect()) as connection, connection:
+                connection.executemany(
+                    "INSERT INTO metadata (key, value) VALUES (?, ?)",
+                    ((db._key(key), json.dumps(_pack(record))) for key, record in records.items()),
+                )
+        for name, ext, digest in (("plain", "pt", "a" * 64), ("other", "ckpt", "b" * 64)):
+            path = self.write(f"loras/{name}.{ext}")
+            self.cache_hash(name, path, digest)
+            expected[name] = (name, {}, digest, digest[:12])
+        embedded = self.write("loras/embedded.SAFETENSORS", "built-in", "c" * 64)
+        self.network("embedded", str(embedded))
+        expected["embedded"] = (
+            "built-in",
+            {"ss_output_name": "built-in", "sshs_model_hash": "c" * 64},
+            "c" * 64,
+            "c" * 12,
+        )
+        self.reads.reset_mock()
+        batches = {
+            key: self.enterContext(patch.object(db, "get_many", wraps=db.get_many)) for key, db in self.caches.items()
+        }
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            self.scan()
+        self.assertEqual({e.name: (e.alias, e.metadata, e.hash, e.shorthash) for e in self.entries.values()}, expected)
+        self.assertEqual(len(self.registry["available_network_hash_lookup"]), len(expected))
+        self.reads.assert_not_called()
+        for batch in batches.values():
+            batch.assert_called_once()
+        self.assertCountEqual(batches["hashes-addnet"].call_args.args[0], [f"lora/adapter-{i}" for i in range(501)])
+        self.assertCountEqual(batches["hashes"].call_args.args[0], ["lora/plain", "lora/other"])
+        self.assertCountEqual(
+            [call.args[0] for call in connect.call_args_list],
+            [self.metadata.filename] * 2
+            + [self.caches["hashes-addnet"].filename] * 2
+            + [self.caches["hashes"].filename],
+        )
+
+    def test_known_misses_and_replacements_recheck_the_current_file(self):
+        path = self.write("loras/adapter.safetensors", "old", "a" * 64)
+        self.write("loras/missing.safetensors", "unhashed")
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            self.scan()
+        self.assertEqual(connect.call_count, 4)  # Two batch reads and two metadata writes.
+        self.assertEqual(self.entries["missing"].hash, "")
+        self.write("replacement.safetensors", "new").replace(path)
+        self.cache_hash("adapter", path, "b" * 64)
+        addnet = self.caches["hashes-addnet"]
+        with patch.object(addnet, "get_many", wraps=addnet.get_many) as batch:
+            self.scan()
+        self.assertCountEqual(batch.call_args.args[0], ["lora/adapter", "lora/missing"])
+        self.assertEqual((self.entries["adapter"].alias, self.entries["adapter"].hash), ("new", "b" * 64))
+        self.write("replacement.safetensors", "final", "c" * 64).replace(path)
+        self.scan()
+        self.assertEqual((self.entries["adapter"].alias, self.entries["adapter"].hash), ("final", "c" * 64))
+
+    def test_collisions_selected_files_and_limited_refresh_use_resolved_keys(self):
+        first = self.write("loras/one.safetensors", "Common")
+        second = self.write("a/pack/one.safetensors", "Common")
+        third = self.write("b/pack/one.safetensors", "one")
+        external = self.write("chosen.safetensors", "outside")
+        self.opts.lora_dirs = [str(second.parent), str(third.parent), self.opts.lora_dir]
+        self.selected.extend(
+            [{"name": str(first)}, {"name": str(external)}, {"name": str(self.write("off.safetensors")), "strength": 0}]
+        )
+
+        def local_name(path):
+            return "local_" + hashlib.sha256(os.path.normcase(str(path.resolve())).encode()).hexdigest()[:16]
+
+        outside = local_name(external)
+        expected = {"one": first, "pack/one": second, local_name(third): third, outside: external}
+        with patch.object(self.metadata, "get_many", wraps=self.metadata.get_many) as batch:
+            self.scan()
+            batch.assert_called_once()
+            self.assertCountEqual(batch.call_args.args[0], ["lora/" + name for name in expected])
+            self.assertEqual({name: Path(entry.filename).resolve() for name, entry in self.entries.items()}, expected)
+            self.assertTrue({"common", "one"} <= self.registry["forbidden_network_aliases"])
+            self.assertIs(self.registry["available_network_aliases"]["one"], self.entries["one"])
+            self.assertNotIn("outside", self.registry["available_network_aliases"])
+            before = self.entries.copy()
+            batch.reset_mock()
+            self.registry["process_network_files"](["one", outside])
+            batch.assert_called_once()
+            self.assertCountEqual(batch.call_args.args[0], ["lora/one", "lora/" + outside])
+            for name in expected:
+                self.assertEqual(self.entries[name] is before[name], name not in ("one", outside))
+
+    def test_failed_file_does_not_reserve_a_name(self):
+        first = self.write("loras/one.pt")
+        second = self.write("extra/one.pt")
+        self.opts.lora_dirs = [str(second.parent)]
+        self.cache_hash("one", second, "b" * 64)
+        real_lookup = self.hashes.sha256_from_cache
+
+        def lookup(filename, *args, **kwargs):
+            if Path(filename).resolve() == first:
+                raise PermissionError
+            return real_lookup(filename, *args, **kwargs)
+
+        with patch.object(self.hashes, "sha256_from_cache", side_effect=lookup):
+            self.registry["process_network_files"](["one"])
+        self.errors.report.assert_called_once()
+        self.assertEqual(Path(self.entries["one"].filename).resolve(), second)
+        self.assertEqual(self.entries["one"].hash, "b" * 64)
+
+    def test_corrupt_rows_do_not_hide_healthy_entries(self):
+        self.write("loras/bad.safetensors", "broken")
+        good = self.write("loras/good.safetensors", "healthy")
+        self.cache_hash("good", good, "b" * 64)
+        self.scan()
+        invalid = self.write("loras/invalid.safetensors")
+        self.metadata["lora/invalid"] = {"file_identity": cache_file_identity(invalid), "value": {"ss_output_name": []}}
+        self.cache_hash("invalid", invalid, 42)
+        for section in ("safetensors-metadata", "hashes-addnet"):
+            db = self.caches[section]
+            with closing(db._connect()) as connection, connection:
+                connection.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", (db._key("lora/bad"), "{"))
+        self.reads.reset_mock()
+        self.scan()
+        self.reads.assert_not_called()
+        self.assertEqual((self.entries["good"].alias, self.entries["good"].hash), ("healthy", "b" * 64))
+        self.assertEqual(self.entries["bad"].alias, "bad")
+        self.assertEqual(self.entries["bad"].hash, "")
+        self.assertEqual((self.entries["invalid"].alias, self.entries["invalid"].hash), ("invalid", ""))
+        self.assertTrue(self.errors.display.called)
 
     @staticmethod
     def read_metadata(filename):

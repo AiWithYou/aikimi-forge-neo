@@ -8,19 +8,39 @@ SD_VERSION: Final[list[str]] = ["Unknown"] + PresetArch.choices()
 
 
 class NetworkOnDisk:
-    def __init__(self, name, filename):
+    @staticmethod
+    def prefetch(subsection, keys):
+        if not keys:
+            return {}
+        try:
+            entries = cache.cache(subsection).get_many(keys)
+        except Exception:
+            # Let individual lookups isolate a record that failed to decode.
+            return None
+        # A known miss is None. Keys omitted from a batch still need a lookup.
+        return {key: entries.get(key) for key in keys}
+
+    def __init__(self, name, filename, *, prefetched_metadata=..., prefetched_sha256_entry=...):
         self.name: str = name
         self.filename: os.PathLike = filename
         self.metadata: dict[str, str] = {}
         self.is_safetensors: bool = filename.lower().endswith(".safetensors")
 
         def read_metadata():
-            metadata = sd_models.read_metadata_from_safetensors(filename)
-            return metadata
+            return sd_models.read_metadata_from_safetensors(filename)
 
         if self.is_safetensors:
             try:
-                self.metadata = cache.cached_data_for_file("safetensors-metadata", "lora/" + self.name, filename, read_metadata)
+                metadata = cache.cached_data_for_file(
+                    "safetensors-metadata",
+                    "lora/" + self.name,
+                    filename,
+                    read_metadata,
+                    prefetched_entry=prefetched_metadata,
+                )
+                if not isinstance(metadata, dict) or not isinstance(metadata.get("ss_output_name", self.name), str):
+                    raise ValueError("Invalid LoRA metadata")
+                self.metadata = metadata
             except Exception as e:
                 errors.display(e, f'reading metadata of "{filename}"')
 
@@ -28,7 +48,19 @@ class NetworkOnDisk:
 
         self.hash: bytes = None
         self.shorthash: bytes = None
-        self.set_hash(self.metadata.get("sshs_model_hash") or hashes.sha256_from_cache(self.filename, "lora/" + self.name, use_addnet_hash=self.is_safetensors) or "")
+        try:
+            digest = self.metadata.get("sshs_model_hash") or hashes.sha256_from_cache(
+                self.filename,
+                "lora/" + self.name,
+                use_addnet_hash=self.is_safetensors,
+                prefetched_entry=prefetched_sha256_entry,
+            )
+            if digest is not None and not isinstance(digest, str):
+                raise ValueError("Invalid LoRA hash")
+        except (ValueError, TypeError, AttributeError) as e:
+            errors.display(e, f'reading cached hash of "{filename}"')
+            digest = None
+        self.set_hash(digest or "")
 
     def set_hash(self, h):
         self.hash = h
@@ -55,7 +87,7 @@ class NetworkOnDisk:
 class Network:
     def __init__(self, name, network_on_disk):
         self.name: str = name
-        self.network_on_disk: "NetworkOnDisk" = network_on_disk
+        self.network_on_disk: NetworkOnDisk = network_on_disk
         self.te_multiplier: float = 1.0
         self.unet_multiplier: float = 1.0
 

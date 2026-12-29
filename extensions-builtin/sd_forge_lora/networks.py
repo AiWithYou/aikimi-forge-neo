@@ -1,9 +1,8 @@
 import functools
-import itertools
 import logging
 import os.path
 import re
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import network
 import torch
@@ -128,8 +127,12 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
     unet_multipliers = [1.0] * len(names) if unet_multipliers is None else unet_multipliers
     if len(te_multipliers) != len(names) or len(unet_multipliers) != len(names):
         raise ValueError("LoRAの名前と強度の数が一致していません。")
-    enabled = [(name, te, unet) for name, te, unet in zip(names, te_multipliers, unet_multipliers) if te != 0 or unet != 0]
-    names, te_multipliers, unet_multipliers = map(list, zip(*enabled)) if enabled else ([], [], [])
+    enabled = [
+        (name, te, unet)
+        for name, te, unet in zip(names, te_multipliers, unet_multipliers, strict=True)
+        if te != 0 or unet != 0
+    ]
+    names, te_multipliers, unet_multipliers = map(list, zip(*enabled, strict=True)) if enabled else ([], [], [])
     loaded_networks.clear()
 
     unavailable_networks = []
@@ -147,7 +150,7 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
         list_available_networks()
         networks_on_disk = [available_networks.get(name, None) if name.lower() in forbidden_network_aliases else available_network_aliases.get(name, None) for name in names]
 
-    missing = [name for name, entry in zip(names, networks_on_disk) if entry is None]
+    missing = [name for name, entry in zip(names, networks_on_disk, strict=True) if entry is None]
     if missing:
         raise ValueError("LoRAが見つかりません。一覧を更新して選び直してください: " + ", ".join(missing))
 
@@ -195,35 +198,97 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
     return failed_networks
 
 
-def process_network_files(names: Optional[list[str]] = None):
-    requested_names = set(names) if names else None
+def process_network_files(names: list[str] | None = None):
     import hashlib
 
-    candidates = itertools.chain.from_iterable(
-        ((_dir, filename) for filename in shared.walk_files(_dir, allowed_extensions=[".pt", ".ckpt", ".safetensors"]))
-        for _dir in [shared.cmd_opts.lora_dir, *shared.cmd_opts.lora_dirs]
-    )
-    seen = set()
-    for root, filename in candidates:
-        canonical = os.path.normcase(os.path.realpath(filename))
-        if os.path.isdir(filename) or canonical in seen:
-            continue
-        seen.add(canonical)
-        name = os.path.splitext(os.path.relpath(filename, root))[0].replace(os.sep, "/")
-        if name in available_networks and os.path.normcase(os.path.realpath(available_networks[name].filename)) != canonical:
-            name = os.path.basename(os.path.normpath(root)) + "/" + name
-            if name in available_networks:
-                name = "local_" + hashlib.sha256(canonical.encode()).hexdigest()[:16]
-        # if names is provided, only load networks with names in the list
-        if requested_names is not None and name not in requested_names:
-            continue
+    from modules_forge.local_assets import local_path, selection
+
+    requested_names = set(names) if names else None
+
+    def local_name(canonical):
+        return "local_" + hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+    def candidates():
+        seen = set()
+        for root in [shared.cmd_opts.lora_dir, *shared.cmd_opts.lora_dirs]:
+            for filename in shared.walk_files(root, allowed_extensions=[".pt", ".ckpt", ".safetensors"]):
+                canonical = os.path.normcase(os.path.realpath(filename))
+                if os.path.isdir(filename) or canonical in seen:
+                    continue
+                seen.add(canonical)
+                name = os.path.splitext(os.path.relpath(filename, root))[0].replace(os.sep, "/")
+                yield name, filename, canonical, root
+
+        for item in selection("forge_lora").get("loras", []):
+            if item.get("strength", 1) == 0:
+                continue
+            try:
+                filename = str(local_path(item["name"], suffixes=(".safetensors",)))
+            except (KeyError, OSError, ValueError):
+                continue
+            canonical = os.path.normcase(os.path.realpath(filename))
+            if canonical not in seen:
+                yield local_name(canonical), filename, canonical, None
+
+    def selected(files, *, reserve=False):
+        pending_names = set()
+        for name, filename, canonical, root in files:
+            if root is not None:
+                previous = available_networks.get(name)
+                if name in pending_names or (
+                    previous is not None and os.path.normcase(os.path.realpath(previous.filename)) != canonical
+                ):
+                    name = os.path.basename(os.path.normpath(root)) + "/" + name
+                    if name in available_networks or name in pending_names:
+                        name = local_name(canonical)
+            if requested_names is not None and name not in requested_names:
+                continue
+            if reserve:
+                pending_names.add(name)
+            yield name, filename, canonical, root
+
+    def has_current_embedded_hash(entry, filename):
+        value = entry.get("value") if isinstance(entry, dict) else None
+        if not isinstance(value, dict) or not value.get("sshs_model_hash"):
+            return False
+        from modules.file_identity import cache_file_identity
+
         try:
-            entry = network.NetworkOnDisk(name, filename)
+            identity = cache_file_identity(filename)
+        except OSError:
+            return False
+        return identity[-1] is not None and entry.get("file_identity") == identity
+
+    files = candidates()
+    # Custom two-argument constructors can still consume the scan lazily.
+    prefetch = getattr(network.NetworkOnDisk, "prefetch", None)
+    if prefetch is not None:
+        files = list(files)
+        filenames = {"lora/" + name: filename for name, filename, *_ in selected(files, reserve=True)}
+        safetensors = {key: path for key, path in filenames.items() if path.lower().endswith(".safetensors")}
+        metadata = prefetch("safetensors-metadata", list(safetensors)) or {}
+        addnet = [key for key, path in safetensors.items() if not has_current_embedded_hash(metadata.get(key), path)]
+        regular = [key for key in filenames if key not in safetensors]
+        sha256_entries = prefetch("hashes-addnet", addnet) or {}
+        sha256_entries.update(prefetch("hashes", regular) or {})
+
+    # Resolve again against successful registrations: a failed file reserves no name.
+    for name, filename, canonical, root in selected(files):
+        key = "lora/" + name
+        options = {}
+        if prefetch is not None and filenames.get(key) == filename:
+            options["prefetched_metadata"] = metadata.get(key, ...)
+            options["prefetched_sha256_entry"] = sha256_entries.get(key, ...)
+        try:
+            entry = network.NetworkOnDisk(name, filename, **options)
         except OSError:  # should catch FileNotFoundError and PermissionError etc.
             errors.report(f"Failed to load network {name} from {filename}", exc_info=True)
             continue
 
         available_networks[name] = entry
+        if root is None:
+            available_network_aliases[name] = entry
+            continue
 
         previous = available_network_aliases.get(name)
         if previous is not None and previous is not entry and os.path.normcase(os.path.realpath(previous.filename)) != canonical:
@@ -234,24 +299,6 @@ def process_network_files(names: Optional[list[str]] = None):
             forbidden_network_aliases.add(entry.alias.lower())
         else:
             available_network_aliases[entry.alias] = entry
-
-    from modules_forge.local_assets import local_path, selection
-
-    for item in selection("forge_lora").get("loras", []):
-        if item.get("strength", 1) == 0:
-            continue
-        try:
-            filename = str(local_path(item["name"], suffixes=(".safetensors",)))
-        except (KeyError, OSError, ValueError):
-            continue
-        if os.path.normcase(os.path.realpath(filename)) in seen:
-            continue
-        name = "local_" + hashlib.sha256(os.path.normcase(os.path.realpath(filename)).encode()).hexdigest()[:16]
-        if requested_names is not None and name not in requested_names:
-            continue
-        entry = network.NetworkOnDisk(name, filename)
-        available_networks[name] = entry
-        available_network_aliases[name] = entry
 
 
 def update_available_networks_by_names(names: list[str]):
