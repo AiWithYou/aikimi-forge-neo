@@ -1,13 +1,17 @@
 """Use-case views use stable displayed records, without exposing source folders."""
 
+import asyncio
 import copy
 import json
 import os
 from collections import OrderedDict
+from pathlib import Path
 from unittest.mock import patch
 
 import gradio as gr
 import pytest
+from gradio import processing_utils
+from gradio.state_holder import SessionState
 
 from modules_forge import local_assets
 from modules_forge.clef import ui
@@ -542,6 +546,117 @@ def test_history_is_scanned_once_at_build_and_only_on_poll_completion(tmp_path, 
     assert len(calls) == 1, "Repeated final polls must refresh history only once"
 
 
+@pytest.fixture
+def image_results(history_dir, monkeypatch):
+    from PIL import Image
+
+    from modules_forge.clef.core import sha256
+
+    data = run()
+    data.update(id="20261011T120000-12345678", status="complete")
+    data["request"]["profile"] = "flash-int8"
+    directory = history_dir / data["id"]
+    (directory / "inputs").mkdir(parents=True)
+    for item in data["items"]:
+        path = directory / "inputs" / f"{item['id']}.png"
+        Image.new("RGB", (16, 16)).save(path)
+        item.update(kind="image", path=str(path), sha256=sha256(path), name=path.name)
+    atomic_json(directory / "result.json", data)
+    workspace.set_decision(directory, data, [data["id"], "0"], "accepted")
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(history_dir / "gradio"))
+    monkeypatch.setattr(workspace, "history_for", lambda: [])
+    monkeypatch.setattr(workspace, "environment_status", lambda: "test")
+    with gr.Blocks() as app:
+        workspace.build(outputs=history_dir)
+    callbacks = {fn.fn.__name__: fn for fn in app.fns.values() if fn.fn}
+    return app, callbacks, data, directory
+
+
+def test_zip_copy_and_display_only_update_download_availability(image_results):
+    _, callbacks, data, directory = image_results
+    export = callbacks["export_images"]
+    open_run = callbacks["open_run"]
+    values = [component.value for component in open_run.inputs[1:]]
+    note_index, zip_index = [open_run.outputs.index(output) for output in export.outputs]
+    before = open_run.fn(data["id"], *values)
+    assert before[zip_index] == gr.update(value=None, interactive=False)
+
+    note, button = export.fn(data, before[5], True)
+    assert button == gr.update(value=None, interactive=True)
+    receipt = json.loads((directory / "last-export.json").read_text(encoding="utf-8"))
+    target = directory / receipt["directory"]
+    assert note == gr.update(value=str(target), visible=True)
+    assert target.with_suffix(".zip").is_file()
+    after = open_run.fn(data["id"], *values)
+    assert (after[note_index], after[zip_index]) == (note, button)
+
+
+def test_row_selection_does_not_hash_the_zip_until_download(image_results):
+    app, callbacks, data, _ = image_results
+    export = callbacks["export_images"]
+    note, _ = export.fn(data, data["id"], False)
+    archive = Path(note["value"]).with_suffix(".zip")
+    select = callbacks["select"]
+    state = SessionState(app)
+    state[select.inputs[0]._id] = data
+    inputs = [None if component.stateful else component.value for component in select.inputs]
+    zip_index = select.outputs.index(export.outputs[1])
+
+    with patch.object(processing_utils, "hash_file", wraps=processing_utils.hash_file) as hashed:
+        for index, row in enumerate(table_view(data)["data"]):
+            event = gr.SelectData(None, {"index": [index, 0], "value": row[0], "row_value": row})
+            result = asyncio.run(app.process_api(select, inputs, state=state, event_data=event))["data"]
+            assert state[select.outputs[8]._id] == [data["id"], str(index)]
+            assert result[zip_index] == gr.update(value=None, interactive=True)
+        assert not any(Path(call.args[0]).suffix == ".zip" for call in hashed.call_args_list)
+
+        download = callbacks["export_zip"]
+        assert (export.outputs[1]._id, "click") in download.targets
+        assert download.concurrency_id == select.concurrency_id and download.concurrency_limit == 1
+        assert download.outputs == callbacks["export_json"].outputs
+        success = {fn.trigger_after: fn for fn in app.fns.values() if fn.trigger_only_on_success}
+        assert success[download._id].inputs == download.outputs
+        assert success[download._id].js == success[callbacks["export_json"]._id].js
+        saved = asyncio.run(app.process_api(download, [None, result[5]], state=state))["data"][0]
+        assert saved["url"] and Path(saved["path"]).read_bytes() == archive.read_bytes()
+        assert any(Path(call.args[0]) == archive for call in hashed.call_args_list)
+
+
+def test_zip_download_rechecks_the_run_decisions_and_archive_on_click(image_results):
+    _, callbacks, data, directory = image_results
+    download = callbacks["export_zip"].fn
+    heading = data["id"] + " · heading"
+    with pytest.raises(gr.Error, match="ZIP"):
+        download(data, heading)
+    note, _ = callbacks["export_images"].fn(data, heading, False)
+    archive = Path(note["value"]).with_suffix(".zip")
+    assert download(data, heading) == str(archive)
+    with pytest.raises(gr.Error, match="表示する実行が変わりました"):
+        download(data, "another-run · heading")
+    for invalid in (None, {"items": data["items"]}, dict(data, items=[{"kind": "record"}])):
+        with pytest.raises(gr.Error, match="画像"):
+            download(invalid, heading)
+
+    atomic_json(directory / "result.json", dict(data, id="20261011T120001-12345678"))
+    with pytest.raises(gr.Error, match="表示する実行が変わりました"):
+        download(data, heading)
+    atomic_json(directory / "result.json", dict(data, items=[{"kind": "record"}]))
+    with pytest.raises(gr.Error, match="画像"):
+        download(data, heading)
+    atomic_json(directory / "result.json", dict(data, fingerprint="changed"))
+    with pytest.raises(gr.Error, match="ZIP"):
+        download(data, heading)
+    atomic_json(directory / "result.json", data)
+    workspace.set_decision(directory, data, [data["id"], "1"], "accepted")
+    with pytest.raises(gr.Error, match="ZIP"):
+        download(data, heading)
+    workspace.set_decision(directory, data, [data["id"], "1"], "unreviewed")
+    assert download(data, heading) == str(archive)
+    archive.unlink()
+    with pytest.raises(gr.Error, match="ZIP"):
+        download(data, heading)
+
+
 def test_result_downloads_aggregate_the_latest_running_decisions_on_click(tmp_path, monkeypatch):
     monkeypatch.setattr(workspace, "history_for", lambda: [])
     monkeypatch.setattr(workspace, "environment_status", lambda: "test")
@@ -557,8 +672,6 @@ def test_result_downloads_aggregate_the_latest_running_decisions_on_click(tmp_pa
     }
     assert set(exports) == {"export_json", "export_csv_file"}
     saved_json = exports["export_json"].fn({"id": latest["id"]}, latest["id"] + " · heading")
-    from pathlib import Path
-
     assert json.loads(Path(saved_json).read_text(encoding="utf-8")) == latest
     saved_csv = exports["export_csv_file"].fn({"id": latest["id"]}, latest["id"] + " · heading")
     assert "0.8" in Path(saved_csv).read_text(encoding="utf-8-sig")
