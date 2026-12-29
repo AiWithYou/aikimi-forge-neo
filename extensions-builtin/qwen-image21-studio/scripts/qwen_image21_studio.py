@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,7 +17,12 @@ from modules import gradio_compat, script_callbacks
 from modules.paths import data_path, script_path
 from modules_forge import local_assets, model_catalog
 from modules_forge.qwen_image21 import style_lora as lora_library
-from modules_forge.qwen_image21.annotations import annotation_preview, reference_index, resolve_annotation
+from modules_forge.qwen_image21.annotations import (
+    annotation_preview,
+    reference_index,
+    resolve_annotation,
+    resolve_painted_mask,
+)
 from modules_forge.qwen_image21.capabilities import quantization_precision, recommended_steps, sampling_recommendations
 from modules_forge.qwen_image21.core import (
     MAX_OUTPUT_PIXELS,
@@ -636,20 +642,12 @@ def start_canvas(
                 elif mask_source == "paint":
                     if mask_background is None or mask_foreground is None:
                         raise QwenImage21Error("マスクで変更する範囲を塗ってください。")
-                    mask_background.save(directory / "mask-background.png", format="PNG")
-                    mask_foreground.save(directory / "mask-paint.png", format="PNG")
-                    painted_reference, _ = resolve_annotation(
-                        paths,
-                        mask_target,
-                        {
-                            "background": str(directory / "mask-background.png"),
-                            "layers": [str(directory / "mask-paint.png")],
-                        },
+                    mask_reference, mask_alpha = resolve_painted_mask(
+                        paths, mask_target, mask_background, mask_foreground, index=mask_reference
                     )
-                    if painted_reference != mask_reference:
-                        raise QwenImage21Error("編集マスクが空です。変更する範囲を塗ってください。")
                     mask_path = str(directory / "mask.png")
-                    mask_foreground.getchannel("A").save(mask_path, format="PNG")
+                    with closing(mask_alpha):
+                        mask_alpha.save(mask_path, format="PNG")
                 else:
                     raise QwenImage21Error("マスクの指定方法が不正です。")
             return start(

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps
 
-from .core import QwenImage21Error, inside, validate_images
+from .core import MAX_IMAGE_PIXELS, QwenImage21Error, inside, validate_images
 
 MAX_ANNOTATION_LAYERS = 8
 
@@ -40,24 +40,35 @@ def reference_index(paths: list[str] | tuple[str, ...], target_path: str) -> int
     return matches[0]
 
 
+def _opaque_preview(original: Image.Image) -> Image.Image:
+    with closing(Image.new("RGBA", original.size, "white")) as white:
+        return Image.alpha_composite(white, original)
+
+
 def annotation_preview(path: str) -> Image.Image:
     """Use an opaque drawing background; keep original RGBA for inference."""
-    with _rgba(path) as original:
-        preview = Image.new("RGBA", original.size, (255, 255, 255, 255))
-        preview.alpha_composite(original)
-        return preview
+    with closing(_rgba(path)) as original:
+        return _opaque_preview(original)
+
+
+def _rgba_image(image: Image.Image, *, layer: bool = False) -> Image.Image:
+    if not isinstance(image, Image.Image):
+        raise QwenImage21Error("描画データの形式が不正です。対象を読み込み直してください。")
+    if image.width * image.height > MAX_IMAGE_PIXELS:
+        raise QwenImage21Error("参照画像1: 画像は4000万画素以内にしてください。")
+    oriented = ImageOps.exif_transpose(image)
+    if oriented.mode == "RGBA":
+        return oriented
+    with closing(oriented):
+        if layer and "A" not in oriented.getbands() and "transparency" not in oriented.info:
+            raise QwenImage21Error("描画レイヤーにはアルファチャンネルが必要です。描画対象を読み込み直してください。")
+        return oriented.convert("RGBA")
 
 
 def _rgba(path: str, *, layer: bool = False) -> Image.Image:
     try:
-        with Image.open(path) as source:
-            source.load()
-            oriented = ImageOps.exif_transpose(source)
-            if layer and "A" not in oriented.getbands() and "transparency" not in oriented.info:
-                raise QwenImage21Error(
-                    "描画レイヤーにはアルファチャンネルが必要です。描画対象を読み込み直してください。"
-                )
-            return oriented.convert("RGBA")
+        with closing(Image.open(path)) as source:
+            return _rgba_image(source, layer=layer)
     except (OSError, ValueError) as exc:
         if isinstance(exc, QwenImage21Error):
             raise
@@ -71,7 +82,7 @@ def _checked_layer_paths(paths) -> tuple[str, ...]:
 
 
 def _extend_bounds(bounds, layer: Image.Image) -> tuple[int, int, int, int] | None:
-    box = layer.getchannel("A").getbbox()
+    box = layer.getbbox(alpha_only=True)
     if box is None:
         return bounds
     if bounds is None:
@@ -84,7 +95,7 @@ def _layers(paths) -> tuple[tuple[str, ...], list[tuple[int, int]], tuple[int, i
     sizes = []
     bounds = None
     for path in checked:
-        with _rgba(path, layer=True) as image:
+        with closing(_rgba(path, layer=True)) as image:
             sizes.append(image.size)
             bounds = _extend_bounds(bounds, image)
     return checked, sizes, bounds
@@ -93,14 +104,15 @@ def _layers(paths) -> tuple[tuple[str, ...], list[tuple[int, int]], tuple[int, i
 def _same_visible_pixels(left: Image.Image, right: Image.Image) -> bool:
     if left.size != right.size:
         return False
-    if ImageChops.difference(left.getchannel("A"), right.getchannel("A")).getbbox() is not None:
-        return False
-    # Browser canvases may zero the otherwise invisible RGB values of pixels
-    # with alpha=0. Those differences do not make the selected source stale.
-    difference = ImageChops.difference(left.convert("RGB"), right.convert("RGB"))
-    invisible = left.getchannel("A").point(lambda alpha: 255 if alpha == 0 else 0)
-    difference.paste((0, 0, 0), mask=invisible)
-    return difference.getbbox() is None
+    with closing(ImageChops.difference(left, right)) as difference:
+        if difference.getbbox(alpha_only=True) is not None:
+            return False
+        if difference.getbbox(alpha_only=False) is None:
+            return True
+        # Browser canvases may zero the RGB values of fully transparent pixels.
+        with closing(left.getchannel("A")) as alpha, closing(alpha.point(lambda a: 255 if a == 0 else 0)) as invisible:
+            difference.paste((0, 0, 0, 0), mask=invisible)
+        return difference.getbbox(alpha_only=False) is None
 
 
 def validate_annotation_layers(reference_path: str, layer_paths) -> tuple[tuple[str, ...], tuple[int, int, int, int]]:
@@ -113,6 +125,16 @@ def validate_annotation_layers(reference_path: str, layer_paths) -> tuple[tuple[
         if any(size != image.size for size in sizes):
             raise QwenImage21Error("描画レイヤーと参照画像のサイズが一致しません。対象を読み込み直してください。")
     return checked, bounds
+
+
+def _validate_editor(original: Image.Image, editor_background: Image.Image, sizes: list[tuple[int, int]]) -> None:
+    if not _same_visible_pixels(original, editor_background):
+        # The browser canvas can flatten alpha onto the white drawing background.
+        with closing(_opaque_preview(original)) as preview:
+            if not _same_visible_pixels(preview, editor_background):
+                raise QwenImage21Error("描画対象の画像が変わりました。現在の参照画像を読み込み直してください。")
+    if any(size != original.size for size in sizes):
+        raise QwenImage21Error("描画レイヤーと参照画像のサイズが一致しません。対象を読み込み直してください。")
 
 
 def resolve_annotation(
@@ -138,17 +160,36 @@ def resolve_annotation(
     if not isinstance(background_path, (str, Path)):
         raise QwenImage21Error("描画の背景画像がありません。対象を読み込み直してください。")
     background = validate_images([background_path])[0]
-    with _rgba(target) as original, _rgba(background) as editor_background:
-        if not _same_visible_pixels(original, editor_background):
-            # Gradio's browser canvas can flatten alpha while exporting its
-            # background. Compare to the deliberately opaque preview instead
-            # of accepting arbitrary changes to the clean reference pixels.
-            with annotation_preview(target) as preview:
-                if not _same_visible_pixels(preview, editor_background):
-                    raise QwenImage21Error("描画対象の画像が変わりました。現在の参照画像を読み込み直してください。")
-        if any(size != original.size for size in sizes):
-            raise QwenImage21Error("描画レイヤーと参照画像のサイズが一致しません。対象を読み込み直してください。")
+    with closing(_rgba(target)) as original, closing(_rgba(background)) as editor_background:
+        _validate_editor(original, editor_background, sizes)
     return index, checked
+
+
+def resolve_painted_mask(
+    gallery_paths: list[str],
+    target_path: str | Path,
+    background: Image.Image,
+    foreground: Image.Image,
+    *,
+    index: int | None = None,
+) -> tuple[int, Image.Image]:
+    """Bind canvas paint to its reference and return the caller-owned alpha channel."""
+    with closing(_rgba_image(foreground, layer=True)) as layer:
+        alpha = layer.getchannel("A")
+    try:
+        if alpha.getbbox() is None:
+            raise QwenImage21Error("編集マスクが空です。変更する範囲を塗ってください。")
+        paths = validate_images(gallery_paths)
+        if index is None:
+            index = reference_index(paths, str(target_path))
+        elif isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(paths):
+            raise QwenImage21Error("描画対象の参照番号が不正です。")
+        with closing(_rgba_image(background)) as editor_background, closing(_rgba(paths[index])) as original:
+            _validate_editor(original, editor_background, [alpha.size])
+        return index, alpha
+    except BaseException:
+        alpha.close()
+        raise
 
 
 def snapshot_annotation(
