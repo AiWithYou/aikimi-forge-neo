@@ -611,19 +611,25 @@ def workbench(profile, outputs_root, checkpoint):
         page_number,
         *,
         refresh=True,
+        require_visible=False,
     ):
         if refresh:
             run = _read_run(run["id"])
         image_mode = is_image_run(run)
         directory = outputs_root / run["id"]
         review = read_review(directory, run)
-        new_panel = not conditions or conditions.get("run_id") != run["id"]
+        new_panel = not require_visible and (not conditions or conditions.get("run_id") != run["id"])
         conditions = filter_state(run, conditions)
         rules = active_rules(conditions)
         table = table_view(run, order, review, visibility, rules, conditions["mode"])
+        visible_ids = table_item_ids(run, table)
+        if require_visible:
+            if token[1] not in visible_ids:
+                raise ClefError("表示が更新されています。現在の一覧から選び直してください。")
+            if image_mode:
+                page_number = visible_ids.index(token[1]) // 12 + 1
         total_pages = max(1, math.ceil(len(table["data"]) / 12))
         page_number = max(1, min(int(page_number or 1), total_pages))
-        visible_ids = table_item_ids(run, table)
         page_ids = visible_ids[(page_number - 1) * 12 : page_number * 12] if image_mode else visible_ids
         item = visible_selection(run, token, page_ids)
         index = run["items"].index(item) if item else None
@@ -888,12 +894,15 @@ def workbench(profile, outputs_root, checkpoint):
         trigger_mode="multiple",
         **view_events,
     )
+
+    def open_run(key, *values):
+        if not key:
+            return [gr.update()] * len(result_outputs)
+        loaded = _read_run(key)
+        return paint(loaded, None, *values[:-1], *values[-1], refresh=loaded["id"] != key)
+
     history.change(
-        guarded(
-            lambda key, *values: (
-                paint(_read_run(key), None, *values[:-1], *values[-1]) if key else [gr.update()] * len(result_outputs)
-            )
-        ),
+        guarded(open_run),
         [history, *current, view_state],
         result_outputs,
         **view_events,
@@ -911,8 +920,7 @@ def workbench(profile, outputs_root, checkpoint):
 
     @guarded
     def return_current(key, *values):
-        result = paint(_read_run(key), None, *values[:-1], *values[-1]) if key else [gr.update()] * len(result_outputs)
-        return [*result, gr.update(value=None)]
+        return [*open_run(key, *values), gr.update(value=None)]
 
     return_active.click(
         return_current,
@@ -960,17 +968,9 @@ def workbench(profile, outputs_root, checkpoint):
     @guarded
     def select(run, profile, checkpoint, context, schema, pixels, length, collection, view, event: gr.SelectData):
         token = selected_token(run, event.row_value)
-        run = _read_run(run["id"])
-        review = read_review(outputs_root / run["id"], run)
-        order, visibility, conditions, page_number = view
-        conditions = filter_state(run, conditions)
-        table = table_view(run, order, review, visibility, active_rules(conditions), conditions["mode"])
-        ids = table_item_ids(run, table)
-        if token[1] not in ids:
-            raise ClefError("表示が更新されています。現在の一覧から選び直してください。")
-        if is_image_run(run):
-            view = [order, visibility, conditions, ids.index(token[1]) // 12 + 1]
-        return paint(run, token, profile, checkpoint, context, schema, pixels, length, collection, *view)
+        return paint(
+            run, token, profile, checkpoint, context, schema, pixels, length, collection, *view, require_visible=True
+        )
 
     @guarded
     def select_image(
