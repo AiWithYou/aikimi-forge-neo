@@ -3,7 +3,9 @@
 import copy
 
 import gradio as gr
+import pytest
 
+from modules_forge.clef.core import ClefError
 from modules_forge.clef.curation import matching_ids
 
 
@@ -183,6 +185,16 @@ def test_filter_callbacks_keep_controls_visible_and_do_not_start_inference(tmp_p
     assert "不一致" not in values[heading]
     assert values[panels[0]] == gr.skip(), "Editing conditions must preserve the native controls and focus"
     assert values[view][2]["revision"] == 1
+
+    select = next(fn.fn for fn in app.fns.values() if (results._id, "select") in fn.targets)
+    row = values[results]["data"][0]
+    click = gr.SelectData(None, {"index": [0, 0], "value": row[0], "row_value": row})
+    assert select(run, *current, values[view], click) == output
+    hidden = workspace.table_view(run)["data"][1]
+    stale = gr.SelectData(None, {"index": [1, 0], "value": hidden[0], "row_value": hidden})
+    with pytest.raises(gr.Error, match="表示が更新されています。現在の一覧から選び直してください。") as error:
+        select(run, *current, values[view], stale)
+    assert isinstance(error.value.__cause__, ClefError)
 
     event = copy.deepcopy(values[view][2])
     event["revision"] = 2

@@ -1,6 +1,7 @@
 """Use-case views use stable displayed records, without exposing source folders."""
 
 import copy
+import json
 import os
 from collections import OrderedDict
 from unittest.mock import patch
@@ -269,6 +270,8 @@ def test_rendering_reads_latest_result_and_table_selection_changes_page(tmp_path
     output = select(stale, *current, view, event)
     assert output[0]["status"] == "partial" and output[11]["visible"]
     assert output[8] == [latest["id"], "24"] and output[18]["value"] == 3
+    assert output[17]["selected_index"] == 0 and len(output[17]["value"]) == 1
+    assert output[19] == output[23] == gr.skip(), "Selecting a row must not reset the filters or accordion"
     record_input = [*current[:-1], {"source": "json", "items": [{"kind": "record", "sha256": "other"}]}]
     record_view = select(stale, *record_input, view, event)
     assert record_view[17]["visible"] and record_view[3]["value"] == str(path)
@@ -283,8 +286,6 @@ def test_rendering_reads_latest_result_and_table_selection_changes_page(tmp_path
     )
     output = review(stale, [latest["id"], "0"], [latest["id"], "24"], *current, output[-1])
     assert output[8] == [latest["id"], "24"]
-    import json
-
     decisions = json.loads((tmp_path / "outputs" / latest["id"] / "review.json").read_text(encoding="utf-8"))[
         "decisions"
     ]
@@ -334,6 +335,60 @@ def history_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(ui, "OUTPUTS", root)
     monkeypatch.setattr(ui, "_HISTORY_LABEL_CACHE", OrderedDict())
     return root
+
+
+@pytest.mark.parametrize("action", ["select", "history", "return_current"])
+def test_result_callbacks_read_and_render_once_per_action(history_dir, monkeypatch, action):
+    monkeypatch.setattr(workspace, "history_for", lambda: [])
+    monkeypatch.setattr(workspace, "environment_status", lambda: "test")
+    with gr.Blocks() as app:
+        workspace.build(outputs=history_dir)
+    callbacks = {fn.fn.__name__: fn for fn in app.fns.values() if fn.fn}
+    history = callbacks["return_current"].outputs[-1]
+    callbacks["history"] = next(fn for fn in app.fns.values() if (history._id, "change") in fn.targets)
+
+    data = run()
+    key = "20261011T120000-12345678"
+    data["id"] = key
+    directory = history_dir / key
+    data["request"].update(profile="flash-int8", state="", max_pixels=262144, max_length=4096)
+    for item in data["items"]:
+        path = directory / f"{item['id']}.json"
+        atomic_json(path, {"state": f"本文{item['id']}"})
+        item.update(kind="record", path=str(path), sha256=item["id"])
+    collection = {"source": "json", "items": data["items"]}
+    current = ["flash-int8", "", "", data["request"]["questions"], 262144, 4096, collection]
+    view = ["曖昧な順", "保留", workspace.filter_state(data), 1]
+    callback = callbacks[action].fn
+    for status, selected in (("running", "1"), ("complete", "0")):
+        data["status"] = status
+        atomic_json(directory / "result.json", data)
+        atomic_json(directory / "review.json", {"run_id": key, "decisions": {selected: "hold"}})
+        expected = callbacks["refresh_view"].fn(data, None, *current, view, view[0], view[1], view[3])
+        assert expected[0]["status"] == status
+        assert expected[8] == [key, selected] and json.loads(expected[4]["value"]) == f"本文{selected}"
+        row = expected[1]["data"][0]
+        event = gr.SelectData(None, {"index": [0, 0], "value": row[0], "row_value": row})
+        with (
+            patch.object(workspace, "_read_run", wraps=workspace._read_run) as read,
+            patch.object(workspace, "read_review", wraps=workspace.read_review) as review,
+            patch.object(workspace, "table_view", wraps=workspace.table_view) as table,
+            patch.object(workspace, "table_item_ids", wraps=workspace.table_item_ids) as ids,
+        ):
+            result = callback(data, *current, view, event) if action == "select" else callback(key, *current, view)
+        assert result == (expected + [gr.update(value=None)] if action == "return_current" else expected)
+        assert (read.call_count, review.call_count, table.call_count, ids.call_count) == (1, 1, 1, 1)
+
+    if action == "select":
+        for conditions in (None, {"run_id": "previous"}):
+            selected_view = callback(data, *current, ["入力順", "すべて", conditions, 1], event)
+            assert selected_view[19] == selected_view[23] == gr.skip()
+    else:
+        opened = callback(key, *current, ["入力順", "すべて", None, 1])
+        assert opened[19]["value"]["run_id"] == key and opened[23]["open"]
+        alias = "20261011T120001-12345678"
+        atomic_json(history_dir / alias / "result.json", dict(data, status="partial"))
+        assert callback(alias, *current, view) == result
 
 
 def _save_run(root, key="20261011T120000-12345678", *, status="complete", kind="image"):
@@ -488,8 +543,6 @@ def test_history_is_scanned_once_at_build_and_only_on_poll_completion(tmp_path, 
 
 
 def test_result_downloads_aggregate_the_latest_running_decisions_on_click(tmp_path, monkeypatch):
-    import json
-
     monkeypatch.setattr(workspace, "history_for", lambda: [])
     monkeypatch.setattr(workspace, "environment_status", lambda: "test")
     with gr.Blocks() as app:
