@@ -1,16 +1,22 @@
 """API progress uses live task IDs and stable CPU state counters."""
 
+import base64
 import datetime
+import io
 import threading
 import unittest
+import weakref
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
-from typing import Optional
-from unittest.mock import Mock
+from typing import Any, Optional
+from unittest.mock import Mock, patch
 
+import piexif.helper
 import torch
-from fastapi import Depends
-from PIL import Image
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.security.http import HTTPBase
+from PIL import Image, PngImagePlugin
 from pydantic import BaseModel, Field
 
 from tools.tests.test_api_extras_boundaries import load_classes
@@ -51,7 +57,8 @@ class ApiProgressTests(unittest.TestCase):
         self.models = load_classes(
             "modules/api/models.py", {"ProgressRequest", "ProgressResponse"}, {"BaseModel": BaseModel, "Field": Field}
         )
-        self.shared = SimpleNamespace(opts=SimpleNamespace(live_previews_enable=False))
+        self.opts = SimpleNamespace(live_previews_enable=False, samples_format="png", jpeg_quality=85, webp_lossless=False)
+        self.shared = SimpleNamespace(opts=self.opts, cmd_opts=SimpleNamespace())
         state_models = load_classes(
             "modules/shared_state.py",
             {"State"},
@@ -85,20 +92,147 @@ class ApiProgressTests(unittest.TestCase):
         for name in ("start_task", "finish_task"):
             load_function("modules/progress.py", name, vars(self.progress))
 
-        namespace = {
-            "models": self.models,
+        self.namespace = {
+            "models": Mock(**vars(self.models)),
+            "Any": Any,
+            "APIRouter": APIRouter,
             "Depends": Depends,
+            "FastAPI": FastAPI,
+            "HTTPBase": HTTPBase,
+            "HTTPException": HTTPException,
+            "Lock": threading.Lock,
+            "Request": Request,
+            "credentials_from_options": Mock(return_value={}),
+            "base64": base64,
+            "io": io,
+            "piexif": piexif,
+            "PngImagePlugin": PngImagePlugin,
+            "opts": self.opts,
             "shared": self.shared,
             "time": SimpleNamespace(time=lambda: 120.0),
             "progress_module": self.progress,
             # Match the old import-time value so this fixture catches rebinding.
             "current_task": self.progress.current_task,
-            "encode_pil_to_base64": Mock(side_effect=AssertionError("Preview encoding was not requested")),
         }
-        self.callback = load_function("modules/api/api.py", "progressapi", namespace)
+        self.encode = load_function("modules/api/api.py", "encode_pil_to_base64", self.namespace)
+        api = load_classes("modules/api/api.py", {"Api"}, self.namespace).Api
+        with patch.dict("sys.modules", {"modules.aikimi_workspace_api": Mock()}):
+            self.api = api(None, None, workspace_only=True)
 
-    def request(self):
-        return self.callback(SimpleNamespace(), self.models.ProgressRequest(skip_current_image=True))
+    def request(self, *, skip=True):
+        return self.api.progressapi(self.models.ProgressRequest(skip_current_image=skip))
+
+    def test_skip_does_not_prepare_or_encode_a_preview(self):
+        image = self.state.current_image = Image.new("RGB", (16, 16))
+        with patch.object(self.state, "set_current_image") as prepare, patch.object(image, "save") as save:
+            for _ in range(10):
+                self.assertIsNone(self.request().current_image)
+            prepare.assert_not_called()
+            save.assert_not_called()
+
+    def test_skip_can_poll_while_another_client_prepares_a_preview(self):
+        started, release = threading.Event(), threading.Event()
+
+        def prepare():
+            started.set()
+            release.wait(timeout=5)
+
+        with patch.object(self.state, "set_current_image", side_effect=prepare), ThreadPoolExecutor(max_workers=2) as pool:
+            full = pool.submit(self.request, skip=False)
+            try:
+                self.assertTrue(started.wait(timeout=2))
+                self.assertIsNone(pool.submit(self.request).result(timeout=2).current_image)
+            finally:
+                release.set()
+            full.result(timeout=2)
+
+    def test_task_switch_during_preparation_does_not_mix_task_and_image(self):
+        self.progress.start_task("task(old)")
+
+        def switch():
+            self.progress.start_task("task(new)")
+            self.state.current_image = Image.new("RGB", (16, 16), "red")
+
+        with patch.object(self.state, "set_current_image", side_effect=switch):
+            response = self.request(skip=False)
+        self.assertEqual(response.current_task, "task(old)")
+        self.assertIsNone(response.current_image)
+        self.assertEqual(self.request(skip=False).current_image, self.encode(self.state.current_image).decode("ascii"))
+
+    def test_ten_polls_share_one_encoding_and_keep_polling_for_new_images(self):
+        image = self.state.current_image = Image.new("RGB", (32, 32), "navy")
+        image.info["parameters"] = "青い空\nSteps: 20"
+        expected = self.encode(image).decode("ascii")
+        with (
+            patch.object(self.state, "set_current_image") as prepare,
+            patch.object(image, "save", wraps=image.save) as save,
+        ):
+            for _ in range(10):
+                self.assertEqual(self.request(skip=False).current_image, expected)
+            self.assertEqual(prepare.call_count, 10)
+            save.assert_called_once()
+
+    def test_concurrent_clients_share_one_encoding(self):
+        image = self.state.current_image = Image.new("RGB", (32, 32))
+        expected = self.encode(image).decode("ascii")
+        with patch.object(image, "save", wraps=image.save) as save, ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.request(skip=False).current_image, range(4)))
+            self.assertEqual(results, [expected] * 4)
+            save.assert_called_once()
+
+    def test_preview_tracks_image_revision_task_metadata_and_encoder_options(self):
+        self.state.current_image = Image.linear_gradient("L").resize((32, 32)).convert("RGB")
+        self.state.current_image.info["parameters"] = "first"
+        encode = Mock(wraps=self.encode)
+
+        def check_preview():
+            expected = self.encode(self.state.current_image).decode("ascii")
+            encode.reset_mock()
+            for _ in range(2):
+                self.assertEqual(self.request(skip=False).current_image, expected)
+            encode.assert_called_once()
+
+        with patch.dict(self.namespace, encode_pil_to_base64=encode):
+            check_preview()
+            self.state.current_image = self.state.current_image.copy()
+            check_preview()
+            self.state.id_live_preview += 1
+            check_preview()
+            self.progress.start_task("task(new)")
+            check_preview()
+            self.state.current_image.info["parameters"] = "更新後"
+            check_preview()
+            self.state.current_image.info["title"] = PngImagePlugin.iTXt("空", lang="ja")
+            check_preview()
+            self.state.current_image.info["title"].tkey = "題名"
+            check_preview()
+            self.state.current_image.info["dpi"] = (96.0, 96.0)
+            check_preview()
+            self.opts.samples_format = "jpeg"
+            check_preview()
+            self.opts.jpeg_quality = 35
+            check_preview()
+            self.opts.samples_format = "webp"
+            check_preview()
+            self.opts.webp_lossless = True
+            check_preview()
+
+    def test_idle_or_task_switch_releases_image_even_when_skipping(self):
+        for boundary in ("idle", "switch"):
+            with self.subTest(boundary=boundary):
+                self.state.job_count = 1
+                self.progress.start_task("task(old)")
+                self.state.current_image = Image.new("RGB", (32, 32))
+                previous = weakref.ref(self.state.current_image)
+                self.request(skip=False)
+                self.state.current_image = None
+                self.assertIsNotNone(previous())
+                if boundary == "idle":
+                    self.state.end()
+                else:
+                    self.progress.start_task("task(new)")
+                self.assertIsNone(self.request().current_image)
+                self.assertIsNone(previous())
 
     def test_real_task_start_and_switch_are_visible_in_response_model(self):
         for task in ("task(first)", "task(second)"):
