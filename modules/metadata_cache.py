@@ -61,6 +61,22 @@ class MetadataCache(MutableMapping):
             raise KeyError(key)
         return _unpack(json.loads(row[0]))
 
+    def get_many(self, keys):
+        """Return present entries, closing each connection before decoding values."""
+        originals = {self._key(key): key for key in keys}
+        encoded = list(originals)
+        result = {}
+        chunk_size = 500
+        for start in range(0, len(encoded), chunk_size):
+            chunk = encoded[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            with closing(self._connect()) as connection:
+                query = f"SELECT key, value FROM metadata WHERE key IN ({placeholders})"  # noqa: S608 - only ? markers
+                rows = connection.execute(query, chunk).fetchall()
+            for key, value in rows:
+                result[originals[key]] = _unpack(json.loads(value))
+        return result
+
     def __setitem__(self, key, value):
         encoded = json.dumps(_pack(value), ensure_ascii=True, separators=(",", ":"))
         with closing(self._connect()) as connection, connection:

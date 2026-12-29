@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import stat
 import struct
 import tempfile
@@ -79,6 +80,91 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         other.parent.mkdir()
         other.write_bytes(self.path.read_bytes().replace(b"old-alias", b"new-alias"))
         return [self.path, other] * 4
+
+    def test_get_many_chunks_unique_keys_and_restores_values(self):
+        keys = [("model", i) for i in range(501)]
+        value = {("alias", 1): [("日本語", None)]}
+        self.metadata[keys[0]] = value
+        self.metadata[keys[-1]] = False
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            self.assertEqual(self.metadata.get_many([]), {})
+            connect.assert_not_called()
+            self.assertEqual(self.metadata.get_many(keys[:-1] + keys[:2]), {keys[0]: value})
+            self.assertEqual(connect.call_count, 1)
+            self.assertEqual(self.metadata.get_many(iter(keys)), {keys[0]: value, keys[-1]: False})
+            self.assertEqual(connect.call_count, 3)
+
+    def listing(self, count):
+        from modules.file_identity import cache_file_identity
+
+        self.caches["safetensors-metadata"] = self.metadata
+        files = []
+        ns = load_definitions(
+            "modules/sd_models.py",
+            {"CheckpointInfo", "replace_key", "list_models", "model_hash"},
+            {
+                "os": os,
+                "cmd_opts": SimpleNamespace(ckpt_dirs=[]),
+                "model_path": self.root,
+                "checkpoint_roots": lambda: [self.root],
+                "modelloader": SimpleNamespace(load_models=lambda **kwargs: files),
+                "shared": SimpleNamespace(natural_sort_key=str.lower),
+                "cache": SimpleNamespace(cache=self.caches.__getitem__, cached_data_for_file=self.cached),
+                "read_metadata_from_safetensors": self.read_metadata,
+                "hashes": self.hashes,
+                "checkpoints_list": {},
+                "checkpoint_aliases": {},
+            },
+        )
+        self.enterContext(patch.object(local_assets, "library", return_value={}))
+        self.enterContext(patch.object(local_assets, "selection", return_value={}))
+        expected = {}
+        for i in range(count):
+            path = self.root / f"{i}.safetensors"
+            path.write_bytes(self.path.read_bytes().replace(b"old-alias", f"model-{i:03}".encode()))
+            files.append(str(path))
+            key = ns["CheckpointInfo"].cache_key(path)
+            identity = cache_file_identity(str(path))
+            metadata = self.read_metadata(path)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.metadata[key] = {"file_identity": identity, "value": metadata}
+            self.caches["hashes"][key] = {"file_identity": identity, "sha256": digest}
+            expected[str(path)] = (metadata, digest)
+        return ns, expected
+
+    def test_listing_reads_each_database_once(self):
+        for count in (36, 100):
+            with self.subTest(count=count):
+                ns, expected = self.listing(count)
+                with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                    ns["list_models"]()
+                infos = ns["checkpoints_list"].values()
+                self.assertEqual({info.filename: (info.metadata, info.sha256) for info in infos}, expected)
+                self.assertCountEqual(
+                    [call.args[0] for call in connect.call_args_list],
+                    [self.metadata.filename, self.caches["hashes"].filename],
+                )
+
+    def test_listing_does_not_query_misses_again(self):
+        ns, expected = self.listing(1)
+        self.metadata.clear()
+        self.caches["hashes"].clear()
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            ns["list_models"]()
+        self.assertEqual(connect.call_count, 3)  # Two batch reads and one metadata write.
+        info, = ns["checkpoints_list"].values()
+        self.assertEqual(info.metadata, expected[info.filename][0])
+        self.assertIsNone(info.sha256)
+
+    def test_listing_revalidates_prefetched_entries_after_replacement(self):
+        ns, expected = self.listing(1)
+        path = Path(next(iter(expected)))
+        path.write_bytes(self.path.read_bytes())
+        ns["list_models"]()
+        info, = ns["checkpoints_list"].values()
+        self.assertEqual(info.metadata, self.read_metadata(path))
+        self.assertIsNone(info.sha256)
+        self.assertEqual(info.calculate_shorthash(), self.expected_hash()[:10])
 
     def test_alternating_checkpoint_roots(self):
         files = self.alternating_files()

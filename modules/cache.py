@@ -35,7 +35,7 @@ def cache(subsection):
     return cache_obj
 
 
-def cached_data_for_file(subsection, title, filename, func):
+def cached_data_for_file(subsection, title, filename, func, prefetched_entry=...):
     """
     Retrieves or generates data for a specific file, using a caching mechanism.
 
@@ -44,6 +44,7 @@ def cached_data_for_file(subsection, title, filename, func):
         title (str): The title of the data entry in the subsection of the cache.
         filename (str): The path to the file to be checked for modifications.
         func (callable): A function that generates the data if it is not available in the cache.
+        prefetched_entry: Omit to query the cache, or pass None for a known miss.
 
     Returns:
         dict or None: The cached or generated data, or None if data generation fails.
@@ -65,7 +66,7 @@ def cached_data_for_file(subsection, title, filename, func):
     if file_identity[-1] is None:
         return func()
 
-    entry = existing_cache.get(title)
+    entry = existing_cache.get(title) if prefetched_entry is ... else prefetched_entry
     # A replacement can have an older timestamp or reuse another file's title.
     # Legacy entries without an identity are refreshed once.
     if entry and entry.get("file_identity") != file_identity:
