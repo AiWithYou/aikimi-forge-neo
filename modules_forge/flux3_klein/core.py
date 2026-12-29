@@ -11,8 +11,12 @@ import shutil
 import subprocess
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
+
+from modules.file_identity import cache_file_identity
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "models/Flux-3-Klein"
@@ -38,6 +42,7 @@ _KEYS = {
     "lora_strength",
 }
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+_VERIFIED_ASSETS: ContextVar[dict[str, tuple[tuple, str]] | None] = ContextVar("flux3_verified_assets", default=None)
 
 
 class Flux3Error(ValueError):
@@ -244,9 +249,35 @@ def model_paths(root: Path, request: dict) -> dict[str, Path]:
     return paths
 
 
+@contextmanager
+def verified_assets():
+    """Share verified downloads only within the current setup."""
+    assets = {}
+    token = _VERIFIED_ASSETS.set(assets)
+    try:
+        yield
+    finally:
+        assets.clear()
+        _VERIFIED_ASSETS.reset(token)
+
+
+def remember_verified_asset(identity: tuple, digest: str) -> None:
+    assets = _VERIFIED_ASSETS.get()
+    if assets is not None:
+        assets[identity[0]] = (identity, digest)
+
+
+def asset_identity(path: Path) -> tuple | None:
+    try:
+        identity = cache_file_identity(os.path.realpath(path))
+    except OSError:
+        return None
+    return identity if identity[-1] is not None else None
+
+
 @lru_cache(maxsize=64)
-def _file_hash(path: str, size: int, mtime: int, ctime: int) -> str:
-    del size, mtime, ctime
+def _file_hash(path: str, size: int, mtime: int, version: object) -> str:
+    del size, mtime, version
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -258,10 +289,18 @@ def asset_ready(root: Path, spec: dict) -> bool:
         if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file():
             return False
         stat = path.stat()
-        return (
-            stat.st_size == spec["size"]
-            and _file_hash(str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) == spec["sha256"]
-        )
+        if stat.st_size != spec["size"]:
+            return False
+        assets = _VERIFIED_ASSETS.get()
+        version = stat.st_ctime_ns
+        if assets is not None:
+            current = asset_identity(path)
+            if current is not None and assets.get(current[0]) == (current, spec["sha256"]):
+                return True
+            # Windows ctime is creation time. Key the LRU by ChangeTime too,
+            # or force a fresh hash when the identity is unavailable.
+            version = current if current is not None else object()
+        return _file_hash(str(path), stat.st_size, stat.st_mtime_ns, version) == spec["sha256"]
     except (OSError, KeyError, ValueError):
         return False
 

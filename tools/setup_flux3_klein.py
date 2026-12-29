@@ -90,10 +90,12 @@ def download_asset(root: Path, spec: dict) -> Path:
     try:
         if not source.is_file() or source.stat().st_size != spec["size"]:
             raise Flux3SetupError("取得ファイルのサイズが固定版と一致しません。")
+        before = core.asset_identity(source)
         with source.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if digest != spec["sha256"]:
             raise Flux3SetupError("取得ファイルのSHA-256が固定版と一致しません。")
+        after = core.asset_identity(source)
         target.parent.mkdir(parents=True, exist_ok=True)
         # Hub local_dir resumes downloads in its own incomplete file. Publish
         # only after independent verification, without duplicating large weights.
@@ -103,6 +105,16 @@ def download_asset(root: Path, spec: dict) -> Path:
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
+        published = core.asset_identity(target)
+        # Renaming can change ctime and ChangeTime. Require the same mtime, size, inode and device.
+        if (
+            before is not None
+            and before == after
+            and published is not None
+            and published[1:3] == before[1:3]
+            and published[4:6] == before[4:6]
+        ):
+            core.remember_verified_asset(published, digest)
         return target
     except OSError:
         raise Flux3SetupError(
@@ -337,7 +349,7 @@ def run(
             "comfy_revision": core.COMFY_REVISION,
             "model_bytes": 0 if runtime_only else sum(x["size"] for x in plan),
         }
-    with setup_lock(root):
+    with setup_lock(root), core.verified_assets():
         if not runtime_only:
             for spec in plan:
                 report(f"{spec['path']} を取得・検証しています。")
