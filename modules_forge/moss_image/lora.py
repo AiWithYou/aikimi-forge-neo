@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
+from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 
 from modules_forge import local_assets
 
 from .core import MossImageError, safe_model_root
+
+# MOSS only reuses digests verified in this process.
+_HASH_CACHE = OrderedDict()
+_HASH_LOCK = threading.Lock()
+_MAX_HASH_CACHE = 64
 
 _SUFFIXES = (
     (".lora_A.weight", "down", "ab"),
@@ -123,11 +130,25 @@ def inspect(root, name):
     path = resolve(root, name)
     try:
         before = local_assets.file_version(path)
-        with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        cache_key = (str(path), before) if before[2] is not None else None
+        digest = None
+        if cache_key is not None:
+            with _HASH_LOCK:
+                digest = _HASH_CACHE.get(cache_key)
+                if digest is not None:
+                    _HASH_CACHE.move_to_end(cache_key)
+        cache_miss = digest is None
+        if cache_miss:
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
         info = header_info(path)
         if before != local_assets.file_version(path) or resolve(root, name) != path:
             raise MossImageError("確認中にLoRAが変更されました。再実行してください。")
+        if cache_miss and cache_key is not None:
+            with _HASH_LOCK:
+                _HASH_CACHE[cache_key] = digest
+                if len(_HASH_CACHE) > _MAX_HASH_CACHE:
+                    _HASH_CACHE.popitem(last=False)
     except OSError as error:
         raise MossImageError("LoRAを確認できません。一覧を更新して再実行してください。") from error
     return {"name": name, "sha256": digest, "size": before[0], "mtime_ns": before[1], **info}

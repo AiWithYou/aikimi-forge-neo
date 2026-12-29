@@ -1,11 +1,13 @@
 """Managed LoRA identities and exact Comfy patches never rewrite base weights."""
 
+import hashlib
 import importlib
 import json
 import math
 import os
 import tempfile
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -55,8 +57,15 @@ def mapper():
 
 
 class LoraTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(self.lora()._HASH_CACHE, clear=True))
+
     def lora(self):
         return importlib.import_module("modules_forge.moss_image.lora")
+
+    def managed_adapter(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        return root, adapter(root / "loras/style.safetensors")
 
     def test_generation_avoids_duplicate_hashing_and_still_detects_changed_lora(self):
         from PIL import Image
@@ -103,6 +112,8 @@ class LoraTests(unittest.TestCase):
                     patch.object(core, "asset_paths", return_value={"dit": root, "text_encoder": root, "vae": root}),
                     patch("safetensors.torch.load_file", side_effect=read),
                     patch.object(self.lora(), "inspect", wraps=self.lora().inspect) as inspect,
+                    patch.object(self.lora(), "header_info", wraps=self.lora().header_info) as header,
+                    patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
                 ):
                     if changed_at:
                         with self.assertRaisesRegex(ValueError, "LoRAが変更"):
@@ -110,8 +121,83 @@ class LoraTests(unittest.TestCase):
                     else:
                         runtime.generate(request, lambda *a: None, lambda: None)
                         self.assertEqual(inspect.call_count, 3)
+                        self.assertEqual(header.call_count, 3)
+                        digest.assert_called_once()
                         self.assertEqual(runtime.last_metadata["lora_applied_targets"], 1)
                         self.assertEqual(runtime.sample.call_args.args[0].calls[0][1], 0.75)
+
+    def test_bind_hashes_once_per_process_across_generations(self):
+        lora = self.lora()
+        root, path = self.managed_adapter()
+        worker_cache = OrderedDict()
+        for warm in (False, True):
+            with self.subTest(warm=warm), patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+                request = {"loras": [{"name": path.name, "strength": 1.0}]}
+                parent = lora.bind(root, request)
+                self.assertEqual(digest.call_count, 0 if warm else 1)
+                with patch.object(lora, "_HASH_CACHE", worker_cache):
+                    for _ in range(5):
+                        self.assertEqual(lora.bind(root, request), parent)
+                self.assertEqual(digest.call_count, 0 if warm else 2)
+
+    def test_unreliable_change_time_bypasses_hash_cache(self):
+        lora = self.lora()
+        root, path = self.managed_adapter()
+        size, mtime, _, inode = lora.local_assets.file_version(path)
+        with (
+            patch.object(lora.local_assets, "file_version", return_value=(size, mtime, None, inode)),
+            patch.object(lora, "_HASH_CACHE") as cache,
+            patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
+        ):
+            first = lora.inspect(root, path.name)
+            self.assertEqual(lora.inspect(root, path.name), first)
+            self.assertEqual(digest.call_count, 2)
+            self.assertEqual(cache.mock_calls, [])
+
+    def test_change_during_hash_does_not_populate_cache(self):
+        lora = self.lora()
+        root, path = self.managed_adapter()
+        file_digest = hashlib.file_digest
+
+        def change_during_hash(stream, algorithm):
+            digest = file_digest(stream, algorithm)
+            with path.open("ab") as writer:
+                writer.write(b"\0")
+            return digest
+
+        with patch.object(hashlib, "file_digest", side_effect=change_during_hash):
+            with self.assertRaisesRegex(lora.MossImageError, "確認中にLoRAが変更"):
+                lora.inspect(root, path.name)
+        self.assertFalse(lora._HASH_CACHE)
+
+    def test_cached_hash_still_checks_version_and_resolved_path(self):
+        lora = self.lora()
+        root, path = self.managed_adapter()
+        lora.inspect(root, path.name)
+        version = lora.local_assets.file_version(path)
+        changed = (*version[:3], version[3] + 1)
+        with patch.object(lora.local_assets, "file_version", side_effect=(version, changed)):
+            with self.assertRaisesRegex(lora.MossImageError, "確認中にLoRAが変更"):
+                lora.inspect(root, path.name)
+        with patch.object(lora, "resolve", side_effect=(path, path.with_name("other.safetensors"))):
+            with self.assertRaisesRegex(lora.MossImageError, "確認中にLoRAが変更"):
+                lora.inspect(root, path.name)
+
+    def test_hash_cache_evicts_least_recently_used_after_64_entries(self):
+        lora = self.lora()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            names = [adapter(root / f"loras/{i}.safetensors").name for i in range(65)]
+            for name in names[:64]:
+                lora.inspect(root, name)
+            lora.inspect(root, names[0])
+            lora.inspect(root, names[64])
+            self.assertEqual(len(lora._HASH_CACHE), 64)
+            with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+                lora.inspect(root, names[0])
+                digest.assert_not_called()
+                lora.inspect(root, names[1])
+                digest.assert_called_once()
 
     def test_inventory_nested_names_and_path_free_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -149,19 +235,24 @@ class LoraTests(unittest.TestCase):
                 self.lora().resolve(root, "link.safetensors")
 
     def test_bind_detects_same_size_same_timestamp_replacement(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            path = adapter(root / "loras/style.safetensors")
-            request = {"precision": "int8", "steps": 23, "cfg": 4.5, "loras": [{"name": path.name, "strength": 0.75}]}
-            self.lora().bind(root, request)
-            before = dict(request["lora_identities"][0])
-            stamp = path.stat().st_mtime_ns
-            adapter(path, value=2.0)
-            os.utime(path, ns=(stamp, stamp))
-            with self.assertRaisesRegex(ValueError, "変更"):
-                self.lora().bind(root, request)
-            self.assertEqual((request["precision"], request["steps"], request["cfg"]), ("int8", 23, 4.5))
-            self.assertNotEqual(before["sha256"], self.lora().inspect(root, path.name)["sha256"])
+        lora = self.lora()
+        for change in ("overwrite", "replace"):
+            with self.subTest(change=change):
+                root, path = self.managed_adapter()
+                request = {"precision": "int8", "steps": 23, "cfg": 4.5}
+                request["loras"] = [{"name": path.name, "strength": 0.75}]
+                before = lora.bind(root, request)[0]
+                updated = adapter(root / "loras/updated.safetensors", value=2.0)
+                if change == "replace":
+                    updated.replace(path)
+                else:
+                    path.write_bytes(updated.read_bytes())
+                os.utime(path, ns=(before["mtime_ns"], before["mtime_ns"]))
+                self.assertEqual(lora.local_assets.file_version(path)[:2], (before["size"], before["mtime_ns"]))
+                with self.assertRaisesRegex(lora.MossImageError, "LoRAが変更"):
+                    lora.bind(root, request)
+                self.assertEqual((request["precision"], request["steps"], request["cfg"]), ("int8", 23, 4.5))
+                self.assertNotEqual(before["sha256"], lora.inspect(root, path.name)["sha256"])
 
     def test_disappearing_adapter_is_an_operational_error(self):
         with tempfile.TemporaryDirectory() as temporary:
