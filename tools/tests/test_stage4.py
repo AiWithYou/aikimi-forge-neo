@@ -105,6 +105,163 @@ class WorkspaceRegressionTests(unittest.TestCase):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.touch()
 
+    def _gallery_with_favorites(self, identifiers):
+        from modules_forge.aikimi_gallery import Gallery
+        from modules_forge.workspace_store import write_json
+
+        gallery = Gallery(self.root)
+        write_json(gallery.favorites_path, identifiers)
+        return gallery
+
+    def test_gallery_empty_favorites_skip_all_output_directories(self):
+        from modules_forge import aikimi_gallery
+
+        self._create_gallery_files(f"outputs/{i}.wav" for i in range(101))
+        gallery = aikimi_gallery.Gallery(self.root)
+        with (
+            patch.object(aikimi_gallery.os, "scandir", wraps=aikimi_gallery.os.scandir) as scan,
+            patch.object(aikimi_gallery, "managed_path", wraps=aikimi_gallery.managed_path) as validate,
+        ):
+            result = gallery.list_items(favorites=True)
+        self.assertEqual(result, {"items": [], "total": 0, "truncated": False})
+        scan.assert_not_called()
+        validate.assert_called_once_with(self.root, gallery.favorites_path.relative_to(self.root).as_posix())
+
+    def test_gallery_favorites_ignore_unrelated_jobs_and_siblings(self):
+        from modules_forge import aikimi_gallery
+
+        self._create_gallery_files(f"outputs/moss-image/job-{i}/output.png" for i in range(501))
+        self._create_gallery_files(f"output/album/{i}.wav" for i in range(101))
+        key = "output/album/selected.wav"
+        self._create_gallery_files([key])
+        (self.root / key).with_suffix(".json").write_text('{"prompt":"ocean"}')
+        gallery = self._gallery_with_favorites([key])
+        with (
+            patch.object(aikimi_gallery, "MAX_SCAN_ENTRIES", 1),
+            patch.object(aikimi_gallery.os, "scandir", wraps=aikimi_gallery.os.scandir) as scan,
+        ):
+            result = gallery.list_items(favorites=True, query="ocean")
+        self.assertEqual([item["id"] for item in result["items"]], [key])
+        self.assertEqual(result["total"], 1)
+        self.assertFalse(result["truncated"])
+        scan.assert_not_called()
+
+    def test_gallery_favorites_match_filtered_full_listing(self):
+        favorites = [
+            "output/moss-image/job/output.png",
+            "outputs/album/sea.wav",
+            "outputs/album/wind.wav",
+            "outputs/album/Strasse.wav",
+            "outputs/album/Straße.mp3",
+            "outputs/minimax_h3/p_h3_images/job/image.png",
+            "outputs/minimax_h3/imported_clip.mp4",
+            "outputs/yue2/audio.flac",
+        ]
+        self._create_gallery_files([*favorites, "outputs/album/other.wav"])
+        (self.root / "outputs/album/project.json").write_text('{"prompt":"Ocean"}')
+        (self.root / "outputs/album/wind.json").write_text('{"prompt":"breeze"}')
+        (self.root / "outputs/album/Straße.json").write_text('{"prompt":"harbor"}')
+        gallery = self._gallery_with_favorites(favorites)
+        for filters in (
+            {},
+            {"query": "OCEAN"},
+            {"query": "wind.wav breeze"},
+            {"query": "harbor"},
+            {"studio": "forge"},
+            {"studio": "minimax_h3_image", "media": "image"},
+            {"studio": "minimax_h3", "media": "video"},
+            {"media": "audio", "order": "oldest"},
+            {"order": "oldest", "offset": 2, "limit": 2},
+            {"order": "newest", "offset": 1, "limit": 3},
+        ):
+            with self.subTest(filters=filters):
+                offset, limit = filters.get("offset", 0), filters.get("limit", 40)
+                full = gallery.list_items(**{k: v for k, v in filters.items() if k not in {"offset", "limit"}})
+                items = [item for item in full["items"] if item["favorite"]]
+                self.assertTrue(items)
+                expected = {"items": items[offset : offset + limit], "total": len(items), "truncated": False}
+                self.assertEqual(gallery.list_items(favorites=True, **filters), expected)
+
+    def test_gallery_favorites_skip_links_missing_files_and_case_aliases(self):
+        from tools.tests.test_stage3 import WorkspaceTests
+
+        good = "outputs/Album/Song.wav"
+        deleted = "outputs/Album/deleted.wav"
+        self._create_gallery_files([good, deleted, "private/track.wav"])
+        WorkspaceTests._link_directory(self.root / "private", self.root / "outputs/linked")
+        (self.root / "outputs/Album/directory.wav").mkdir()
+        gallery = self._gallery_with_favorites(
+            [
+                good,
+                deleted,
+                "outputs/Album/directory.wav",
+                "outputs/linked/track.wav",
+                "outputs/album/Song.wav",
+                "outputs/Album/song.wav",
+            ]
+        )
+        (self.root / deleted).unlink()
+        result = gallery.list_items(favorites=True)
+        self.assertEqual(result["total"], 1)
+        self.assertEqual([item["id"] for item in result["items"]], [good])
+
+    def test_gallery_favorites_filter_before_validation_and_scan_budget(self):
+        from modules_forge import aikimi_gallery
+
+        excluded = ["output/album/a.wav", "output/moss-image/job/output.png"]
+        images = ["outputs/a.png", "outputs/album/b.png", "outputs/z.png"]
+        self._create_gallery_files(excluded + images)
+        gallery = self._gallery_with_favorites(excluded + images[::-1])
+        with (
+            patch.object(aikimi_gallery, "MAX_SCAN_ENTRIES", 2),
+            patch.object(aikimi_gallery, "managed_path", wraps=aikimi_gallery.managed_path) as validate,
+        ):
+            result = gallery.list_items(favorites=True, studio="forge", media="image")
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["total"], 2)
+        self.assertCountEqual([item["id"] for item in result["items"]], images[:2])
+        self.assertCountEqual(
+            [call.args[1] for call in validate.call_args_list],
+            [gallery.favorites_path.relative_to(self.root).as_posix(), "outputs", "outputs/album", *images[:2]],
+        )
+
+    def test_gallery_favorites_probe_shared_sidecars_once_per_parent(self):
+        from modules_forge import aikimi_gallery
+        from modules_forge.workspace_store import write_json
+
+        keys = [f"outputs/{album}/{i}.wav" for album in ("east", "west") for i in range(3)]
+        self._create_gallery_files(keys)
+        gallery = self._gallery_with_favorites(keys)
+        for album in ("east", "west"):
+            write_json(self.root / "outputs" / album / "project.json", {"prompt": album})
+        with patch.object(Path, "is_file", autospec=True, side_effect=Path.is_file) as probe:
+            result = gallery.list_items(favorites=True, query="east")
+        self.assertEqual(result["total"], 3)
+        checked = [call.args[0] for call in probe.call_args_list if call.kwargs.get("follow_symlinks") is False]
+        for album in ("east", "west"):
+            for name in aikimi_gallery._SHARED_SIDECARS:
+                self.assertEqual(checked.count(self.root / "outputs" / album / name), 1)
+
+    def test_gallery_favorites_revalidate_media_and_metadata_after_search(self):
+        keys = ["outputs/first.wav", "outputs/second.wav"]
+        self._create_gallery_files(keys)
+        gallery = self._gallery_with_favorites(keys)
+        project = self.root / "outputs/project.json"
+        project.write_text('{"prompt":"old"}')
+        scan = gallery._scan_favorites
+
+        def replace_after_scan(*args):
+            yield from scan(*args)
+            (self.root / keys[0]).unlink()
+            project.write_text('{"prompt":"updated"}')
+
+        with patch.object(gallery, "_scan_favorites", replace_after_scan):
+            result = gallery.list_items(favorites=True, query="old")
+        self.assertEqual(result["total"], 2)
+        (item,) = result["items"]
+        self.assertEqual(item["id"], keys[1])
+        self.assertEqual(item["metadata"]["prompt"], "updated")
+
     def test_gallery_scan_budget_is_scoped_to_the_selected_studio(self):
         from modules_forge import aikimi_gallery
 
