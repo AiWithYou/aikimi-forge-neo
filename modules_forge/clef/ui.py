@@ -322,13 +322,22 @@ def table_view(run, order="入力順", review=None, visibility="すべて", rule
     return {"headers": headers, "data": rows, "metadata": {"display_value": displays}}
 
 
-def selected_token(run, row):
+def selected_token(run, row, valid_ids=None):
     if not row or not run:
         raise ClefError("表示中の項目を選択してください。")
     identifier, separator, item_id = str(row[0]).partition(":")
-    if not separator or identifier != run["id"] or not any(item["id"] == item_id for item in run["items"]):
+    if (
+        not separator
+        or identifier != run["id"]
+        or item_id not in (valid_ids if valid_ids is not None else (item["id"] for item in run["items"]))
+    ):
         raise ClefError("表示が更新されています。現在の一覧から選び直してください。")
     return [identifier, item_id]
+
+
+def table_item_ids(run, table):
+    valid_ids = {item["id"] for item in run["items"]}
+    return [selected_token(run, row, valid_ids)[1] for row in table["data"]]
 
 
 def gallery_token(run, path):

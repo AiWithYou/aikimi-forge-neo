@@ -33,6 +33,57 @@ def test_filtered_table_carries_the_original_run_and_item_id():
         selected_token(new_run, view["data"][0])
 
 
+def test_table_ids_preserve_order_duplicates_and_filtered_selection():
+    from modules_forge.clef.ui import table_item_ids, visible_selection
+
+    data = run()
+    assert table_item_ids(data, table_view(data)) == ["0", "1"]
+    assert table_item_ids(data, table_view(data, "曖昧な順")) == ["1", "0"]
+    data["items"].reverse()
+    view = table_view(data)
+    view["data"].append(view["data"][0])
+    ids = table_item_ids(data, view)
+    assert ids == ["1", "0", "1"]
+    assert visible_selection(data, ["run-1", "0"], ids)["id"] == "0"
+    filtered = table_view(data, review={"decisions": {"1": "hold"}}, visibility="保留")
+    ids = table_item_ids(data, filtered)
+    assert ids == ["1"]
+    assert visible_selection(data, ["run-1", "0"], ids)["id"] == "1"
+
+
+@pytest.mark.parametrize("token", ["other:0", "run-1:1", "run-1", "run-1:2"])
+def test_table_ids_reject_foreign_deleted_malformed_and_non_string_ids(token):
+    from modules_forge.clef.ui import table_item_ids
+
+    data = run()
+    data["items"].pop()
+    data["items"].append({"id": 2})
+    with pytest.raises(ClefError, match="表示"):
+        table_item_ids(data, {"data": [[token]]})
+
+
+def test_table_ids_scan_items_once_across_pages():
+    from modules_forge.clef.ui import table_item_ids, visible_selection
+
+    class Items(list):
+        visits = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                self.visits += 1
+                yield item
+
+    data = run()
+    data["items"] = Items(dict(data["items"][0], id=str(i)) for i in range(50))
+    view = table_view(data)
+    data["items"].visits = 0
+    ids = table_item_ids(data, view)
+    assert data["items"].visits == len(data["items"])
+    assert ids == list(map(str, range(50)))
+    assert visible_selection(data, ["run-1", "15"], ids[12:24])["id"] == "15"
+    assert visible_selection(data, ["run-1", "15"], ids[24:36])["id"] == "24"
+
+
 def test_quick_conditions_become_individual_fixed_questions():
     schema = build_conditions("青い服を着ている。\n\n背景に文字がある。")
     assert len(schema) == 2 and all(question["type"] == "noul" for question in schema.values())
