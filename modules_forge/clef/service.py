@@ -17,7 +17,6 @@ from pathlib import Path
 
 from PIL import Image
 
-from .bundle import bundle_manifest
 from .core import (
     OUTPUTS,
     PREPROCESSING_VERSION,
@@ -34,7 +33,7 @@ from .core import (
     sha256,
     validate_request,
 )
-from .local_source import checkpoint_identity, checkpoint_manifest
+from .local_source import checkpoint_identity, checkpoint_manifest, manifest_scope
 
 
 def snapshot_inputs(paths, directory):
@@ -175,10 +174,7 @@ class Studio:
         atexit.register(self.shutdown)
 
     def _installed(self, profile, checkpoint=""):
-        if checkpoint:
-            checkpoint_manifest(self.runtime, profile, checkpoint)
-        else:
-            bundle_manifest(self.runtime, profile)
+        checkpoint_manifest(self.runtime, profile, checkpoint)
         python = self.runtime / "worker-env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         if not python.is_file():
             raise ClefError("Clefの専用Python環境がありません。aikimi-clef-setup.batを実行してください。")
@@ -202,8 +198,11 @@ class Studio:
         if not paths and (request["state"] == "" or request["state"] is None):
             raise ClefError("画像または補足入力を指定してください。")
         checkpoint = request.get("checkpoint", "")
-        python = self._installed(request["profile"], checkpoint) if checkpoint else self._installed(request["profile"])
-        selected = checkpoint_identity(self.runtime, request["profile"], checkpoint)
+        with manifest_scope():
+            python = (
+                self._installed(request["profile"], checkpoint) if checkpoint else self._installed(request["profile"])
+            )
+            selected = checkpoint_identity(self.runtime, request["profile"], checkpoint)
         request["model_identity"] = selected
         self._dependencies()
         with self.guard:
@@ -309,35 +308,40 @@ class Studio:
                 raise ClefError("この記録は実行中です。停止を確認してから再開してください。")
             request = validate_request(result["request"])
             checkpoint = request.get("checkpoint", "")
-            selected = checkpoint_identity(self.runtime, request["profile"], checkpoint)
-            if request.get("model_identity") != selected:
-                raise ClefError("保存したチェックポイントが変更されています。再開せず新しい判定を開始してください。")
-            for item in result["items"]:
-                if not item["path"]:
-                    continue
-                path = Path(item["path"]).resolve()
-                if not path.is_relative_to((directory / "inputs").resolve()) or not path.is_file():
-                    raise ClefError("再開に必要な保存入力がありません。")
-                digest = (
-                    canonical_hash(json.loads(path.read_text(encoding="utf-8"))["state"])
-                    if item.get("kind") == "record"
-                    else sha256(path)
+            with manifest_scope():
+                selected = checkpoint_identity(self.runtime, request["profile"], checkpoint)
+                if request.get("model_identity") != selected:
+                    raise ClefError(
+                        "保存したチェックポイントが変更されています。再開せず新しい判定を開始してください。"
+                    )
+                for item in result["items"]:
+                    if not item["path"]:
+                        continue
+                    path = Path(item["path"]).resolve()
+                    if not path.is_relative_to((directory / "inputs").resolve()) or not path.is_file():
+                        raise ClefError("再開に必要な保存入力がありません。")
+                    digest = (
+                        canonical_hash(json.loads(path.read_text(encoding="utf-8"))["state"])
+                        if item.get("kind") == "record"
+                        else sha256(path)
+                    )
+                    if digest != item["sha256"]:
+                        raise ClefError("保存入力が変更されています。再開できません。")
+                if fingerprint(request, result["items"]) != result["fingerprint"]:
+                    raise ClefError("保存した実行条件が変更されています。再開できません。")
+                targets = {"pending", "cancelled", "failed"} | ({"error"} if retry_errors else set())
+                if not any(item["status"] in targets for item in result["items"]):
+                    raise ClefError("未完了の項目がありません。必要ならエラーの再試行を選択してください。")
+                for item in result["items"]:
+                    if item["status"] in targets:
+                        item["status"] = "pending"
+                        item.pop("error", None)
+                result["status"] = "running"
+                python = (
+                    self._installed(request["profile"], checkpoint)
+                    if checkpoint
+                    else self._installed(request["profile"])
                 )
-                if digest != item["sha256"]:
-                    raise ClefError("保存入力が変更されています。再開できません。")
-            if fingerprint(request, result["items"]) != result["fingerprint"]:
-                raise ClefError("保存した実行条件が変更されています。再開できません。")
-            targets = {"pending", "cancelled", "failed"} | ({"error"} if retry_errors else set())
-            if not any(item["status"] in targets for item in result["items"]):
-                raise ClefError("未完了の項目がありません。必要ならエラーの再試行を選択してください。")
-            for item in result["items"]:
-                if item["status"] in targets:
-                    item["status"] = "pending"
-                    item.pop("error", None)
-            result["status"] = "running"
-            python = (
-                self._installed(request["profile"], checkpoint) if checkpoint else self._installed(request["profile"])
-            )
             self._dependencies()
             return self._launch(result, directory, python, owner)
 

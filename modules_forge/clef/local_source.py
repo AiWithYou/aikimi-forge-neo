@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from copy import deepcopy
 from pathlib import Path
 
 from modules_forge import local_assets
@@ -22,29 +23,60 @@ OFFICIAL_LABELS = {
 }
 DEFAULT_CHECKPOINT = "official:flash-int8"
 _COMPATIBILITY: ContextVar[dict[tuple[str, str], list[str]] | None] = ContextVar("clef_compatibility", default=None)
+_MANIFEST: ContextVar[dict | None] = ContextVar("clef_manifest", default=None)
+
+
+@contextmanager
+def manifest_scope():
+    """Share successful manifest checks only during one job's start or resume."""
+    cache = _MANIFEST.get()
+    token = _MANIFEST.set(cache if cache is not None else {})
+    try:
+        yield
+    finally:
+        _MANIFEST.reset(token)
 
 
 def checkpoint_manifest(root, profile, checkpoint="", *, verify_hashes=False, verify_code=True):
-    settings = PROFILES[profile]
-    checkpoint = str(checkpoint or "official:" + profile).strip()
-    if checkpoint.startswith("official:"):
-        selected = checkpoint.removeprefix("official:")
-        if selected not in PROFILES:
-            raise ClefError("チェックポイントを選んでください。")
-        selected_settings = PROFILES[selected]
-        if any(settings[key] != selected_settings[key] for key in ("model", "precision")):
-            raise ClefError("選択したチェックポイントと実行設定の版・精度が一致しません。")
-        directory = bundle_directory(root, selected)
-        if directory is None:
-            directory = Path(root) / "source" / selected_settings["model"]
-    else:
+    normalized = str(checkpoint or "official:" + profile).strip()
+    local = None
+    if not normalized.startswith("official:"):
         try:
-            directory = local_assets.local_path(checkpoint, directory=True)
+            local = local_assets.local_path(normalized, directory=True)
         except ValueError as exc:
             raise ClefError(str(exc)) from exc
+
+    cache = _MANIFEST.get()
+    if cache is not None:
+        resolved = str(local) if local is not None else normalized
+        key = (str(Path(root).resolve()), profile, resolved, bool(verify_hashes), bool(verify_code))
+        if key in cache:
+            directory, manifest = cache[key]
+            return directory, deepcopy(manifest)
+
+    if local is not None:
         from .custom_source import custom_manifest
 
-        return custom_manifest(directory, profile)
+        directory, manifest = custom_manifest(local, profile)
+    else:
+        directory, manifest = _official_manifest(
+            root, profile, normalized.removeprefix("official:"), verify_hashes=verify_hashes, verify_code=verify_code
+        )
+    if cache is not None:
+        cache[key] = directory, deepcopy(manifest)
+    return directory, manifest
+
+
+def _official_manifest(root, profile, selected, *, verify_hashes, verify_code):
+    settings = PROFILES[profile]
+    if selected not in PROFILES:
+        raise ClefError("チェックポイントを選んでください。")
+    selected_settings = PROFILES[selected]
+    if any(settings[key] != selected_settings[key] for key in ("model", "precision")):
+        raise ClefError("選択したチェックポイントと実行設定の版・精度が一致しません。")
+    directory = bundle_directory(root, selected)
+    if directory is None:
+        directory = Path(root) / "source" / selected_settings["model"]
     reader = read_source if settings["precision"] == "bf16" else read_bundle
     argument = settings["model"] if settings["precision"] == "bf16" else profile
     try:

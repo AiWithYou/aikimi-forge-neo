@@ -73,6 +73,31 @@ def test_corrupt_images_are_refused_before_start(tmp_path):
         snapshot_inputs([str(corrupt)], tmp_path / "run")
 
 
+def test_job_manifest_scope_ends_before_dependencies_snapshots_and_launch(tmp_path, monkeypatch):
+    from modules_forge.clef import local_source, service
+
+    def outside_scope():
+        assert local_source._MANIFEST.get() is None
+
+    def snapshot(paths, directory):
+        outside_scope()
+        return snapshot_inputs(paths, directory)
+
+    def launch(result, directory, python, owner):
+        outside_scope()
+        atomic_json(directory / "result.json", {**result, "status": "cancelled"})
+        return result["id"]
+
+    root = tmp_path.resolve()
+    studio = Studio(root, root / "outputs")
+    studio._installed = lambda _: "python"
+    studio._dependencies = outside_scope
+    studio._launch = launch
+    monkeypatch.setattr(service, "snapshot_inputs", snapshot)
+    identifier = studio.start(request(), [], "owner")
+    assert studio.resume(identifier, "owner") == identifier
+
+
 def test_batch_stop_keeps_first_result_and_marks_remaining(tmp_path, journal_writers):
     tmp_path = tmp_path.resolve()
     items = snapshot_inputs([image(tmp_path, "one.png"), image(tmp_path, "two.png")], tmp_path / "run")
