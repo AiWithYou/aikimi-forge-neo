@@ -6,7 +6,6 @@ from base64 import b64decode
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Optional, Union
 
 import gradio as gr
 from fastapi.exceptions import HTTPException
@@ -19,7 +18,10 @@ from modules.infotext_utils import image_from_url_text
 extra_pages = []
 allowed_dirs = set()
 default_allowed_preview_extensions = {"png", "jpg", "jpeg", "webp", "jxl", "avif", "heif", "gif", "mp4", "webm"}
-allowed_preview_extensions = lambda: default_allowed_preview_extensions
+
+
+def allowed_preview_extensions():
+    return default_allowed_preview_extensions
 
 
 @dataclass
@@ -29,7 +31,7 @@ class ExtraNetworksItem:
     item: dict
 
 
-def get_tree(paths: Union[str, list[str]], items: dict[str, ExtraNetworksItem]) -> dict:
+def get_tree(paths: str | list[str], items: dict[str, ExtraNetworksItem]) -> dict:
     """Recursively builds a directory tree.
 
     Args:
@@ -238,8 +240,8 @@ class ExtraNetworksPage:
         self,
         tabname: str,
         item: dict,
-        template: Optional[str] = None,
-    ) -> Union[str, dict]:
+        template: str | None = None,
+    ) -> str | dict:
         """Generates HTML for a single ExtraNetworks Item.
 
         Args:
@@ -363,8 +365,8 @@ class ExtraNetworksPage:
         self,
         tabname: str,
         dir_path: str,
-        content: Optional[str] = None,
-    ) -> Optional[str]:
+        content: str | None = None,
+    ) -> str | None:
         """Generates HTML for a directory item in the tree.
 
         The generated HTML is of the format:
@@ -478,7 +480,7 @@ class ExtraNetworksPage:
         if not tree:
             return res
 
-        def _build_tree(data: Optional[dict[str, ExtraNetworksItem]] = None) -> Optional[str]:
+        def _build_tree(data: dict[str, ExtraNetworksItem] | None = None) -> str | None:
             """Recursively builds HTML for a tree.
 
             Args:
@@ -692,7 +694,7 @@ class ExtraNetworksPage:
                 continue
 
             try:
-                with open(file, "r", encoding="utf-8", errors="replace") as f:
+                with open(file, encoding="utf-8", errors="replace") as f:
                     return f.read()
             except OSError:
                 pass
@@ -814,7 +816,7 @@ def setup_ui(ui, gallery):
         # this function is here for backwards compatibility and likely will be removed soon
 
         if len(images) == 0:
-            print("There is no image in gallery to save as a preview.")
+            print("There is no image in gallery to save as a preview.")  # noqa: T201 - console diagnostic
             return [page.create_html(ui.tabname) for page in ui.stored_extra_pages]
 
         index = int(index)
