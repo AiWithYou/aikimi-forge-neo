@@ -4,6 +4,7 @@ import ast
 import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -61,6 +62,7 @@ class ExtraNetworksPageTests(unittest.TestCase):
             extra_networks_card_order="Ascending",
             extra_networks_card_order_field="Path",
             extra_networks_dir_button_function=False,
+            extra_networks_show_hidden_directories=True,
             extra_networks_hidden_models="Always",
             extra_networks_card_height=0,
             extra_networks_card_width=0,
@@ -68,13 +70,15 @@ class ExtraNetworksPageTests(unittest.TestCase):
             extra_networks_card_show_desc=True,
             extra_networks_card_description_is_html=False,
         )
+        util = load_definitions(
+            ROOT / "modules/util.py", {"MassFileLister", "MassFileListerCachedDir", "natural_sort_key"}, os=os, re=re
+        )
         shared = SimpleNamespace(
             opts=self.opts,
             cmd_opts=SimpleNamespace(ckpt_dirs=[]),
-            natural_sort_key=str.lower,
+            natural_sort_key=util.natural_sort_key,
             html=lambda name: (ROOT / "html" / name).read_text(encoding="utf-8"),
         )
-        util = load_definitions(ROOT / "modules/util.py", {"MassFileLister", "MassFileListerCachedDir"}, os=os)
         extra_networks = load_definitions(ROOT / "modules/extra_networks.py", {"get_user_metadata"}, os=os, json=json)
         self.module = load_extra_networks(
             [], shared=shared, util=util, extra_networks=extra_networks, allowed_preview_extensions=lambda: ("png",)
@@ -194,7 +198,7 @@ class ExtraNetworksPageTests(unittest.TestCase):
                     (page, ("list_items", "allowed_directories_for_previews")),
                     (page, ("create_tree_view_html", "create_dirs_view_html")),
                     (os, ("walk", "scandir", "listdir")),
-                    (os.path, ("isdir",)),
+                    (os.path, ("isdir", "relpath")),
                 ):
                     for name in names:
                         probes[name] = stack.enter_context(patch.object(owner, name, wraps=getattr(owner, name)))
@@ -207,6 +211,149 @@ class ExtraNetworksPageTests(unittest.TestCase):
                 self.assertRegex(pane, rf"id='{prefix}_{style.lower()}'[^>]*>\s*</div>")
                 if style == "Tree":
                     self.assertIn("resize-handle-row", pane)
+
+    def assert_dir_buttons(self, *paths):
+        """Only empty folders omit the trailing separator, even when hidden entries are filtered out."""
+        expected = "".join(
+            f"\n        <button class='lg secondary gradio-button custom-button{' search-all' if not path else ''}' "
+            """onclick='extraNetworksSearchButton("txt2img", "lora", event)'>\n"""
+            f"        {html.escape(path.replace('/', os.sep) or 'all')}\n        </button>\n        "
+            for path in ("", *paths)
+        )
+        with (
+            patch.object(os, "walk", wraps=os.walk) as walk,
+            patch.object(os, "listdir", wraps=os.listdir) as listdir,
+            patch.object(os.path, "isdir", wraps=os.path.isdir) as isdir,
+        ):
+            actual = self.page.create_dirs_view_html("txt2img")
+        self.assertEqual(actual, expected)
+        walk.assert_called_once_with(str(self.root), followlinks=True)
+        listdir.assert_not_called()
+        isdir.assert_not_called()
+
+    def test_dirs_use_one_walk_for_all_button_and_hidden_directory_settings(self):
+        (self.root / ".hidden" / "child").mkdir(parents=True)
+        (self.root / "empty & more").mkdir()
+        (self.root / "group10" / ".sub").mkdir(parents=True)
+        (self.root / "group2").mkdir()
+        (self.root / "group2" / ".note").touch()
+        for prefix in ("", "/"):
+            for hidden in (False, True):
+                with self.subTest(prefix=prefix, hidden=hidden):
+                    self.opts.extra_networks_dir_button_function = bool(prefix)
+                    self.opts.extra_networks_show_hidden_directories = hidden
+                    paths = ["empty & more", "group2/", "group10/", "portraits/"]
+                    if hidden:
+                        paths = [".hidden/", *paths, ".hidden/child", "group10/.sub"]
+                    self.assert_dir_buttons(*(prefix + path for path in paths))
+
+    def test_dirs_recheck_only_children_missing_from_walk(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        partial = [(str(self.root), ["portraits", "gone", "empty"], []), (str(empty), [], [])]
+        with (
+            patch.object(os, "walk", return_value=partial),
+            patch.object(os, "listdir", wraps=os.listdir) as listdir,
+            patch.object(os.path, "isdir", wraps=os.path.isdir) as isdir,
+        ):
+            buttons = self.page.create_dirs_view_html("txt2img")
+        self.assertIn("empty", buttons)
+        self.assertIn(f"portraits{os.sep}", buttons)
+        self.assertNotIn("gone", buttons)
+        self.assertEqual(isdir.call_args_list, [call(str(self.root / name)) for name in ("gone", "portraits")])
+        listdir.assert_called_once_with(str(self.root / "portraits"))
+
+    def test_tree_only_computes_relative_paths_for_roots_and_retained_entries(self):
+        empty = Path(self.enterContext(TemporaryDirectory())).resolve()
+        portraits = self.root / "portraits"
+        ignored = self.root / "ignored"
+        ignored.mkdir()
+        (ignored / "readme.txt").touch()
+        (portraits / "sample.png").touch()
+        roots = [str(self.root), str(empty)]
+        item = self.module.ExtraNetworksItem(self.item)
+        with (
+            patch.object(os, "scandir", wraps=os.scandir) as scandir,
+            patch.object(os, "listdir", wraps=os.listdir) as listdir,
+            patch.object(os.path, "isdir", wraps=os.path.isdir) as isdir,
+            patch.object(os.path, "relpath", wraps=os.path.relpath) as relpath,
+        ):
+            tree = self.module.get_tree(roots, {self.item["filename"]: item})
+        folder = os.path.join(self.root.name, "portraits")
+        model = os.path.join(folder, "sample.safetensors")
+        self.assertEqual(tree, {self.root.name: {folder: {model: item}}, empty.name: {}})
+        self.assertCountEqual(
+            [c.args[0] for c in relpath.call_args_list], [*roots, str(portraits), self.item["filename"]]
+        )
+        self.assertEqual(isdir.call_args_list, [call(root) for root in roots])
+        listdir.assert_not_called()
+        self.assertCountEqual([c.args[0] for c in scandir.call_args_list], [*roots, str(portraits), str(ignored)])
+
+    def test_tree_keeps_file_and_missing_roots(self):
+        item = self.module.ExtraNetworksItem(self.item)
+        for path in (Path(self.item["filename"]), self.root / "missing"):
+            with self.subTest(name=path.name):
+                self.assertEqual(self.module.get_tree(str(path), {}), {path.name: {}})
+                self.assertEqual(self.module.get_tree(str(path), {str(path): item}), {path.name: item})
+        with self.assertRaises(ValueError):
+            self.module.get_tree("", {})
+
+    def test_tree_treats_failed_directory_checks_as_files(self):
+        entry = Mock(path=self.item["filename"])
+        entry.is_dir.side_effect = PermissionError
+        item = self.module.ExtraNetworksItem(self.item)
+        with patch.object(os, "scandir") as scan:
+            scan.return_value.__enter__.return_value = iter([entry])
+            tree = self.module.get_tree(str(self.root / "portraits"), {entry.path: item})
+        entry.is_dir.assert_called_once_with()
+        self.assertEqual(tree, {"portraits": {os.path.join("portraits", "sample.safetensors"): item}})
+
+    def test_tree_closes_directory_iterator_before_descending(self):
+        deep = self.root / "a" / "b" / "c" / "deep.safetensors"
+        deep.parent.mkdir(parents=True)
+        deep.touch()
+        item = self.module.ExtraNetworksItem({"filename": str(deep)})
+        real_scandir = os.scandir
+        active = 0
+        peak = 0
+
+        class TrackedScan:
+            def __init__(self, target):
+                self._scan = real_scandir(target)
+
+            def __enter__(self):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                return self._scan.__enter__()
+
+            def __exit__(self, *exc):
+                nonlocal active
+                active -= 1
+                return self._scan.__exit__(*exc)
+
+        with patch.object(os, "scandir", side_effect=TrackedScan):
+            tree = self.module.get_tree(str(self.root), {str(deep): item})
+        self.assertEqual((peak, active), (1, 0))
+        a = os.path.join(self.root.name, "a")
+        b = os.path.join(a, "b")
+        c = os.path.join(b, "c")
+        self.assertEqual(tree, {self.root.name: {a: {b: {c: {os.path.join(c, deep.name): item}}}}})
+
+    def test_dirs_and_tree_follow_directory_symlinks(self):
+        alias = self.root / "alias"
+        try:
+            alias.symlink_to(self.root / "portraits", target_is_directory=True)
+            (self.root / "broken").symlink_to(self.root / "missing")
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        (alias / "empty").mkdir()
+        self.assert_dir_buttons("alias/", "portraits/", "alias/empty", "portraits/empty")
+        model = alias / "sample.safetensors"
+        item = self.module.ExtraNetworksItem({"filename": str(model)})
+        tree = self.module.get_tree(str(self.root), {str(model): item})
+        folder = os.path.join(self.root.name, "alias")
+        self.assertEqual(tree, {self.root.name: {folder: {os.path.join(folder, model.name): item}}})
 
     def test_full_pane_keeps_navigation_with_and_without_cards(self):
         no_cards = self.module.shared.html("extra-networks-no-cards.html").format(dirs=f"<li>{self.root}</li>")
