@@ -35,7 +35,7 @@ def cache(subsection):
     return cache_obj
 
 
-def cached_data_for_file(subsection, title, filename, func, prefetched_entry=...):
+def cached_data_for_file(subsection, title, filename, func, prefetched_entry=..., pending_writes=None):
     """
     Retrieves or generates data for a specific file, using a caching mechanism.
 
@@ -45,6 +45,7 @@ def cached_data_for_file(subsection, title, filename, func, prefetched_entry=...
         filename (str): The path to the file to be checked for modifications.
         func (callable): A function that generates the data if it is not available in the cache.
         prefetched_entry: Omit to query the cache, or pass None for a known miss.
+        pending_writes: Optional mapping for the caller to save generated entries in a batch.
 
     Returns:
         dict or None: The cached or generated data, or None if data generation fails.
@@ -78,8 +79,10 @@ def cached_data_for_file(subsection, title, filename, func, prefetched_entry=...
             return None
 
         entry = {"mtime": file_identity[1] / 1_000_000_000, "file_identity": file_identity, "value": value}
-        existing_cache[title] = entry
-
-        dump_cache()
+        if pending_writes is None:
+            existing_cache[title] = entry
+            dump_cache()
+        else:
+            pending_writes[title] = entry
 
     return entry["value"]
