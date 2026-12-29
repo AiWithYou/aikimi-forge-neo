@@ -1,19 +1,118 @@
 import ast
-from collections import OrderedDict
-from pathlib import Path
+import json
+import shutil
+import subprocess
 import sys
 import unittest
+from collections import OrderedDict
+from pathlib import Path
 
+import gradio as gr
+from PIL import Image
+
+from modules_forge.forge_canvas.canvas import LogicalImage
 
 original_argv = sys.argv
+original_image_cache = gr.processing_utils.save_pil_to_cache
 try:
     sys.argv = [sys.argv[0], "--cpu"]
     from modules import progress
 finally:
     sys.argv = original_argv
+    # Importing progress installs the UI cache override before shared.opts is initialized.
+    gr.processing_utils.save_pil_to_cache = original_image_cache
 
 
 ROOT = Path(__file__).resolve().parents[2]
+NODE = shutil.which("node")
+
+
+@unittest.skipUnless(NODE, "Node.js is required to exercise the Gradio submit handlers")
+class Img2imgSubmissionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ui = ast.parse((ROOT / "modules" / "ui.py").read_text(encoding="utf-8"))
+
+    def run_ui_js(self, script):
+        fixture = """
+const assert = require("node:assert/strict");
+const window = {addEventListener() {}};
+const opts = {};
+function onUiLoaded() {}
+function onUiUpdate() {}
+function onUiTabChange() {}
+function onOptionsChanged() {}
+function gradioApp() { return {getElementById: () => ({style: {}})}; }
+function randomId() { return "task(test)"; }
+function requestProgress() {}
+function localSet() {}
+"""
+        source = (ROOT / "javascript" / "ui.js").read_text(encoding="utf-8")
+        result = subprocess.run(  # noqa: S603 - fixed local Node.js fixture
+            [NODE], input=fixture + source + "\n" + script, capture_output=True, encoding="utf-8", timeout=15
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_submit_and_queue_keep_only_the_selected_images(self):
+        inputs = next(
+            node.value
+            for node in ast.walk(self.ui)
+            if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "submit_img2img_inputs"
+        )
+        self.assertEqual(ast.unparse(inputs.right), "custom_inputs")
+        fields = [ast.unparse(field) for field in inputs.left.elts]
+        self.run_ui_js(
+            f"const fields = {json.dumps(fields)};\n"
+            """
+const images = new Map([
+    [0, ["init_img.background"]],
+    [1, ["sketch.background", "sketch.foreground"]],
+    [2, ["init_img_with_mask.background", "init_img_with_mask.foreground"]],
+    [3, ["inpaint_color_sketch.background", "inpaint_color_sketch.foreground"]],
+    [4, ["init_img_inpaint", "init_mask_inpaint"]],
+    [5, []],
+]);
+const allImages = [...images.values()].flat();
+for (const submitFn of [submit_img2img, submit_img2img_queue, submit_txt2img_queue]) {
+    for (const mode of [-1, 6, 1.5, "1", null, undefined, false, NaN, 0, 1, 2, 3, 4, 5]) {
+        const args = [...fields, ["extension"], {value: "keep"}];
+        args[fields.indexOf("img2img_selected_tab")] = mode;
+        const keep = submitFn === submit_txt2img_queue ? allImages : images.get(mode) ?? allImages;
+        const expected = args.map(v => allImages.includes(v) && !keep.includes(v) ? null : v);
+        expected[0] = "task(test)";
+        const actual = submitFn(...args, [], null, "", "", "");
+        assert.deepEqual(actual, expected, submitFn.name + " mode " + mode);
+    }
+}
+"""
+        )
+
+    def test_autosize_skips_image_decode_unless_enabled(self):
+        event = next(
+            node
+            for node in ast.walk(self.ui)
+            if isinstance(node, ast.Call)
+            and any(kw.arg == "fn" and ast.unparse(kw.value) == "updateWH" for kw in node.keywords)
+        )
+        hook = next((kw.value.value for kw in event.keywords if kw.arg == "_js"), "img => [img]")
+        component = LogicalImage(numpy=False)
+        image = Image.new("RGBA", (31, 17), (12, 34, 56, 78))
+        payload = component.postprocess(image)
+        output = self.run_ui_js(f"""
+const change = ({hook});
+const results = [false, true, false, undefined, "true"].map(enabled => {{
+    opts.img2img_autosize = enabled;
+    return change({json.dumps(payload)}, 512, 512);
+}});
+console.log(JSON.stringify(results));
+""")
+        off, on, disabled_again, missing, non_boolean = json.loads(output)
+        self.assertEqual(off, [None])
+        self.assertEqual([disabled_again, missing, non_boolean], [off, off, off])
+        self.assertIsNone(component.preprocess(*off))
+        self.assertEqual(on, [payload])
+        self.assertEqual(component.preprocess(*on).tobytes(), image.tobytes())
 
 
 class GenerationQueueTests(unittest.TestCase):

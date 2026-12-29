@@ -198,6 +198,19 @@ function submit_txt2img_upscale() {
     return res;
 }
 
+function create_img2img_submit_args(args) {
+    const res = create_submit_args(args);
+    const mode = res[1];
+    if (!Number.isInteger(mode) || mode < 0 || mode > 5) return res;
+
+    // Image slots 5–13 in modules/ui.py's submit_img2img_inputs. Batch (5) has its own file list.
+    const imageModes = [0, 1, 1, 2, 2, 3, 3, 4, 4];
+    for (let i = 0; i < imageModes.length && i + 5 < res.length; i++) {
+        if (imageModes[i] !== mode) res[i + 5] = null;
+    }
+    return res;
+}
+
 function submit_img2img() {
     const id = randomId();
     startSubmitTask("img2img", id);
@@ -214,7 +227,7 @@ function submit_img2img() {
         },
     );
 
-    const res = create_submit_args(arguments);
+    const res = create_img2img_submit_args(arguments);
     res[0] = id;
     return res;
 }
@@ -232,7 +245,7 @@ function submitQueued(tabname, args) {
         },
     );
 
-    const res = create_submit_args(args);
+    const res = tabname === "img2img" ? create_img2img_submit_args(args) : create_submit_args(args);
     res[0] = id;
     return res;
 }
