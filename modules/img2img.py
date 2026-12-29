@@ -43,7 +43,7 @@ def process_batch(p, input, output_dir, inpaint_mask_dir, args, to_scale=False, 
             for mask_path in inpaint_masks:
                 # A mask like foo.bar.mask.png can match both foo and foo.bar.
                 name = os.path.basename(mask_path)
-                dot = name.find(".")
+                dot = name.find(".", 1)
                 while dot > 0:
                     inpaint_mask_index.setdefault(os.path.normcase(name[:dot]), mask_path)
                     dot = name.find(".", dot + 1)
@@ -66,6 +66,7 @@ def process_batch(p, input, output_dir, inpaint_mask_dir, args, to_scale=False, 
     sd_model_checkpoint_override = get_closet_checkpoint_match(override_settings.get("sd_model_checkpoint", None))
     batch_results = None
     discard_further_results = False
+    dot_mask_index = None
     for i, image in enumerate(batch_images):
         state.job = f"{i+1} out of {len(batch_images)}"
         if state.skipped:
@@ -97,7 +98,26 @@ def process_batch(p, input, output_dir, inpaint_mask_dir, args, to_scale=False, 
             if len(inpaint_masks) == 1:
                 mask_image_path = inpaint_masks[0]
             else:
-                mask_image_path = inpaint_mask_index.get(os.path.normcase(image_path.stem))
+                stem_key = os.path.normcase(image_path.stem)
+                mask_image_path = inpaint_mask_index.get(stem_key)
+                if mask_image_path is None and image_path.stem.startswith("."):
+                    if dot_mask_index is None:
+                        dot_mask_index = {}
+                        try:
+                            hidden_entries = sorted(os.listdir(inpaint_mask_dir))
+                        except OSError:
+                            hidden_entries = ()
+                        for entry_name in hidden_entries:
+                            if not entry_name.startswith("."):
+                                continue
+                            candidate = os.path.join(inpaint_mask_dir, entry_name)
+                            if not os.path.isfile(candidate):
+                                continue
+                            dot = entry_name.find(".", 1)
+                            while dot > 0:
+                                dot_mask_index.setdefault(os.path.normcase(entry_name[:dot]), candidate)
+                                dot = entry_name.find(".", dot + 1)
+                    mask_image_path = dot_mask_index.get(stem_key)
                 if mask_image_path is None:
                     print(f"Warning: mask is not found for {image_path} in {inpaint_mask_dir}. Skipping it.")
                     continue

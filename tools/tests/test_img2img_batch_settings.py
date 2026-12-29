@@ -101,11 +101,12 @@ class BatchSettingsTests(unittest.TestCase):
         self.namespace["print"] = messages.append
         self.namespace["images"].read = read
         self.namespace["process_images"] = generate
-        with patch.object(Path, "glob") as glob:
+        with patch.object(Path, "glob") as glob, patch.object(os, "listdir", wraps=os.listdir) as listdir:
             self.process_batch(self.p, str(self.root), "", str(mask_dir), [])
 
         shared.listfiles.assert_called_once_with(str(mask_dir))
         glob.assert_not_called()
+        listdir.assert_not_called()
         self.assertEqual(generated, expected)
         self.assertEqual(
             [message for message in messages if message.startswith("Warning:")],
@@ -123,6 +124,44 @@ class BatchSettingsTests(unittest.TestCase):
                 ("photo_[1].png", "photo_[1].jpg"),
             ],
             missing=["missing.png"],
+        )
+
+    def test_dot_prefixed_inputs_lazily_index_hidden_masks_once(self):
+        mask_dir = self.root / "masks"
+        mask_dir.mkdir()
+        for name in ("a.png", "b.png", ".photo.png", ".second.mask.png"):
+            (mask_dir / name).touch()
+        shared = self.namespace["shared"]
+        inputs = ["a.jpg", ".photo.jpg", ".second.jpg", ".missing.jpg"]
+        shared.walk_files = lambda *_args, **_kwargs: [str(self.root / name) for name in inputs]
+        shared.listfiles = Mock(return_value=[str(mask_dir / "a.png"), str(mask_dir / "b.png")])
+        messages = []
+        generated = []
+
+        def read(path):
+            image = Image.new("RGB", (64, 64))
+            image.info["name"] = Path(path).name
+            return image
+
+        def generate(p):
+            generated.append((p.init_images[0].info["name"], p.image_mask.info["name"]))
+
+        self.namespace["print"] = messages.append
+        self.namespace["images"].read = read
+        self.namespace["process_images"] = generate
+        with patch.object(Path, "glob") as glob, patch.object(os, "listdir", wraps=os.listdir) as listdir:
+            self.process_batch(self.p, str(self.root), "", str(mask_dir), [])
+
+        shared.listfiles.assert_called_once_with(str(mask_dir))
+        glob.assert_not_called()
+        listdir.assert_called_once_with(str(mask_dir))
+        self.assertEqual(
+            generated,
+            [("a.jpg", "a.png"), (".photo.jpg", ".photo.png"), (".second.jpg", ".second.mask.png")],
+        )
+        self.assertEqual(
+            [message for message in messages if message.startswith("Warning:")],
+            [f"Warning: mask is not found for {self.root / '.missing.jpg'} in {mask_dir}. Skipping it."],
         )
 
     def test_mask_matching_follows_platform_case_rules(self):
