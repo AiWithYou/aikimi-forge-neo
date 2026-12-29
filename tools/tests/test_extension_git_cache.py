@@ -1,4 +1,4 @@
-"""Extension metadata follows real Git worktrees and ordinary repositories."""
+"""Reuse loaded extension metadata until reset, including on a persistent cache hit."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from tools.tests.test_runtime_efficiency import load_definitions
 
 class ExtensionGitCacheTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="extension-git-日本語-")))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="extension-git-日本語-"))).resolve()
         self.source_path = self.root / "source"
         self.source = self.enterContext(git.Repo.init(self.source_path, initial_branch="main"))
         self.actor = git.Actor("CPU Fixture", "cpu-fixture@example.invalid")
@@ -110,16 +110,42 @@ class ExtensionGitCacheTests(unittest.TestCase):
         self.reopen()
         cached = self.extension(self.source_path, "ordinary-extension")
         cached.do_read_info_from_repo = Mock(side_effect=AssertionError("warm repository cache was ignored"))
-        cached.read_info_from_repo()
+        self.cache_reader.reset_mock()
+        self.metadata._connect = Mock(wraps=self.metadata._connect)
+        for _ in range(3):
+            cached.read_info_from_repo()
+        self.cache_reader.assert_called_once()
+        self.metadata._connect.assert_called_once()
+        self.assertTrue(cached.have_info_from_repo)
         self.assertEqual(cached.commit_hash, self.first.hexsha)
         self.assertEqual(cached.branch, "main")
         cached.do_read_info_from_repo.assert_not_called()
 
+    def test_reset_refreshes_a_warm_cache_hit(self):
+        path = self.root / "installed"
+        self.enterContext(Repo.clone_from(self.source_path.as_uri(), path))
+        self.extension(path).read_info_from_repo()
+        cached = self.extension(path)
+        cached.read_info_from_repo()
+        self.assertTrue(cached.have_info_from_repo)
+        self.assertEqual(cached.commit_hash, self.first.hexsha)
+
+        (self.source_path / "payload.txt").write_text("updated", encoding="utf-8")
+        self.source.index.add(["payload.txt"])
+        second = self.source.index.commit("updated", author=self.actor, committer=self.actor)
+        cached.fetch_and_reset_hard()
+        self.assertFalse(cached.have_info_from_repo)
+        self.cache_reader.reset_mock()
+        cached.read_info_from_repo()
+        cached.read_info_from_repo()
+        self.cache_reader.assert_called_once()
+        self.assertEqual(cached.commit_hash, second.hexsha)
+        self.errors.report.assert_not_called()
+
     def test_builtin_and_initialized_instances_do_not_read_again(self):
         self.initial.do_read_info_from_repo = Mock(side_effect=AssertionError("initialized instance was reread"))
-        builtin = self.extension(is_builtin=True)
+        builtin = self.extension(self.source_path, is_builtin=True)
         builtin.do_read_info_from_repo = Mock(side_effect=AssertionError("builtin extension was read"))
-        self.cache_reader.reset_mock()
         self.initial.read_info_from_repo()
         builtin.read_info_from_repo()
         self.cache_reader.assert_not_called()
@@ -129,9 +155,17 @@ class ExtensionGitCacheTests(unittest.TestCase):
     def test_missing_repository_keeps_unknown_status(self):
         actual = self.extension(self.root / "missing", "missing-extension")
         actual.read_info_from_repo()
+        self.assertFalse(actual.have_info_from_repo)
         self.assertEqual(actual.status, "unknown")
         self.assertEqual(actual.commit_hash, "")
         self.errors.report.assert_not_called()
+
+    def test_none_cache_result_does_not_mark_metadata_loaded(self):
+        actual = self.extension(self.source_path)
+        self.cache_reader.return_value = None
+        actual.read_info_from_repo()
+        self.assertFalse(actual.have_info_from_repo)
+        self.assertEqual(actual.status, "unknown")
 
     def test_concurrent_first_read_uses_the_finished_instance(self):
         class CoordinatedLock:
