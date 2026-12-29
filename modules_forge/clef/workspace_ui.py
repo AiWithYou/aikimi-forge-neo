@@ -689,7 +689,7 @@ def workbench(profile, outputs_root, checkpoint):
             gr.update(value=filter_payload(run, conditions)) if new_panel else gr.skip(),
             [run["id"], item["id"]] if item else None,
             gr.update(value=saved_export[0] if saved_export else None, visible=bool(saved_export)),
-            gr.update(value=saved_export[1] if saved_export else None, interactive=bool(saved_export)),
+            gr.update(value=None, interactive=bool(saved_export)),
             gr.update(open=not image_mode) if new_panel else gr.skip(),
             gr.update(visible=image_mode),
             gr.update(elem_classes=[] if image_mode else ["clef-image-exports-hidden"]),
@@ -950,6 +950,22 @@ def workbench(profile, outputs_root, checkpoint):
     def export_csv_file(run, displayed_heading):
         return download_result(run, displayed_heading, "csv")
 
+    @guarded
+    def export_zip(run, displayed_heading):
+        if not is_image_run(run) or not run.get("id"):
+            raise ClefError("画像の判定結果を選んでから保存してください。")
+        if not displayed_heading or not displayed_heading.startswith(run["id"]):
+            raise ClefError("表示する実行が変わりました。結果を確認してから保存してください。")
+        latest = _read_run(run["id"])
+        if not is_image_run(latest) or latest.get("id") != run["id"]:
+            raise ClefError("表示する実行が変わりました。画像の判定結果を開き直してください。")
+        directory = outputs_root / latest["id"]
+        review = read_review(directory, latest)
+        saved = latest_export(directory, latest, review["decisions"])
+        if not saved:
+            raise ClefError("現在の採用内容に一致するZIPがありません。採用した画像をコピーしてから保存してください。")
+        return saved[1]
+
     download_js = """value => {
         if (value?.url) {
             const link = document.createElement('a');
@@ -960,7 +976,7 @@ def workbench(profile, outputs_root, checkpoint):
             link.remove();
         }
     }"""
-    for button, handler in ((json_file, export_json), (csv_file, export_csv_file)):
+    for button, handler in ((json_file, export_json), (csv_file, export_csv_file), (export_file, export_zip)):
         button.click(handler, [displayed, heading], prepared_download, **view_events).success(
             fn=None, inputs=prepared_download, js=download_js, **PRIVATE
         )
@@ -1173,9 +1189,9 @@ def workbench(profile, outputs_root, checkpoint):
         run = _read_run(run["id"])
         directory = outputs_root / run["id"]
         target = copy_accepted(directory, run, include_settings)
-        archive = shutil.make_archive(str(target), "zip", target)
+        shutil.make_archive(str(target), "zip", target)
         atomic_json(directory / "last-export.json", {"directory": target.relative_to(directory).as_posix()})
-        return gr.update(value=str(target), visible=True), gr.update(value=archive, interactive=True)
+        return gr.update(value=str(target), visible=True), gr.update(value=None, interactive=True)
 
     export.click(export_images, [displayed, heading, with_settings], [export_note, export_file], **view_events)
 
