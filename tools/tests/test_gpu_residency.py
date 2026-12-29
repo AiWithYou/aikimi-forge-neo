@@ -3,14 +3,17 @@
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import modules_forge
 from modules_forge import gpu_ownership, gpu_residency
 from modules_forge.resident_worker import ResidentWorker
 from modules_forge.yue2_studio.core import safe_environment
+from tools.tests.test_api_public_state import load_public_api_model_surface
 
 
 class RetentionTests(unittest.TestCase):
@@ -47,6 +50,56 @@ class RetentionTests(unittest.TestCase):
         third = self.enter("minimax_h3")
         release.assert_called_once()
         third.release()
+
+    def test_status_preserves_studio_until_ensure_loaded(self):
+        sd_models = Mock()
+        sd_models.forge_model_reload.return_value = (object(), True)
+        api = load_public_api_model_surface(None, sd_models)["PublicApiModelSurface"]()
+        api.queue_lock = self.lock
+        self.enterContext(patch.object(modules_forge, "main_entry", Mock(module_list={}), create=True))
+
+        def describe(model, parameters):
+            self.assertFalse(self.lock.acquire(False))
+            return {"checkpoint": "private/model.safetensors"}
+
+        self.enterContext(patch("modules_forge.model_runtime_status.describe_loaded_model", describe))
+        release = Mock()
+        owner = self.enter("moss-image")
+        gpu_residency.register("moss-image", release, "moss-image")
+        owner.release()
+        idle_since = gpu_residency._idle_since
+        self.assertEqual(api.get_forge_model_status()["checkpoint"], "model.safetensors")
+        release.assert_not_called()
+        sd_models.forge_model_reload.assert_not_called()
+        self.assertEqual(gpu_residency._idle_since, idle_since)
+        api.ensure_forge_model_status()
+        release.assert_called_once()
+        sd_models.forge_model_reload.assert_called_once_with()
+
+    def test_idle_expiry_waits_for_read_only_lock(self):
+        self.mode.return_value = "auto"
+        release = Mock()
+        gpu_residency.register("moss-image", release, "moss-image")
+        gpu_residency._idle_since = time.monotonic() - gpu_residency.IDLE_SECONDS
+        attempted = threading.Event()
+        acquire = self.lock.acquire
+
+        def observe_acquire(blocking=True):
+            if blocking:
+                attempted.set()
+            acquired = acquire(blocking)
+            attempted.set()
+            return acquired
+
+        with gpu_residency.engine_scope(None), self.lock:
+            self.enterContext(patch.object(self.lock, "acquire", observe_acquire))
+            timer = threading.Thread(target=gpu_residency.expire_idle, daemon=True)
+            timer.start()
+            self.assertTrue(attempted.wait(2))
+            release.assert_not_called()
+        timer.join(2)
+        self.assertFalse(timer.is_alive())
+        release.assert_called_once()
 
     def test_release_mode_cleans_before_queue_becomes_available(self):
         self.mode.return_value = "release"
