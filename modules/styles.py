@@ -118,12 +118,13 @@ class StyleDatabase:
         self.all_styles_files = [s for s in all_styles_files if not (s in seen or seen.add(s))]
 
         for styles_file in self.all_styles_files:
-            assert styles_file.is_file()
+            if not styles_file.is_file():
+                raise AssertionError(f"Expected a style CSV file: {styles_file}")
             self.load_from_csv(styles_file)
 
     def load_from_csv(self, path: str | Path):
         try:
-            with open(path, "r", encoding="utf-8-sig", newline="") as file:
+            with open(path, encoding="utf-8-sig", newline="") as file:
                 reader = csv.DictReader(file, skipinitialspace=True)
                 for row in reader:
                     # Ignore empty rows or rows starting with a comment
@@ -168,14 +169,15 @@ class StyleDatabase:
     def apply_negative_styles_to_prompt(self, prompt, styles):
         return apply_styles_to_prompt(prompt, [self.styles.get(x, self.no_style).negative_prompt for x in styles])
 
-    def save_styles(self, path: str = None) -> None:
+    def save_styles(self, path: str = None, *, paths=None) -> None:
         # The path argument is deprecated, but kept for backwards compatibility
 
-        style_paths = self.get_style_paths()
+        all_paths = self.get_style_paths()
+        # An explicit target may have just lost its last style.
+        target_paths = all_paths if paths is None else {str(p) for p in paths if p and str(p) != "do_not_save"}
+        csv_names = {os.path.split(p)[1].lower() for p in (all_paths | target_paths)}
 
-        csv_names = [os.path.split(path)[1].lower() for path in style_paths]
-
-        for style_path in style_paths:
+        for style_path in target_paths:
             # Always keep a backup file around
             if os.path.exists(style_path):
                 shutil.copy(style_path, f"{style_path}.bak")
