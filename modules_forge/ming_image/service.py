@@ -107,7 +107,7 @@ class Service:
     def validate_result(directory, work_dir, request):
         directory = safe_model_root(directory)
         result = json.loads(safe_model_root(directory / "result.json").read_text(encoding="utf-8"))
-        references.load(work_dir, request)
+        references.verify(work_dir, request)
         path = safe_model_root(directory / "output.png")
         if result.get("image_path") != "output.png" or not path.is_file():
             raise MingImageError("生成結果の出力パスが一致しません。")

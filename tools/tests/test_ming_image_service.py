@@ -1,13 +1,52 @@
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from modules_forge.ming_image import service
+from PIL import Image
+
+from modules_forge.ming_image import core, inference, references, service
 from modules_forge.ming_image.service import SERVICE
+from tools.tests.test_moss_image_service import check_invalid_references, guard_reference_reads
 
 
 class ContractTests(unittest.TestCase):
+    def test_reference_pixels_are_loaded_only_before_generation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        output = root / "public"
+        reference = Image.new("RGBA", (32, 16), (1, 2, 3, 4))
+        request = core.validate_request(
+            dict(prompt="fox", mode="img2img", images=[reference], width=512, height=512, transparent=True)
+        )
+        references.snapshot(root, request)
+        opened = []
+
+        def generate(request, progress, check, images):
+            self.assertEqual(images[0].getpixel((0, 0)), (1, 2, 3, 4))
+            guard_reference_reads(self, opened)
+            return Image.new("RGBA", (512, 512))
+
+        with patch.object(core, "model_ready", return_value=True):
+            inference.Runner(root, SimpleNamespace(generate=generate)).run(output, request, work_dir=root)
+        self.assertEqual(opened, [(32, 16)])
+        service.Service.validate_result(output, root, request)
+        self.assertEqual(opened, [(32, 16)] * 2)
+
+    def test_invalid_reference_snapshots_are_rejected(self):
+        check_invalid_references(self, references, core.MingImageError)
+
+    def test_rgb_snapshot_is_rejected_even_with_matching_hash(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "reference-0.png"
+        Image.new("RGB", (16, 16)).save(path)
+        request = {"images": [path.name], "reference_sha256": [hashlib.sha256(path.read_bytes()).hexdigest()]}
+        with self.assertRaisesRegex(core.MingImageError, "RGBA"):
+            references.load(root, request)
+        with self.assertRaisesRegex(core.MingImageError, "RGBA"):
+            references.verify(root, request)
+
     def test_unknown_job(self):
         assert SERVICE.poll("unknown") == {"status": "idle"}
 
@@ -80,9 +119,6 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(events, [("stop", True), ("unlock", False, False)])
 
     def test_worker_entrypoint_cleans_private_data_on_success_and_failure(self):
-        from PIL import Image
-
-        from modules_forge.ming_image import core, inference
         from tools import ming_image_worker
 
         for fail in (False, True):

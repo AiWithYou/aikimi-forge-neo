@@ -1,7 +1,9 @@
 """MOSS jobs publish validated PNGs and hold the GPU until the worker is idle."""
 
+import hashlib
 import json
 import stat
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +13,7 @@ from unittest.mock import Mock, patch
 from PIL import Image, PngImagePlugin
 
 from modules_forge import gpu_fault
-from modules_forge.moss_image import lora
+from modules_forge.moss_image import core, inference, lora, references
 from modules_forge.moss_image.core import MODEL_ID, MODEL_REVISION, MossImageError, validate_request
 from modules_forge.moss_image.service import Service
 
@@ -22,10 +24,104 @@ def mock_lease():
     return lease
 
 
+def guard_reference_reads(test, opened):
+    """Guard only the reference pixels. The output PNG must still be fully decoded."""
+    original_open = Image.open
+    original_read = Path.read_bytes
+
+    def checked_read(path):
+        if path.name.startswith("reference-"):
+            raise AssertionError("whole reference file read")
+        return original_read(path)
+
+    def checked_open(*args, **kwargs):
+        image = original_open(*args, **kwargs)
+        if Path(image.fp.name).name.startswith("reference-"):
+            opened.append(image.size)
+            image.load = image.convert = Mock(side_effect=AssertionError("reference decoded again"))
+        return image
+
+    test.enterContext(patch.object(Image, "open", checked_open))
+    test.enterContext(patch.object(Path, "read_bytes", checked_read))
+
+
+def check_invalid_references(test, snapshots, error):
+    root = Path(test.enterContext(tempfile.TemporaryDirectory())).resolve() / "job"
+    root.mkdir()
+    request = {"images": [Image.new("RGB", (16, 16), color) for color in ("red", "blue")]}
+    snapshots.snapshot(root, request)
+    names, hashes = request["images"], request["reference_sha256"]
+    for change, message in (
+        ({"images": names[::-1], "reference_sha256": hashes[::-1]}, "保存名"),
+        ({"images": ["../outside.png", names[1]]}, "保存名"),
+        ({"reference_sha256": hashes[::-1]}, "変更"),
+        ({"reference_sha256": hashes[:1]}, "SHA-256"),
+        ({"reference_sha256": [hashes[0], "invalid"]}, "SHA-256"),
+    ):
+        with test.subTest(change=change), test.assertRaisesRegex(error, message):
+            snapshots.verify(root, {**request, **change})
+
+    path = root / names[1]
+    outside = root.parent / "outside.png"
+    outside.write_bytes(path.read_bytes())
+    with (
+        patch.object(snapshots, "safe_model_root", side_effect=lambda p: outside if p == path else p),
+        test.assertRaises(error),
+    ):
+        snapshots.verify(root, request)
+
+    path.write_bytes((root / names[0]).read_bytes())
+    with test.assertRaisesRegex(error, "変更"):
+        snapshots.verify(root, request)
+    path.unlink()
+    with test.assertRaises(error):
+        snapshots.verify(root, request)
+
+    # Match the digest so these cases exercise the header and size checks.
+    Image.new("RGBA", (16, 16)).save(path, format="TIFF")
+    hashes[1] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with test.assertRaises((OSError, error)):
+        snapshots.verify(root, request)
+    path.write_bytes(b"\x89PNG\r\n\x1a\ninvalid")
+    hashes[1] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with test.assertRaises((OSError, error)):
+        snapshots.verify(root, request)
+    with path.open("wb") as stream:
+        stream.write(b"\x89PNG\r\n\x1a\n")
+        PngImagePlugin.putchunk(stream, b"IHDR", struct.pack(">IIBBBBB", 8000, 5001, 8, 6, 0, 0, 0))
+        PngImagePlugin.putchunk(stream, b"IDAT", b"")
+    hashes[1] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with test.assertRaisesRegex(error, "40メガピクセル"):
+        snapshots.verify(root, request)
+
+
 class ServiceTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(gpu_fault, "STATE", gpu_fault.FaultState(root / "fault.json")))
+
+    def test_reference_pixels_are_loaded_only_before_generation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        reference = Image.new("RGB", (32, 16), "red")
+        request = validate_request(dict(prompt="fox", mode="img2img", images=[reference], width=512, height=512))
+        lora.bind(root, request)
+        references.snapshot(root, request)
+        core.atomic_json(root / "request.json", request)
+        opened = []
+
+        def generate(request, progress, check, images):
+            self.assertEqual(images[0].getpixel((0, 0)), (255, 0, 0))
+            guard_reference_reads(self, opened)
+            return Image.new("RGB", (512, 512))
+
+        with patch.object(core, "model_ready", return_value=True):
+            inference.Runner(root, SimpleNamespace(generate=generate)).run(root, request)
+        self.assertEqual(opened, [(32, 16)])
+        Service.validate_result(root)
+        self.assertEqual(opened, [(32, 16)] * 2)
+
+    def test_invalid_reference_snapshots_are_rejected(self):
+        check_invalid_references(self, references, MossImageError)
 
     def artifact(self, root, **changes):
         request = validate_request({"prompt": "a fox", "width": 512, "height": 512, "seed": 7})

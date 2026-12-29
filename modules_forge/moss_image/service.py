@@ -109,7 +109,7 @@ class Service:
         directory = _managed_path(directory)
         result = json.loads(_managed_path(directory / "result.json").read_text(encoding="utf-8"))
         request = json.loads(_managed_path(directory / "request.json").read_text(encoding="utf-8"))
-        references.load(directory, request)
+        references.verify(directory, request)
         path = _managed_path(result["image_path"])
         if path != directory / "output.png" or not path.is_file():
             raise MossImageError("生成結果の出力パスが一致しません。")
