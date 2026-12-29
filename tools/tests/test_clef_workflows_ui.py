@@ -572,6 +572,200 @@ def image_results(history_dir, monkeypatch):
     return app, callbacks, data, directory
 
 
+@pytest.fixture
+def running_results(image_results, monkeypatch):
+    app, callbacks, data, directory = image_results
+    data["status"] = "running"
+    atomic_json(directory / "result.json", data)
+    monkeypatch.setattr(workspace, "history_for", ui._history)
+    monkeypatch.setattr(workspace.STUDIO, "status", lambda *_: {"done": False, "result": data, "message": "running"})
+    for fn in app.fns.values():
+        if fn.fn and fn.fn.__name__ == "review":
+            callbacks[app.blocks[fn.targets[0][0]].value] = fn
+    states = {}
+
+    def call(name="poll", inputs=None, *, event=None, session="owner"):
+        if session not in states:
+            states[session] = SessionState(app)
+            states[session][callbacks["poll"].inputs[0]._id] = data["id"]
+        fn = callbacks[name]
+        state = states[session]
+        values = [None if c.stateful else c.value for c in fn.inputs]
+        for index, value in (inputs or {}).items():
+            if fn.inputs[index].stateful:
+                state[fn.inputs[index]._id] = value
+            else:
+                values[index] = value
+        return asyncio.run(
+            app.process_api(
+                fn,
+                values,
+                state=state,
+                request=gr.Request(session_hash=session),
+                session_hash=session,
+                event_data=event,
+            )
+        )["data"]
+
+    return call, data, directory
+
+
+def assert_media_skipped(output):
+    assert output[3] == gr.skip()
+    assert output[17] == gr.skip()
+
+
+def test_poll_hashes_only_the_first_unchanged_page_and_keeps_results_live(running_results):
+    call, data, directory = running_results
+    items = data["items"]
+    items.extend(dict(items[1], id=str(i)) for i in range(2, 12))
+    items[0]["status"] = "pending"
+    answers = items[0].pop("answers")
+    with patch.object(processing_utils, "hash_file", wraps=processing_utils.hash_file) as hashed:
+        first = call()
+        assert first[3]["visible"] and len(first[17]["value"]) == 12
+        assert hashed.call_count == 13
+        assert {Path(c.args[0]) for c in hashed.call_args_list} == {
+            Path(items[0]["path"]),
+            *(directory / "previews").glob("*.jpg"),
+        }
+        hashed.reset_mock()
+        items[0].update(status="done", answers=answers)
+        items.append(dict(items[1], id="12"))
+        updated = call()
+        assert updated[1]["data"][0] != first[1]["data"][0]
+        assert "0.800" in updated[2] and updated[2] != first[2]
+        assert "表示 13/13件" in updated[9] and "13/13完了" in updated[28]
+        assert_media_skipped(updated)
+        assert_media_skipped(call())
+        hashed.assert_not_called()
+
+
+def test_poll_tracks_table_gallery_review_and_history_selections(running_results):
+    call, data, _ = running_results
+    call("refresh_history")
+    row = call()[1]["data"][1]
+    select_row = gr.SelectData(None, {"index": [1, 0], "value": row[0], "row_value": row})
+    table = call("select", event=select_row)
+    assert table[17]["selected_index"] == 1
+    assert_media_skipped(call())
+
+    previews = table[17]["value"]
+    event = gr.SelectData(None, {"index": 0, "value": previews[0]})
+    gallery = call("select_image", {1: previews}, event=event)
+    assert gallery[17]["selected_index"] == 0
+    assert_media_skipped(call())
+
+    for button, label in [("保留", "保留"), ("見送り", "見送り"), ("採用", "採用"), ("選択を解除", "未選択")]:
+        reviewed = call(button, {1: [data["id"], "0"]})
+        assert reviewed[3]["value"] and reviewed[17]["value"][0]["caption"].endswith(label)
+        assert_media_skipped(call())
+    call("select", event=select_row)
+    opened = call("open_run", {0: data["id"]})
+    assert opened[17]["selected_index"] == 0
+    assert_media_skipped(call())
+
+
+def test_poll_updates_gallery_selection_even_when_the_image_path_is_shared(running_results):
+    call, data, _ = running_results
+    data["items"][1]["path"] = data["items"][0]["path"]
+    call()
+    changed = call(inputs={2: [data["id"], "1"]})
+    assert changed[3] == gr.skip() and changed[17]["selected_index"] == 1
+    assert_media_skipped(call())
+
+
+def test_poll_preserves_record_history_and_tracks_return_to_images(running_results):
+    call, data, directory = running_results
+    key = "20261011T120001-12345678"
+    path = directory.parent / key / "0.json"
+    atomic_json(path, {"state": {"body": "本文"}})
+    item = dict(data["items"][0], kind="record", path=str(path))
+    record = dict(data, id=key, items=[item])
+    atomic_json(path.parent / "result.json", record)
+    call("refresh_history")
+    call()
+    history = call("open_run", {0: key})
+    assert not history[3]["visible"] and not history[17]["visible"]
+    assert json.loads(history[4]["value"]) == {"body": "本文"}
+    assert call()[1] == gr.skip()
+    current = call("return_current")
+    assert current[3]["visible"] and current[17]["visible"] and not current[4]["visible"]
+    assert_media_skipped(call())
+
+    data.update(record)
+    switched = call(inputs={0: key, 1: record, 2: None})
+    assert not switched[3]["visible"] and not switched[17]["visible"]
+    atomic_json(path, {"state": "続き"})
+    updated = call()
+    assert_media_skipped(updated)
+    assert json.loads(updated[4]["value"]) == "続き"
+
+
+def test_poll_tracks_page_order_and_filter_changes(running_results):
+    call, data, directory = running_results
+    data["items"].extend(dict(data["items"][1], id=str(i)) for i in range(2, 13))
+    atomic_json(directory / "result.json", data)
+    panel = call()[19]["value"]
+    page = call("refresh_view", {12: 2})
+    assert len(page[17]["value"]) == 1 and page[18]["value"] == 2
+    assert_media_skipped(call())
+    ordered = call("refresh_view", {10: "曖昧な順"})
+    assert ordered[17]["value"][0]["caption"].startswith("2 ·")
+    assert_media_skipped(call())
+    empty = call("refresh_view", {11: "候補だけ"})
+    assert empty[17]["value"] == [] and not empty[3]["visible"]
+    assert_media_skipped(call())
+    panel["rows"][0]["enabled"] = True
+    changed = call("change_filters", event=gr.EventData(None, dict(panel, revision=1)))
+    assert len(changed[17]["value"]) == 1 and changed[3]["visible"]
+    assert_media_skipped(call())
+
+
+def test_poll_refreshes_only_changed_files_and_captions_after_successful_paint(running_results):
+    call, data, directory = running_results
+    call()
+    source = Path(data["items"][0]["path"])
+    preview = directory / "previews" / f"{data['id']}__0.jpg"
+    with patch.object(processing_utils, "hash_file", wraps=processing_utils.hash_file) as hashed:
+        source.write_bytes(source.read_bytes() + b"x")
+        with (
+            patch.object(workspace, "detail_html", side_effect=ValueError("render failed")),
+            pytest.raises(gr.Error, match="render failed"),
+        ):
+            call()
+        updated = call()
+        assert updated[3]["value"] and updated[17] == gr.skip()
+        assert [Path(c.args[0]) for c in hashed.call_args_list] == [source]
+        hashed.reset_mock()
+
+        replacement = preview.with_suffix(".tmp")
+        replacement.write_bytes(preview.read_bytes())
+        mtime = preview.stat().st_mtime_ns
+        os.utime(replacement, ns=(mtime, mtime))
+        replacement.replace(preview)
+        updated = call()
+        assert updated[3] == gr.skip() and len(updated[17]["value"]) == 2
+        assert hashed.call_count == 2
+        workspace.set_decision(directory, data, [data["id"], "0"], "hold")
+        updated = call()
+        assert updated[3] == gr.skip() and updated[17]["value"][0]["caption"].endswith("保留")
+        assert_media_skipped(call())
+
+
+def test_poll_keeps_64_recent_sessions_and_never_skips_anonymous_requests(running_results):
+    call, _, _ = running_results
+    for i in range(64):
+        first = call(session=str(i))
+        assert first[3]["value"] and first[17]["value"]
+    assert_media_skipped(call(session="0"))
+    call(session="64")
+    assert_media_skipped(call(session="0"))
+    for session in ("1", None, None, "", ""):
+        fresh = call(session=session)
+        assert fresh[3]["value"] and fresh[17]["value"]
+
+
 def test_zip_copy_and_display_only_update_download_availability(image_results):
     _, callbacks, data, directory = image_results
     export = callbacks["export_images"]
