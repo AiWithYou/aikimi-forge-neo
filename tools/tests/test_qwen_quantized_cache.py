@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -12,8 +13,113 @@ from unittest import mock
 from modules_forge.qwen_image21 import quantized_cache as cache
 
 VERSIONS = dict.fromkeys(
-    ("torch", "diffusers", "transformers", "bitsandbytes", "accelerate", "safetensors", "comfy-kitchen"), "test"
+    ("torch", "diffusers", "transformers", "bitsandbytes", "accelerate", "safetensors", "comfy-kitchen"), "1.0"
 )
+
+
+def install_distribution(site, name, version="1.0"):
+    folder = site / f"{name.lower().replace('-', '_')}-{version}.dist-info"
+    folder.mkdir(parents=True)
+    path = folder / "METADATA"
+    path.write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8")
+    return path
+
+
+class SavedStatusTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        worker = self.root / "worker-env"
+        self.site = worker / ("Lib/site-packages" if os.name == "nt" else "lib/python3.13/site-packages")
+
+    def save_components(self, precision):
+        model = self.root / "model"
+        for component in ("transformer", "text_encoder"):
+            skip = cache.INT8_SKIP_MODULES if precision == "int8" and component == "transformer" else ()
+            identity = cache.component_identity(model, component, precision, skip_modules=skip, versions=VERSIONS)
+            with cache.staging(cache.cache_path(model, identity), identity) as folder:
+                (folder / "weights").write_bytes(b"packed")
+
+    def assert_saved_reads(self, precision, expected):
+        reads = []
+        read_text = Path.read_text
+
+        def track(path, *args, **kwargs):
+            if path.name == "METADATA":
+                reads.append(path)
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", track):
+            status = cache.saved_status(self.root, precision)
+        self.assertEqual(status, f"{precision.upper()} · 保存済み。次回からこのモデルを使います。")
+        self.assertEqual(len(reads), len(expected))
+        self.assertCountEqual(reads, expected)
+
+    def test_reads_only_required_worker_metadata_once(self):
+        packages = {name: install_distribution(self.site, name) for name in VERSIONS}
+        for index in range(42):
+            install_distribution(self.site, f"other{index}")
+        for precision in ("int8", "w4a8"):
+            with self.subTest(precision=precision):
+                self.save_components(precision)
+                expected = [path for name, path in packages.items() if precision == "w4a8" or name != "comfy-kitchen"]
+                self.assert_saved_reads(precision, expected)
+
+    def test_missing_or_changed_dependency_does_not_use_host_packages(self):
+        self.save_components("int8")
+        self.save_components("w4a8")
+        host = self.root / "host"
+        for name in VERSIONS:
+            install_distribution(host, name)
+        missing = "未保存。生成時にも自動保存します。"
+        with mock.patch.object(sys, "path", [str(host), *sys.path]):
+            self.assertEqual(cache.saved_status(self.root, "int8"), f"INT8 · {missing}")
+            for name in VERSIONS:
+                if name not in {"torch", "comfy-kitchen"}:
+                    install_distribution(self.site, name)
+            self.assertEqual(cache.saved_status(self.root, "int8"), f"INT8 · {missing}")
+            install_distribution(self.site, "torch")
+            self.assertEqual(cache.saved_status(self.root, "int8"), "INT8 · 保存済み。次回からこのモデルを使います。")
+            self.assertEqual(cache.saved_status(self.root, "w4a8"), f"W4A8 · {missing}")
+            kitchen = install_distribution(self.site, "Comfy_Kitchen")
+            self.assertEqual(cache.saved_status(self.root, "w4a8"), "W4A8 · 保存済み。次回からこのモデルを使います。")
+            kitchen.write_text("Name: comfy-kitchen\nVersion: 2.0\n", encoding="utf-8")
+            self.assertEqual(cache.saved_status(self.root, "w4a8"), f"W4A8 · {missing}")
+
+    def test_unescaped_hyphen_in_worker_dist_info(self):
+        self.save_components("w4a8")
+        packages = {name: install_distribution(self.site, name) for name in VERSIONS}
+        kitchen = packages["comfy-kitchen"].parent.rename(self.site / "comfy-kitchen-1.0.dist-info")
+        packages["comfy-kitchen"] = kitchen / "METADATA"
+        other = install_distribution(self.site, "comfy-kitchen-extra")
+        other.parent.rename(self.site / "comfy-kitchen-extra-1.0.dist-info")
+        self.assert_saved_reads("w4a8", packages.values())
+
+    def test_multiple_worker_sites_keep_last_matching_version(self):
+        self.save_components("int8")
+        lib = self.root / "worker-env" / "lib"
+        first, second = (lib / f"python3.{minor}" / "site-packages" for minor in (12, 13))
+        install_distribution(first, "torch", "2.0")
+        for name in VERSIONS:
+            install_distribution(first if name == "diffusers" else second, name)
+        with mock.patch.object(cache, "os") as platform, mock.patch.object(Path, "glob", return_value=[first, second]):
+            platform.name = "posix"
+            self.assertEqual(cache.saved_status(self.root, "int8"), "INT8 · 保存済み。次回からこのモデルを使います。")
+
+    def test_official_saved_status_checks_quantized_cache_instead_of_only_installation(self):
+        for name in VERSIONS:
+            install_distribution(self.site, name)
+        for selected, label in (("turbo_official_int8", "公式Turbo INT8"), ("turbo_official_w4a8", "公式Turbo W4A8")):
+            with self.subTest(precision=selected), mock.patch.object(cache, "saved_components") as saved:
+                saved.side_effect = FileNotFoundError("missing converted weights")
+                self.assertEqual(cache.saved_status(self.root, selected), f"{label} · 未保存。生成時にも自動保存します。")
+                saved.side_effect = None
+                self.assertEqual(cache.saved_status(self.root, selected), f"{label} · 保存済み。次回からこのモデルを使います。")
+                versions = VERSIONS.copy()
+                if selected == "turbo_official_int8":
+                    del versions["comfy-kitchen"]
+                saved.assert_called_with(self.root / "model", selected, versions=versions)
 
 
 class CacheTests(unittest.TestCase):
@@ -158,15 +264,6 @@ class CacheTests(unittest.TestCase):
                 mock.call(root / "model", "turbo_official_w4a8", verify_hashes=True),
             ],
         )
-
-    def test_official_saved_status_checks_quantized_cache_instead_of_only_installation(self):
-        for selected in ("turbo_official_int8", "turbo_official_w4a8"):
-            with self.subTest(precision=selected), mock.patch.object(cache, "saved_components") as saved:
-                saved.side_effect = FileNotFoundError("missing converted weights")
-                self.assertIn("未保存", cache.saved_status(self.model.parent, selected))
-                saved.side_effect = None
-                self.assertIn("保存済み", cache.saved_status(self.model.parent, selected))
-                self.assertEqual(saved.call_args.args, (self.model, selected))
 
     def test_device_or_memory_failure_keeps_healthy_checkpoint(self):
         _, info = cache.load_or_create(self.model, self.identity, mock.Mock(), lambda: {}, self.save)
