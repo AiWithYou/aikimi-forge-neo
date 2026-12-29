@@ -188,18 +188,7 @@ def create_override_settings_dropdown(tabname, row):
     return dropdown
 
 
-def create_ui():
-    main_entry.capture_callbacks()
-    import modules.img2img
-    import modules.txt2img
-
-    reload_javascript()
-
-    parameters_copypaste.reset()
-
-    settings = ui_settings.UiSettings()
-    settings.register_settings()
-
+def _create_generation_interfaces(txt2img, img2img):
     scripts.scripts_current = scripts.scripts_txt2img
     scripts.scripts_txt2img.initialize_scripts(is_img2img=False)
 
@@ -376,7 +365,7 @@ def create_ui():
             ]
 
             txt2img_args = dict(
-                fn=wrap_gradio_gpu_call(modules.txt2img.txt2img, extra_outputs=[None, None, "", ""]),
+                fn=wrap_gradio_gpu_call(txt2img.txt2img, extra_outputs=[None, None, "", ""]),
                 _js="submit",
                 inputs=txt2img_inputs,
                 outputs=txt2img_outputs,
@@ -401,7 +390,7 @@ def create_ui():
 
             txt2img_upscale_inputs = txt2img_inputs[0:1] + [output_panel.gallery, dummy_component_number, output_panel.generation_info] + txt2img_inputs[1:]
             output_panel.button_upscale.click(
-                fn=wrap_gradio_gpu_call(modules.txt2img.txt2img_upscale, extra_outputs=[None, "", ""]),
+                fn=wrap_gradio_gpu_call(txt2img.txt2img_upscale, extra_outputs=[None, "", ""]),
                 _js="submit_txt2img_upscale",
                 inputs=txt2img_upscale_inputs,
                 outputs=[
@@ -759,7 +748,7 @@ def create_ui():
             ] + custom_inputs
 
             img2img_args = dict(
-                fn=wrap_gradio_gpu_call(modules.img2img.img2img, extra_outputs=[None, None, "", ""]),
+                fn=wrap_gradio_gpu_call(img2img.img2img, extra_outputs=[None, None, "", ""]),
                 _js="submit_img2img",
                 inputs=submit_img2img_inputs,
                 outputs=[
@@ -855,6 +844,26 @@ def create_ui():
         forge_toolbar(img2img_interface, "img2img", scripts.scripts_img2img.alwayson_scripts)
 
     scripts.scripts_current = None
+
+    return txt2img_interface, img2img_interface, dummy_component, image_cfg_scale
+
+
+def create_ui():
+    main_entry.capture_callbacks()
+    import modules.img2img
+    import modules.txt2img
+
+    reload_javascript()
+
+    parameters_copypaste.reset()
+
+    settings = ui_settings.UiSettings()
+    settings.register_settings()
+
+    with scripts.ui_build_cache():
+        txt2img_interface, img2img_interface, dummy_component, image_cfg_scale = _create_generation_interfaces(
+            modules.txt2img, modules.img2img
+        )
 
     with gr.Blocks(analytics_enabled=False) as extras_interface:
         ui_postprocessing.create_ui()

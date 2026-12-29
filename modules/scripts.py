@@ -3,6 +3,8 @@ import os
 import re
 import sys
 from collections import namedtuple
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import gradio as gr
@@ -12,6 +14,23 @@ from modules import errors, extensions, paths, script_callbacks, script_loading,
 topological_sort = util.topological_sort
 
 AlwaysVisible = object()
+
+_UI_BUILD_CACHE: ContextVar[dict | None] = ContextVar("ui_build_cache", default=None)
+
+
+@contextmanager
+def ui_build_cache():
+    """Share script data only while building a single pair of generation tabs."""
+    cache = {}
+    token = _UI_BUILD_CACHE.set(cache)
+    try:
+        yield cache
+    finally:
+        _UI_BUILD_CACHE.reset(token)
+
+
+def get_ui_build_cache() -> dict | None:
+    return _UI_BUILD_CACHE.get()
 
 
 class MaskBlendArgs:

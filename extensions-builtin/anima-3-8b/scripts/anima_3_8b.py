@@ -16,6 +16,14 @@ from modules.ui_components import InputAccordion
 STANDARD_LORA_SLOT_COUNT = 4
 
 
+def _ui_names(cache: dict | None, key: str, discover) -> tuple[str, ...]:
+    if cache is None:
+        return tuple(discover())
+    if key not in cache:
+        cache[key] = tuple(discover())
+    return cache[key]
+
+
 def _reset_standard_lora(_params):
     return gr.update(value=NO_STANDARD_LORA)
 
@@ -69,10 +77,12 @@ class Anima3BScript(scripts.Script):
         return scripts.AlwaysVisible
 
     def ui(self, is_img2img: bool, *args, **kwargs):
-        choices = list(adapters())
+        get_cache = getattr(scripts, "get_ui_build_cache", None)
+        cache = get_cache() if get_cache is not None else None
+        choices = list(_ui_names(cache, "anima_3_8b.adapters", adapters))
         if not choices:
             choices = ["Anima-3.8B-expanded_adapter.safetensors"]
-        lora_choices = [NO_STANDARD_LORA, *standard_anima_loras()]
+        lora_names = _ui_names(cache, "anima_3_8b.standard_loras", standard_anima_loras)
         tab_name = "img2img" if is_img2img else "txt2img"
         with InputAccordion(
             False,
@@ -137,7 +147,7 @@ class Anima3BScript(scripts.Script):
             )
             standard_lora = gr.Dropdown(
                 label="Standard Anima LoRA",
-                choices=lora_choices,
+                choices=[NO_STANDARD_LORA, *lora_names],
                 value=NO_STANDARD_LORA,
                 info=(
                     "Complete 28/40/52-block LoRAs from models/Lora. "
@@ -175,7 +185,7 @@ class Anima3BScript(scripts.Script):
                     with gr.Row():
                         additional_lora = gr.Dropdown(
                             label=f"Standard Anima LoRA {slot}",
-                            choices=lora_choices,
+                            choices=[NO_STANDARD_LORA, *lora_names],
                             value=NO_STANDARD_LORA,
                         )
                         additional_lora_strength = gr.Slider(
