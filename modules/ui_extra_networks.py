@@ -104,8 +104,7 @@ def fetch_file(filename: str = "", request: Request = None):
 
     from modules.file_identity import cache_file_identity
 
-    requested_path = Path(filename)
-    filename = str(requested_path.resolve())
+    filename = str(Path(filename).resolve())
     if not os.path.isfile(filename):
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -115,9 +114,6 @@ def fetch_file(filename: str = "", request: Request = None):
     ext = os.path.splitext(filename)[1].lower()[1:]
     if ext not in allowed_preview_extensions():
         raise ValueError(f"File cannot be fetched: {filename}. Extensions allowed: {allowed_preview_extensions()}.")
-
-    if requested_path.is_symlink():
-        raise ValueError(f"File cannot be fetched: {requested_path}. Symbolic links are not allowed.")
 
     stat_result = os.stat(filename)
     identity = cache_file_identity(filename)

@@ -249,19 +249,27 @@ class ExtraNetworkPreviewBoundaryTests(unittest.TestCase):
                     client.get("/thumb", params={"filename": str(path)}, headers=headers)
             identify.assert_not_called()
 
-    def test_thumbnail_rejects_symlinks_before_matching_wildcard(self):
+    def test_thumbnail_rejects_invalid_symlinks_and_serves_valid_internal_symlink(self):
         client = self.thumbnail_client()
         link, target = self.external_link()
+        weights = self.models / "model.safetensors"
+        weights.write_bytes(b"model weights must remain unchanged")
+        disguised = self.models / "disguised.png"
+        disguised.symlink_to(weights)
         internal = self.models / "internal.png"
         internal.write_bytes(target.read_bytes())
         alias = self.models / "alias.png"
         alias.symlink_to(internal)
         with patch("modules.file_identity.cache_file_identity") as identify:
-            for path in (link, alias):
+            for path in (link, disguised):
                 for headers in (None, {"If-None-Match": "*"}):
                     with self.subTest(path=path, headers=headers), self.assertRaises(ValueError):
                         client.get("/thumb", params={"filename": str(path)}, headers=headers)
             identify.assert_not_called()
+        first = client.get("/thumb", params={"filename": str(alias)})
+        self.assertEqual((first.status_code, first.content), (200, internal.read_bytes()))
+        cached = client.get("/thumb", params={"filename": str(alias)}, headers={"If-None-Match": first.headers["etag"]})
+        self.assertEqual((cached.status_code, cached.content), (304, b""))
 
     def test_thumbnail_without_change_time_never_emits_or_matches_an_etag(self):
         client = self.thumbnail_client()
