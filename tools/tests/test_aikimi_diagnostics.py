@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 import tempfile
@@ -305,6 +306,81 @@ class AikimiDiagnosticsTests(unittest.TestCase):
             )
         )
         self.assertTrue(config["dependencies"])
+
+    def build_settings(self):
+        import gradio as gr
+
+        from tools.tests.test_gpu_ownership import load_function
+
+        # Exercise the real Settings layout without importing the model backends.
+        prepare_event = load_function("modules/gradio_extensions.py", "_prepare_event_kwargs", {})
+
+        def compatible(component, event_name):
+            def build(*args, tooltip=None, **kwargs):
+                control = component(*args, **kwargs)
+                event = getattr(control, event_name)
+                setattr(control, event_name, lambda *a, **kw: event(*a, **prepare_event(kw)))
+                return control
+
+            return build
+
+        controls = SimpleNamespace(**vars(gr))
+        controls.Button = compatible(gr.Button, "click")
+        controls.TabItem = compatible(gr.TabItem, "select")
+        namespace = {
+            "gr": controls,
+            "aikimi_diagnostics": diagnostics,
+            "opts": mock.Mock(data_labels={}, quicksettings_list=[]),
+            "options_section": lambda section, items: items,
+            "shared_items": SimpleNamespace(callbacks_order_settings=lambda: {}),
+            "shared": SimpleNamespace(html=lambda _: "", state=SimpleNamespace(request_restart=lambda: None)),
+            "sd_models": mock.Mock(),
+        }
+        settings = SimpleNamespace()
+        create_ui = load_function("modules/ui_settings.py", "create_ui", namespace)
+        create_ui(settings, mock.Mock(), None)
+        self.addCleanup(settings.interface.close)
+        return settings.interface
+
+    def test_diagnostics_run_only_on_tab_selection_and_refresh(self):
+        paths = self.paths(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        loras = paths.models_root / "Lora"
+        loras.mkdir(parents=True)
+        with (
+            mock.patch.object(diagnostics, "default_paths", return_value=paths),
+            mock.patch.object(diagnostics, "system_checks", return_value=()),
+            mock.patch.object(
+                diagnostics, "render_diagnostics_html", autospec=True, side_effect=diagnostics.render_diagnostics_html
+            ) as render,
+        ):
+            demo = self.build_settings()
+            render.assert_not_called()
+            config = demo.get_config_file()
+            ids = {c["props"].get("elem_id"): c["id"] for c in config["components"]}
+            output = ids["aikimi_system_check"]
+            for dependency in config["dependencies"]:
+                if any(event == "load" for _, event in dependency["targets"]):
+                    self.assertNotIn(output, dependency["outputs"])
+                    asyncio.run(demo.process_api(dependency["id"], inputs=[]))
+            render.assert_not_called()
+
+            select = ("settings_tab_diagnostics", "select")
+            refresh = ("aikimi_diagnostics_refresh", "click")
+            for count, (control, event) in enumerate((select, refresh, select), start=1):
+                with self.subTest(event=event, count=count):
+                    target = (ids[control], event)
+                    matches = [d for d in config["dependencies"] if target in d["targets"]]
+                    self.assertEqual(len(matches), 1)
+                    dependency = matches[0]
+                    self.assertEqual(dependency["inputs"], [])
+                    self.assertEqual(dependency["outputs"], [output])
+                    self.assertIs(dependency["queue"], False)
+                    self.assertEqual(dependency["show_progress"], "hidden")
+                    (loras / f"sample-{count}.safetensors").touch()
+                    result = asyncio.run(demo.process_api(dependency["id"], inputs=[]))
+                    render.assert_called_once()
+                    self.assertIn(f"LoRA {count} 件", result["data"][0])
+                    render.reset_mock()
 
     def test_security_check_reports_local_remote_and_invalid_remote_modes(self):
         local = SimpleNamespace(
