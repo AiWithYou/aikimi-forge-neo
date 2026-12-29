@@ -115,15 +115,46 @@ class AnnotationUiTests(unittest.TestCase):
             None,
             True,
         ]
-        with patch.object(self.ui.STUDIO, "start", return_value="accepted") as submit:
+        with (
+            patch.object(self.ui.STUDIO, "start", return_value="accepted") as submit,
+            patch.object(Image.Image, "save", autospec=True, side_effect=Image.Image.save) as saved,
+        ):
             result = asyncio.run(demo.call_function(function_id, values, requests=self.request))
         self.assertEqual(result["prediction"][0], "accepted")
+        self.assertEqual([Path(item.args[1]).name for item in saved.call_args_list], ["marks.png"])
+        self.assertEqual(background.getpixel((0, 0)), (10, 20, 30, 255))
         generation, owner = submit.call_args.args
         self.assertEqual(owner, ":browser-owner")
         self.assertEqual(generation.annotation_reference, 1)
         self.assertTrue(generation.rewrite_prompt)
         self.assertEqual(len(generation.annotation_layers), 1)
         self.assertFalse(Path(generation.annotation_layers[0]).exists())
+
+    def test_canvas_rejects_missing_or_changed_background_before_submission(self):
+        with (
+            Image.open(self.source) as background,
+            Image.open(self.layer) as foreground,
+            patch.object(self.ui.STUDIO, "start") as submit,
+        ):
+            background.putpixel((0, 0), (11, 20, 30, 255))
+            for value, message in ((None, "編集元を読み込み直して"), (background, "画像が変わり")):
+                with self.subTest(message=message):
+                    result = self.ui.start_canvas(
+                        "edit",
+                        self.gallery,
+                        "1024x1024",
+                        False,
+                        "int8",
+                        "offload",
+                        "42",
+                        40,
+                        self.request,
+                        str(self.source),
+                        value,
+                        foreground,
+                    )
+                    self.assertIn(message, result[1])
+                    submit.assert_not_called()
 
     def test_empty_editor_keeps_ordinary_generation(self):
         with patch.object(self.ui.STUDIO, "start", return_value="accepted") as submit:
