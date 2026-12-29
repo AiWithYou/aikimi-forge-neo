@@ -241,6 +241,8 @@ class ExtraNetworksPage:
         tabname: str,
         item: dict,
         template: str | None = None,
+        *,
+        allowed_directories: list[str] | None = None,
     ) -> str | dict:
         """Generates HTML for a single ExtraNetworks Item.
 
@@ -248,6 +250,7 @@ class ExtraNetworksPage:
             tabname: The name of the active tab.
             item: Dictionary containing item information.
             template: Optional template string to use.
+            allowed_directories: Preview directories shared by the current view.
 
         Returns:
             If a template is passed: HTML string generated for this item.
@@ -300,7 +303,9 @@ class ExtraNetworksPage:
 
         local_path = ""
         filename = item.get("filename", "")
-        for reldir in self.allowed_directories_for_previews():
+        if allowed_directories is None:
+            allowed_directories = self.allowed_directories_for_previews()
+        for reldir in allowed_directories:
             absdir = os.path.abspath(reldir)
 
             if filename.startswith(absdir):
@@ -409,7 +414,9 @@ class ExtraNetworksPage:
         ul = f"<ul class='tree-list tree-list--subgroup' hidden>{content}</ul>"
         return "<li class='tree-list-item tree-list-item--has-subitem' data-tree-entry-type='dir'>" f"{btn}{ul}" "</li>"
 
-    def create_tree_file_item_html(self, tabname: str, file_path: str, item: dict) -> str:
+    def create_tree_file_item_html(
+        self, tabname: str, file_path: str, item: dict, *, allowed_directories: list[str] | None = None
+    ) -> str:
         """Generates HTML for a file item in the tree.
 
         The generated HTML is of the format:
@@ -424,11 +431,12 @@ class ExtraNetworksPage:
             tabname: The name of the active tab.
             file_path: The path to the file for this item.
             item: Dictionary containing the item information.
+            allowed_directories: Preview directories shared by the current view.
 
         Returns:
             HTML formatted string.
         """
-        item_html_args = self.create_item_html(tabname, item)
+        item_html_args = self.create_item_html(tabname, item, allowed_directories=allowed_directories)
         action_buttons = "".join(
             [
                 item_html_args["copy_path_button"],
@@ -501,7 +509,7 @@ class ExtraNetworksPage:
 
             for k, v in sorted(data.items(), key=lambda x: shared.natural_sort_key(x[0])):
                 if isinstance(v, (ExtraNetworksItem,)):
-                    _file_li.append(self.create_tree_file_item_html(tabname, k, v.item))
+                    _file_li.append(self.create_tree_file_item_html(tabname, k, v.item, allowed_directories=roots))
                 else:
                     _dir_li.append(self.create_tree_dir_item_html(tabname, k, _build_tree(v)))
 
@@ -572,8 +580,10 @@ class ExtraNetworksPage:
             HTML formatted string.
         """
         res = []
-        for item in self.items.values():
-            res.append(self.create_item_html(tabname, item, self.card_tpl))
+        if self.items:
+            allowed_directories = self.allowed_directories_for_previews()
+            for item in self.items.values():
+                res.append(self.create_item_html(tabname, item, self.card_tpl, allowed_directories=allowed_directories))
 
         if not res:
             if none_message:
