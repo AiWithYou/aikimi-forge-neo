@@ -62,8 +62,13 @@ def _synchronized(method):
     return call
 
 
-def _read_control_json(path, is_running=None):
+def _read_control_json(path, is_running=None, *, claim_as=None):
     """Retry brief Windows sharing conflicts without hiding a failed worker."""
+    if claim_as is not None:
+        # Claim before reading so a new command published during the read survives.
+        # If the move is blocked, read in place and let the ID check reject repeats.
+        with contextlib.suppress(OSError):
+            path = path.replace(claim_as)
     deadline = time.monotonic() + 1.0
     while True:
         try:
@@ -155,6 +160,11 @@ class ResidentWorker:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text("", encoding="utf-8")
         self.log_path = log_path
+        if reused:
+            # Only the previous reply can exist before we publish this command.
+            # A locked reply is still safe to leave for result()'s ID check.
+            with contextlib.suppress(OSError):
+                (self.directory / "response.json").unlink()
         atomic_json(
             self.directory / "command.json",
             {
@@ -367,13 +377,14 @@ def _serve_commands(script, directory, stdout, stderr):
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    command_path = directory / "command.json"
+    active_path = directory / "active-command.json"
     last = None
     while True:
-        command_path = directory / "command.json"
         if not command_path.exists():
             time.sleep(0.1)
             continue
-        command = _read_control_json(command_path)
+        command = _read_control_json(command_path, claim_as=active_path)
         if command["id"] == last:
             time.sleep(0.1)
             continue
