@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps
@@ -64,27 +64,29 @@ def _rgba(path: str, *, layer: bool = False) -> Image.Image:
         raise QwenImage21Error(f"描画画像を読み込めません: {exc}") from exc
 
 
-def _layers(paths) -> tuple[tuple[str, ...], list[tuple[int, int]], tuple[int, int, int, int] | None]:
+def _checked_layer_paths(paths) -> tuple[str, ...]:
     if not isinstance(paths, (tuple, list)) or len(paths) > MAX_ANNOTATION_LAYERS:
         raise QwenImage21Error(f"描画レイヤーは最大{MAX_ANNOTATION_LAYERS}枚です。")
-    checked = validate_images(paths)
+    return validate_images(paths)
+
+
+def _extend_bounds(bounds, layer: Image.Image) -> tuple[int, int, int, int] | None:
+    box = layer.getchannel("A").getbbox()
+    if box is None:
+        return bounds
+    if bounds is None:
+        return box
+    return min(bounds[0], box[0]), min(bounds[1], box[1]), max(bounds[2], box[2]), max(bounds[3], box[3])
+
+
+def _layers(paths) -> tuple[tuple[str, ...], list[tuple[int, int]], tuple[int, int, int, int] | None]:
+    checked = _checked_layer_paths(paths)
     sizes = []
     bounds = None
     for path in checked:
         with _rgba(path, layer=True) as image:
             sizes.append(image.size)
-            box = image.getchannel("A").getbbox()
-            if box is not None:
-                bounds = (
-                    box
-                    if bounds is None
-                    else (
-                        min(bounds[0], box[0]),
-                        min(bounds[1], box[1]),
-                        max(bounds[2], box[2]),
-                        max(bounds[3], box[3]),
-                    )
-                )
+            bounds = _extend_bounds(bounds, image)
     return checked, sizes, bounds
 
 
@@ -159,22 +161,51 @@ def snapshot_annotation(
         raise QwenImage21Error("描画対象の参照番号が不正です。")
     directory = Path(jobdir)
     original = inside(directory, Path(paths[index]))
-    checked, bounds = validate_annotation_layers(str(original), layers)
+    reference = validate_images([str(original)])[0]
+    checked = _checked_layer_paths(layers)
+    if not checked:
+        raise QwenImage21Error("描画がありません。対象を囲むか、描画指定を解除してください。")
     number = index + 1
-    annotated = inside(directory, directory / f"reference-{number:02d}-annotated.png")
-    if annotated in [Path(path).resolve() for path in paths]:
-        raise QwenImage21Error("描画付き画像と元の参照画像の保存先が重複しています。")
-    saved_layers = []
-    with _rgba(str(original)) as composite:
-        for layer_number, path in enumerate(checked, 1):
-            destination = inside(directory, directory / f"annotation-{number:02d}-layer-{layer_number:02d}.png")
-            if destination in [Path(value).resolve() for value in paths]:
+    resolved_paths = {Path(path).resolve() for path in paths}
+    bounds = None
+    size_mismatch = False
+    layer_conflict = False
+    outputs = []
+    try:
+        with closing(_rgba(reference)) as composite:
+            for layer_number, path in enumerate(checked, 1):
+                with closing(_rgba(path, layer=True)) as layer:
+                    bounds = _extend_bounds(bounds, layer)
+                    if layer.size != composite.size:
+                        size_mismatch = True
+                    # Keep checking later layers so input errors take precedence over output conflicts.
+                    if size_mismatch or layer_conflict:
+                        continue
+                    filename = f"annotation-{number:02d}-layer-{layer_number:02d}.png"
+                    destination = inside(directory, directory / filename)
+                    if destination in resolved_paths:
+                        layer_conflict = True
+                        continue
+                    outputs.append(destination)
+                    layer.save(destination, format="PNG")
+                    composite.alpha_composite(layer)
+            if bounds is None:
+                raise QwenImage21Error("描画がありません。対象を囲むか、描画指定を解除してください。")
+            if size_mismatch:
+                raise QwenImage21Error("描画レイヤーと参照画像のサイズが一致しません。対象を読み込み直してください。")
+            annotated = inside(directory, directory / f"reference-{number:02d}-annotated.png")
+            if annotated in resolved_paths:
+                raise QwenImage21Error("描画付き画像と元の参照画像の保存先が重複しています。")
+            if layer_conflict:
                 raise QwenImage21Error("描画レイヤーと元の参照画像の保存先が重複しています。")
-            with _rgba(path, layer=True) as layer:
-                layer.save(destination, format="PNG")
-                composite.alpha_composite(layer)
-            saved_layers.append(str(destination))
-        composite.save(annotated, format="PNG")
+            saved_layers = [str(path) for path in outputs]
+            outputs.append(annotated)
+            composite.save(annotated, format="PNG")
+    except BaseException:
+        for output in outputs:
+            with suppress(OSError):
+                output.unlink()
+        raise
     model_paths = list(paths)
     model_paths[index] = str(annotated)
     instruction = (

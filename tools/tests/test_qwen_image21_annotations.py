@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import call, patch
+from zlib import crc32
 
 from PIL import Image, ImageDraw
 
@@ -128,9 +131,13 @@ class AnnotationTests(unittest.TestCase):
         for fields in invalid:
             with self.subTest(fields=fields), self.assertRaises(core.QwenImage21Error):
                 core.Request("edit", input_images=tuple(self.paths), **fields).resolved()
-        request = core.Request(
-            "edit", input_images=tuple(self.paths), annotation_reference=0, annotation_layers=(str(self.layer),)
-        ).resolved()
+        with patch.object(
+            annotations, "validate_annotation_layers", wraps=annotations.validate_annotation_layers
+        ) as check:
+            request = core.Request(
+                "edit", input_images=tuple(self.paths), annotation_reference=0, annotation_layers=(str(self.layer),)
+            ).resolved()
+        check.assert_called_once_with(str(self.first), (str(self.layer),))
         self.assertEqual(request.annotation_reference, 0)
         self.assertEqual(request.annotation_layers, (str(self.layer),))
 
@@ -139,18 +146,32 @@ class AnnotationTests(unittest.TestCase):
         job = self.root / "job"
         job.mkdir()
         clean = core.copy_inputs(self.paths, job)
-        model, suffix, info = annotations.snapshot_annotation(clean, 1, (str(self.layer),), job)
+        with patch.object(annotations, "_rgba", wraps=annotations._rgba) as decode:
+            model, suffix, info = annotations.snapshot_annotation(clean, 1, (str(self.layer),), job)
+        self.assertEqual(decode.call_args_list, [call(clean[1]), call(str(self.layer), layer=True)])
         self.assertEqual(model[0], clean[0])
         self.assertEqual(model[1], str(job / "reference-02-annotated.png"))
         self.assertEqual(len(model), len(self.paths))
         self.assertIn("Image 2", suffix)
         self.assertIn("remove the annotation marks", suffix)
-        self.assertEqual(info["reference_index"], 2)
-        self.assertEqual(info["bounds"], [2, 1, 6, 4])
-        self.assertEqual(info["original_path"], clean[1])
+        saved_layer = job / "annotation-02-layer-01.png"
+        self.assertEqual(
+            info,
+            {
+                "reference_index": 2,
+                "original_path": clean[1],
+                "annotated_path": model[1],
+                "layer_paths": [str(saved_layer)],
+                "bounds": [2, 1, 6, 4],
+            },
+        )
+        self.assertEqual(saved_layer.read_bytes(), self.layer.read_bytes())
         self.assertEqual([Path(path).read_bytes() for path in self.paths], original_bytes)
         with Image.open(clean[1]) as original, Image.open(self.layer) as layer:
             expected = Image.alpha_composite(original, layer)
+            png = BytesIO()
+            expected.save(png, format="PNG")
+            self.assertEqual(Path(model[1]).read_bytes(), png.getvalue())
             with Image.open(model[1]) as generated:
                 self.assertEqual(generated.mode, "RGBA")
                 self.assertEqual(generated.tobytes(), expected.tobytes())
@@ -170,12 +191,102 @@ class AnnotationTests(unittest.TestCase):
         job = self.root / "job"
         job.mkdir()
         clean = core.copy_inputs(self.paths, job)
-        model, _, info = annotations.snapshot_annotation(clean, 0, (str(self.layer), str(second_layer)), job)
+        layers = (str(self.layer), str(second_layer))
+        with patch.object(annotations, "_rgba", wraps=annotations._rgba) as decode:
+            model, _, info = annotations.snapshot_annotation(clean, 0, layers, job)
+        self.assertEqual(decode.call_args_list, [call(clean[0]), *(call(path, layer=True) for path in layers)])
+        self.assertEqual([Path(p).read_bytes() for p in info["layer_paths"]], [Path(p).read_bytes() for p in layers])
         self.assertEqual(info["bounds"], [2, 1, 8, 6])
         with Image.open(clean[0]) as base, Image.open(self.layer) as first, Image.open(second_layer) as second:
             expected = Image.alpha_composite(Image.alpha_composite(base, first), second)
-            with Image.open(model[0]) as generated:
-                self.assertEqual(generated.tobytes(), expected.tobytes())
+            png = BytesIO()
+            expected.save(png, format="PNG")
+            self.assertEqual(Path(model[0]).read_bytes(), png.getvalue())
+
+    def test_snapshot_validates_target_and_layer_list_before_decoding(self):
+        layers = (str(self.layer),)
+        with patch.object(annotations, "_rgba") as decode:
+            for index, values, message in (
+                (-1, layers, "参照番号"),
+                (True, layers, "参照番号"),
+                (len(self.paths), layers, "参照番号"),
+                (0, str(self.layer), "最大8"),
+                (0, layers * 9, "最大8"),
+                (0, (), "描画がありません"),
+            ):
+                with self.subTest(index=index, values=values), self.assertRaisesRegex(core.QwenImage21Error, message):
+                    annotations.snapshot_annotation(self.paths, index, values, self.root)
+            decode.assert_not_called()
+
+    def _files(self):
+        return {path.name: path.read_bytes() for path in self.root.iterdir()}
+
+    def test_snapshot_rejects_invalid_layers_without_leaving_files(self):
+        opaque, wrong, blank, broken = (self.root / name for name in ("rgb.png", "size.png", "blank.png", "broken.png"))
+        Image.new("RGB", (8, 6), "red").save(opaque)
+        Image.new("RGBA", (6, 8), "red").save(wrong)
+        Image.new("RGBA", (6, 8)).save(blank)
+        # Keep the PNG checksum valid so verification passes and decoding fails.
+        data = bytearray(self.layer.read_bytes())
+        start = data.index(b"IDAT")
+        end = start + 4 + int.from_bytes(data[start - 4 : start])
+        data[start + 4] = 0
+        data[end : end + 4] = crc32(data[start:end]).to_bytes(4)
+        broken.write_bytes(data)
+        originals = self._files()
+        for layers, message in (
+            ((self.layer, opaque), "アルファ"),
+            ((self.layer, wrong), "サイズが一致しません"),
+            ((self.layer, broken), "描画画像を読み込めません"),
+            ((self.empty, self.empty), "描画がありません"),
+            ((self.empty, blank), "描画がありません"),
+            ((wrong, opaque), "アルファ"),
+            ((wrong, broken), "描画画像を読み込めません"),
+        ):
+            with self.subTest(layers=layers):
+                with self.assertRaisesRegex(core.QwenImage21Error, message):
+                    annotations.snapshot_annotation(self.paths, 0, tuple(map(str, layers)), self.root)
+                self.assertEqual(self._files(), originals)
+
+    def test_snapshot_preserves_references_and_error_priority_on_output_conflicts(self):
+        layer = self.root / "annotation-01-layer-02.png"
+        annotated = self.root / "reference-01-annotated.png"
+        wrong = self.root / "size.png"
+        Image.new("RGBA", (6, 8), "red").save(wrong)
+        strokes = (self.layer, self.layer)
+        for conflicts, layers, message in (
+            ((layer,), strokes, "描画レイヤーと元の参照画像"),
+            ((annotated,), strokes, "描画付き画像と元の参照画像"),
+            ((layer, annotated), strokes, "描画付き画像と元の参照画像"),
+            ((layer, annotated), (self.empty, self.empty), "描画がありません"),
+            ((layer, annotated), (*strokes, wrong), "サイズが一致しません"),
+        ):
+            with self.subTest(conflicts=conflicts, layers=layers):
+                for path in conflicts:
+                    path.write_bytes(self.second.read_bytes())
+                paths = [str(self.first), *map(str, conflicts)]
+                originals = self._files()
+                with self.assertRaisesRegex(core.QwenImage21Error, message):
+                    annotations.snapshot_annotation(paths, 0, tuple(map(str, layers)), self.root)
+                self.assertEqual(self._files(), originals)
+                for path in conflicts:
+                    path.unlink()
+
+    def test_snapshot_removes_partial_files_on_interrupted_save(self):
+        save = Image.Image.save
+        originals = self._files()
+        for name in ("annotation-01-layer-02.png", "reference-01-annotated.png"):
+
+            def interrupted(image, path, *, format, target=name):
+                if path.name == target:
+                    path.write_bytes(b"partial")
+                    raise KeyboardInterrupt
+                save(image, path, format=format)
+
+            with self.subTest(name=name), patch.object(Image.Image, "save", interrupted):
+                with self.assertRaises(KeyboardInterrupt):
+                    annotations.snapshot_annotation(self.paths, 0, (str(self.layer),) * 2, self.root)
+                self.assertEqual(self._files(), originals)
 
     def test_snapshot_rejects_clean_file_outside_job(self):
         job = self.root / "job"
