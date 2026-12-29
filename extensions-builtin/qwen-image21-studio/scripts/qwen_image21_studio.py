@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import html
+import os
 import re
 import subprocess
 import sys
+import threading
 import time
-from contextlib import closing
+from collections import OrderedDict
+from contextlib import closing, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -40,6 +43,8 @@ from modules_forge.studio_dimensions import custom_dimensions
 RUNTIME = Path(script_path) / "models" / "Qwen-Image-2.1"
 STUDIO = get_studio(RUNTIME, Path(data_path) / "outputs" / "qwen-image-2.1")
 PRIVATE = {"api_visibility": "private", "show_progress": "hidden"}
+_CANVAS_PREVIEWS = OrderedDict()
+_CANVAS_PREVIEW_LOCK = threading.Lock()
 RESOLUTIONS = [
     ("1024 × 1024 · 1:1", "1024x1024"),
     ("960 × 1280 · 3:4 · 縦長", "960x1280"),
@@ -114,13 +119,17 @@ def remove_reference(gallery, selected):
 
 
 def open_annotation(gallery, selected):
+    return _open_annotation(gallery, selected, annotation_preview)
+
+
+def _open_annotation(gallery, selected, preview):
     paths = reference_paths(gallery)
     if len(paths) == 1:
         selected = 0
     if not isinstance(selected, int) or not 0 <= selected < len(paths):
         raise gr.Error("大きく表示する参照画像を選んでください。")
     path = paths[selected]
-    background = annotation_preview(path)
+    background = preview(path)
     return (
         path,
         gr.update(value=background, label=f"Image {selected + 1} · 編集する画像"),
@@ -133,6 +142,10 @@ def close_annotation():
 
 
 def refresh_references(gallery, annotation_target):
+    return _refresh_references(gallery, annotation_target, annotation_preview)
+
+
+def _refresh_references(gallery, annotation_target, preview):
     # Keep removal available even if one upload exceeds the ten-reference limit.
     paths = [str(value[0] if isinstance(value, (tuple, list)) else value) for value in (gallery or [])]
     if annotation_target:
@@ -147,7 +160,7 @@ def refresh_references(gallery, annotation_target):
         except QwenImage21Error:
             pass
     elif len(paths) == 1:
-        target, editor, panel = open_annotation(paths, 0)
+        target, editor, panel = _open_annotation(paths, 0, preview)
         return reference_controls_visibility(paths), target, editor, panel
     return reference_controls_visibility(paths), *close_annotation()
 
@@ -162,8 +175,12 @@ def result_path(identifier, request: gr.Request, variant="preferred"):
 
 
 def continue_edit(identifier, request: gr.Request, variant="preferred"):
+    return _continue_edit(identifier, request, variant, annotation_preview)
+
+
+def _continue_edit(identifier, request, variant, preview):
     path = str(result_path(identifier, request, variant))
-    target, editor, panel = open_annotation([path], 0)
+    target, editor, panel = _open_annotation([path], 0, preview)
     return (
         update_reference_gallery([path]),
         0,
@@ -503,6 +520,59 @@ def _assistant_html(identifier, state):
     )
 
 
+def _save_canvas_preview(path, cache_dir):
+    with closing(annotation_preview(path)) as preview:
+        saved = gr.processing_utils.save_pil_to_cache(preview, cache_dir, format="png")
+    return Path(saved).resolve()
+
+
+def _canvas_cache_dir():
+    ui_tempdir = sys.modules.get("modules.ui_tempdir")
+    if ui_tempdir is not None and gr.processing_utils.save_pil_to_cache is ui_tempdir.save_pil_to_file:
+        opts = getattr(ui_tempdir._shared_module(), "opts", None)
+    else:
+        opts = getattr(sys.modules.get("modules.shared"), "opts", None)
+    return getattr(opts, "temp_dir", "") or gr.utils.get_upload_folder()
+
+
+def cached_canvas_preview(path):
+    """Share the opaque PNG between guide and mask, never the live PIL buffer."""
+    from modules.file_identity import cache_file_identity
+    from modules_forge.forge_canvas.canvas import CachedCanvasFile
+
+    cache_dir = _canvas_cache_dir()
+    # Serialize the miss as well so simultaneous callbacks write just one PNG.
+    with _CANVAS_PREVIEW_LOCK:
+        try:
+            resolved = os.path.realpath(path)
+            before = cache_file_identity(resolved)
+        except OSError:
+            before = None
+        if before is None or before[-1] is None:
+            return CachedCanvasFile(_save_canvas_preview(path, cache_dir))
+
+        key = (os.path.normcase(resolved), os.path.normcase(os.path.abspath(cache_dir)), before)
+        cached = _CANVAS_PREVIEWS.get(key)
+        if cached is not None:
+            cached_path, cached_identity = cached
+            with suppress(OSError):
+                if cached_path.is_file() and cache_file_identity(cached_path) == cached_identity:
+                    _CANVAS_PREVIEWS.move_to_end(key)
+                    return CachedCanvasFile(cached_path)
+            del _CANVAS_PREVIEWS[key]
+
+        saved_path = _save_canvas_preview(path, cache_dir)
+        try:
+            saved_identity = cache_file_identity(saved_path) if cache_file_identity(resolved) == before else None
+        except OSError:
+            saved_identity = None
+        if saved_identity is not None and saved_identity[-1] is not None:
+            _CANVAS_PREVIEWS[key] = (saved_path, saved_identity)
+            if len(_CANVAS_PREVIEWS) > 16:
+                _CANVAS_PREVIEWS.popitem(last=False)
+        return CachedCanvasFile(saved_path)
+
+
 def _canvas_updates(editor):
     if editor is None:
         return None, None, ""
@@ -512,13 +582,13 @@ def _canvas_updates(editor):
 
 
 def open_canvas(gallery, selected):
-    target, editor, panel = open_annotation(gallery, selected)
+    target, editor, panel = _open_annotation(gallery, selected, cached_canvas_preview)
     background, foreground, title = _canvas_updates(editor)
     return target, background, foreground, panel, title
 
 
 def refresh_canvas(gallery, target):
-    controls, target, editor, panel = refresh_references(gallery, target)
+    controls, target, editor, panel = _refresh_references(gallery, target, cached_canvas_preview)
     background, foreground, title = _canvas_updates(editor)
     return controls, target, background, foreground, panel, title
 
@@ -529,7 +599,9 @@ def close_canvas():
 
 
 def continue_canvas(identifier, request: gr.Request, variant="preferred"):
-    gallery, selected, controls, target, editor, panel, view = continue_edit(identifier, request, variant)
+    gallery, selected, controls, target, editor, panel, view = _continue_edit(
+        identifier, request, variant, cached_canvas_preview
+    )
     background, foreground, title = _canvas_updates(editor)
     return gallery, selected, controls, target, background, foreground, panel, title, view
 
@@ -705,7 +777,7 @@ def refresh_mask(gallery, annotation_target, current_target):
         if not paths or annotation_target not in paths:
             return "", None, None, None
         index = paths.index(annotation_target)
-    return paths[index], annotation_preview(paths[index]), None, None
+    return paths[index], cached_canvas_preview(paths[index]), None, None
 
 
 def result_variants(identifier, request: gr.Request, current_identifier=""):

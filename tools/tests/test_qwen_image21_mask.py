@@ -4,19 +4,25 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import call, patch
 
 import gradio as gr
 from PIL import Image, ImageChops, ImageDraw, PngImagePlugin
 
+from modules import file_identity
+from modules_forge.forge_canvas.canvas import LogicalImage
 from modules_forge.qwen_image21 import annotations, core, service
 from tools.tests.test_qwen_image21_service import (
     FakeResident,
@@ -26,6 +32,203 @@ from tools.tests.test_qwen_image21_service import (
     isolate_local_assets,
     load_ui,
 )
+
+
+class CanvasPreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="qwen-preview-"))).resolve()
+        self.enterContext(patch.dict(os.environ, GRADIO_TEMP_DIR=str(self.root / "cache")))
+        self.shared_opts = SimpleNamespace(
+            temp_dir="",
+            forge_canvas_plain=False,
+            forge_canvas_plain_color="#808080",
+            forge_canvas_toolbar_always=False,
+            forge_canvas_height=512,
+            forge_canvas_consistent_brush=False,
+        )
+        shared_stub = SimpleNamespace(opts=self.shared_opts, demo=None)
+        self.enterContext(patch.dict(sys.modules, {"modules.shared": shared_stub}))
+        if (ui_tempdir := sys.modules.get("modules.ui_tempdir")) is not None:
+            self.enterContext(patch.object(ui_tempdir, "_shared_module", return_value=shared_stub))
+        isolate_local_assets(self, self.root)
+        self.ui = load_ui()
+        self.source = self.root / "source.png"
+        with Image.new("RGBA", (32, 24), (12, 34, 56, 72)) as image:
+            image.putpixel((0, 0), (98, 76, 54, 0))
+            image.save(self.source, compress_level=0)
+        self.preview = self.enterContext(
+            patch.object(self.ui, "annotation_preview", wraps=annotations.annotation_preview)
+        )
+        self.save = self.enterContext(
+            patch.object(gr.processing_utils, "save_pil_to_cache", wraps=gr.processing_utils.save_pil_to_cache)
+        )
+
+    def background(self):
+        return self.ui.open_canvas([self.source], 0)[1]
+
+    def test_guide_and_mask_share_one_png_and_reuse_it_when_switching_back(self):
+        blocks = self.ui.on_ui_tabs()[0][0]
+        guide, mask = (
+            next(event.outputs[1] for event in blocks.fns.values() if event.fn is callback)
+            for callback in (self.ui.open_canvas, self.ui.refresh_mask)
+        )
+        other = self.root / "other.png"
+        with Image.new("RGB", (32, 24), "blue") as image:
+            image.save(other)
+        gallery = [str(self.source), str(other)]
+
+        def select(index, previous):
+            target, background, *_ = self.ui.open_canvas(gallery, index)
+            guide_payload = guide.postprocess(background)
+            mask_background = self.ui.refresh_mask(gallery, target, previous)[1]
+            return guide_payload, mask.postprocess(mask_background)
+
+        first, painted = select(0, "")
+        self.assertEqual((self.preview.call_count, self.save.call_count), (1, 1))
+        self.assertEqual(first, painted)
+        self.assertTrue(first.startswith("forge-file:"))
+        with annotations.annotation_preview(str(self.source)) as expected:
+            for component in (guide, mask):
+                with component.preprocess(first) as actual:
+                    self.assertEqual(actual.mode, "RGBA")
+                    self.assertEqual(actual.tobytes(), expected.tobytes())
+        with self.assertRaisesRegex(ValueError, "cache file"):
+            LogicalImage(numpy=False, file_transport=True).preprocess(first)
+        self.assertNotEqual(select(1, gallery[0])[0], first)
+        self.preview.reset_mock()
+        self.save.reset_mock()
+        reselected_guide, reselected_mask = select(0, gallery[1])
+        self.assertEqual(reselected_guide, reselected_mask)
+        self.assertNotEqual(reselected_guide, first)
+        self.assertEqual(
+            json.loads(reselected_guide.removeprefix("forge-file:"))["path"],
+            json.loads(first.removeprefix("forge-file:"))["path"],
+        )
+        self.preview.assert_not_called()
+        self.save.assert_not_called()
+
+    def test_canvas_callbacks_share_the_file_while_editor_callbacks_return_pil_images(self):
+        request = gr.Request(session_hash="browser")
+        gallery = [str(self.source)]
+        with patch.object(self.ui.STUDIO, "artifact", return_value=self.source):
+            background = self.ui.refresh_canvas(gallery, "")[2]
+            self.assertEqual(self.ui.continue_canvas("job", request)[4], background)
+            self.assertEqual(self.background(), background)
+            self.preview.assert_called_once_with(str(self.source))
+            self.save.assert_called_once()
+            with self.assertRaises(ValueError):
+                self.save.call_args.args[0].getpixel((0, 0))
+            for editor in (
+                self.ui.open_annotation(gallery, 0)[1],
+                self.ui.refresh_references(gallery, "")[2],
+                self.ui.continue_edit("job", request)[4],
+            ):
+                with editor["value"] as image:
+                    self.assertIsInstance(image, Image.Image)
+                    self.assertEqual(image.mode, "RGBA")
+
+    def test_same_size_and_mtime_replacement_invalidates_the_source(self):
+        before = self.source.stat()
+        old = self.background()
+        with Image.new("RGBA", (32, 24), "blue") as image:
+            image.save(self.source, compress_level=0)
+        os.utime(self.source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = self.source.stat()
+        self.assertEqual((before.st_size, before.st_mtime_ns), (after.st_size, after.st_mtime_ns))
+        new = self.background()
+        self.assertNotEqual(old.path, new.path)
+        with Image.open(new.path) as actual:
+            self.assertEqual(actual.getpixel((0, 0)), (0, 0, 255, 255))
+
+    def test_deleted_or_modified_cached_file_is_rebuilt(self):
+        path = self.background().path
+        expected = path.read_bytes()
+        path.unlink()
+        rebuilt = self.background().path
+        self.assertEqual(rebuilt.read_bytes(), expected)
+        before = rebuilt.stat()
+        rebuilt.write_bytes(b"!" * before.st_size)
+        os.utime(rebuilt, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(self.background().path.read_bytes(), expected)
+        self.assertEqual((self.preview.call_count, self.save.call_count), (3, 3))
+
+    def test_unreliable_source_or_output_identity_prevents_reuse(self):
+        identity = file_identity.cache_file_identity
+        for source, error in product((True, False), (True, False)):
+
+            def unavailable(path, source=source, error=error):
+                stamp = identity(path)
+                if (Path(path) == self.source) != source:
+                    return stamp
+                if error:
+                    raise OSError("identity unavailable")
+                return (*stamp[:-1], None)
+
+            with (
+                self.subTest(source=source, error=error),
+                patch.object(file_identity, "cache_file_identity", unavailable),
+            ):
+                self.save.reset_mock()
+                self.assertTrue(self.background().path.is_file())
+                self.assertTrue(self.background().path.is_file())
+                self.assertEqual(self.save.call_count, 2)
+
+    def test_source_changed_during_read_is_not_cached(self):
+        identity = file_identity.cache_file_identity
+        initial = identity(self.source)
+        calls = 0
+
+        def changed(path):
+            nonlocal calls
+            if Path(path) == self.source:
+                calls += 1
+                if calls == 2:
+                    return (*initial[:-1], initial[-1] + 1)
+            return identity(path)
+
+        with patch.object(file_identity, "cache_file_identity", changed):
+            self.background()
+            self.background()
+        self.assertEqual(self.save.call_count, 2)
+
+    def test_cache_directory_follows_forge_settings_and_gradio_environment(self):
+        original = self.background()
+        self.assertTrue(original.path.is_relative_to(self.root / "cache"))
+        os.environ["GRADIO_TEMP_DIR"] = str(self.root / "gradio")
+        self.assertTrue(self.background().path.is_relative_to(self.root / "gradio"))
+        self.shared_opts.temp_dir = str(self.root / "forge")
+        self.assertTrue(self.background().path.is_relative_to(self.root / "forge"))
+        self.shared_opts.temp_dir = ""
+        os.environ["GRADIO_TEMP_DIR"] = str(self.root / "cache")
+        self.assertEqual(self.background(), original)
+        self.assertEqual(self.save.call_count, 3)
+
+    def test_lru_retains_the_16_most_recently_used_backgrounds(self):
+        paths = [self.root / f"image-{i}.png" for i in range(17)]
+        for i, path in enumerate(paths):
+            with Image.new("RGB", (8, 8), (i, 0, 0)) as image:
+                image.save(path)
+        for index in (*range(16), 0, 16, 0, 1):
+            self.ui.open_canvas([paths[index]], 0)
+        self.assertEqual(self.preview.call_args_list, [call(str(path)) for path in [*paths, paths[1]]])
+        self.assertEqual(self.save.call_count, 18)
+
+    def test_concurrent_requests_share_a_single_completed_png(self):
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = [executor.submit(self.background) for _ in range(4)]
+        self.assertEqual(len({result.result().path for result in results}), 1)
+        self.assertEqual((self.preview.call_count, self.save.call_count), (1, 1))
+
+    def test_invalid_image_fails_in_the_callback_before_transport(self):
+        broken = self.root / "broken.png"
+        broken.write_bytes(b"broken")
+        with patch.object(annotations, "MAX_IMAGE_PIXELS", 100):
+            for path in (broken, self.source):
+                with self.subTest(path=path, canvas="guide"), self.assertRaises(core.QwenImage21Error):
+                    self.ui.open_canvas([path], 0)
+                with self.subTest(path=path, canvas="mask"), self.assertRaises(core.QwenImage21Error):
+                    self.ui.refresh_mask([path], str(path), "")
+        self.save.assert_not_called()
 
 
 class EditMaskTests(unittest.TestCase):

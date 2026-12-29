@@ -14,10 +14,12 @@ GNU Affero General Public License for more details.
 """
 
 import base64
+import itertools
 import json
 import os
 import sys
 import uuid
+from dataclasses import dataclass
 from functools import wraps
 from io import BytesIO
 from pathlib import Path
@@ -85,6 +87,13 @@ def base64_to_image(base64_str, numpy=True):
     return image_array
 
 
+@dataclass(frozen=True)
+class CachedCanvasFile:
+    """A cached image explicitly supplied by a server-side callback."""
+
+    path: str | Path
+
+
 class LogicalImage(gr.Textbox):
     @wraps(gr.Textbox.__init__)
     def __init__(self, *args, numpy=True, file_transport=False, **kwargs):
@@ -92,6 +101,7 @@ class LogicalImage(gr.Textbox):
         self.file_transport = file_transport
         self.infotext = dict()
         self._file_paths: set[Path] = set()
+        self._emissions = itertools.count(1)
 
         # Textbox calls this component's postprocess for the initial value too.
         super().__init__(*args, **kwargs)
@@ -126,9 +136,30 @@ class LogicalImage(gr.Textbox):
 
         return image
 
+    def _file_payload(self, path: Path):
+        # Forge can redirect Gradio's cache. Only issue paths for this component.
+        self._file_paths.add(path)
+        # Distinguish each emitted background so ForgeCanvas clears Undo history
+        # even when reopening or reusing a cached preview PNG.
+        url = gradio_file_url(path, cache_key=next(self._emissions))
+        return "forge-file:" + json.dumps({"path": str(path), "url": url}, ensure_ascii=False)
+
     def postprocess(self, value):
         if value is None:
             return None
+
+        if isinstance(value, CachedCanvasFile):
+            self.infotext = {}
+            path = Path(value.path).resolve()
+            if not path.is_file():
+                raise ValueError("Cached canvas image must be an existing file")
+            if self.file_transport:
+                return self._file_payload(path)
+            with Image.open(path) as image:
+                return image_to_base64(image, numpy=False)
+
+        if isinstance(value, (str, Path)):
+            raise TypeError("Canvas image paths require CachedCanvasFile")
 
         if hasattr(value, "info"):
             self.infotext = value.info
@@ -136,11 +167,7 @@ class LogicalImage(gr.Textbox):
         if self.file_transport:
             image = Image.fromarray(value) if self.numpy else value
             path = gr.processing_utils.save_pil_to_cache(image.convert("RGBA"), self.GRADIO_CACHE, format="png")
-            # Forge redirects Gradio's image cache to its configured temp dir.
-            # Accept only files emitted by this component, not arbitrary paths
-            # under either application's shared cache directory.
-            self._file_paths.add(Path(path).resolve())
-            return "forge-file:" + json.dumps({"path": path, "url": gradio_file_url(path)}, ensure_ascii=False)
+            return self._file_payload(Path(path).resolve())
 
         return image_to_base64(value, numpy=self.numpy)
 
