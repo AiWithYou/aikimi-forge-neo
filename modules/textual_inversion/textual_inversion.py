@@ -1,5 +1,6 @@
 import os
 from collections import namedtuple
+from contextlib import nullcontext
 
 import torch
 
@@ -168,24 +169,25 @@ class EmbeddingDatabase:
                     errors.report(f"Error loading embedding {fn}", exc_info=True)
 
     def _load_from_dirs(self, embdirs):
-        prefetch = type(self).load_from_file is EmbeddingDatabase.load_from_file
-        files = []
-        for embdir in embdirs:
-            for path, filename in self._embedding_files(embdir):
-                name, ext = os.path.splitext(filename)
-                if prefetch and ext.lower() not in self._extensions:
-                    continue
-                files.append((path, filename, "textual_inversion/" + name))
+        with getattr(hashes.cache("hashes"), "connection_scope", nullcontext)():
+            prefetch = type(self).load_from_file is EmbeddingDatabase.load_from_file
+            files = []
+            for embdir in embdirs:
+                for path, filename in self._embedding_files(embdir):
+                    name, ext = os.path.splitext(filename)
+                    if prefetch and ext.lower() not in self._extensions:
+                        continue
+                    files.append((path, filename, "textual_inversion/" + name))
 
-        entries = self._prefetch_hashes([key for _, _, key in files]) if prefetch else None
-        for path, filename, key in files:
-            try:
-                if entries is None:
-                    self.load_from_file(path, filename)
-                else:
-                    self.load_from_file(path, filename, prefetched_sha256_entry=entries[key])
-            except Exception:
-                errors.report(f"Error loading embedding {filename}", exc_info=True)
+            entries = self._prefetch_hashes([key for _, _, key in files]) if prefetch else None
+            for path, filename, key in files:
+                try:
+                    if entries is None:
+                        self.load_from_file(path, filename)
+                    else:
+                        self.load_from_file(path, filename, prefetched_sha256_entry=entries[key])
+                except Exception:
+                    errors.report(f"Error loading embedding {filename}", exc_info=True)
 
     def load_from_dir(self, embdir):
         self._load_from_dirs([embdir])

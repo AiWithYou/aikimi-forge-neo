@@ -12,7 +12,8 @@ import stat
 import struct
 import tempfile
 import unittest
-from contextlib import closing, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -119,12 +120,78 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
                     self.metadata.set_many([*items, invalid])
                 connect.assert_not_called()
 
+    def test_connection_scope_is_lazy_nested_and_sees_other_writers(self):
+        cache = self.metadata
+        other = MetadataCache(self.root / "metadata")
+        with patch.object(cache, "_connect", wraps=cache._connect) as connect:
+            with cache.connection_scope():
+                connect.assert_not_called()
+                cache["key"] = 1
+                with cache.connection_scope():
+                    self.assertEqual(other["key"], 1)
+                    self.assertEqual(cache.get_many(["key"]), {"key": 1})
+                    other["key"] = 2
+                    self.assertEqual(cache["key"], 2)
+                    cache.set_many({"second": 3})
+                self.assertEqual(other["second"], 3)
+                del cache["key"]
+                self.assertEqual(list(cache), ["second"])
+                self.assertEqual(len(other), 1)
+                cache.clear()
+                self.assertEqual(len(other), 0)
+                connect.assert_called_once()
+            self.assertEqual(len(cache), 0)
+            self.assertIsNone(cache.get("key"))
+            self.assertEqual(connect.call_count, 3)
+
+    def test_connection_scope_rolls_back_and_discards_unusable_handles(self):
+        cache = self.metadata
+        with cache.connection_scope():
+            with cache._connection() as failed:
+                failed.execute(
+                    "CREATE TEMP TRIGGER reject_value BEFORE INSERT ON metadata WHEN NEW.value = '2' "
+                    "BEGIN SELECT RAISE(ABORT, 'bad value'); END"
+                )
+                statements = []
+                failed.set_trace_callback(statements.append)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "bad value"):
+                cache.set_many({"first": 1, "second": 2})
+            self.assertIn("ROLLBACK", statements)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                failed.execute("SELECT 1")
+            self.assertEqual(len(cache), 0)
+            cache["second"] = 2
+            with cache._connection() as closed:
+                closed.close()
+            with self.assertRaises(sqlite3.ProgrammingError):
+                len(cache)
+            self.assertEqual(cache["second"], 2)
+
+    def test_connection_scope_is_thread_local_and_closes_on_exit(self):
+        cache = self.metadata
+
+        def worker():
+            with cache.connection_scope(), cache._connection() as connection:
+                cache["worker"] = 1
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+            return connection
+
+        with self.assertRaises(InterruptedError), cache.connection_scope():
+            with cache._connection() as main, ThreadPoolExecutor(max_workers=1) as pool:
+                self.assertIsNot(pool.submit(worker).result(timeout=10), main)
+            self.assertEqual(cache["worker"], 1)
+            raise InterruptedError
+        with self.assertRaises(sqlite3.ProgrammingError):
+            main.execute("SELECT 1")
+
     def embedding_module(self):
         ns = load_definitions(
             "modules/textual_inversion/textual_inversion.py",
             {"Embedding", "EmbeddingDatabase", "DirWithTextualInversionEmbeddings", "create_embedding_from_data"},
             {
                 "os": os,
+                "nullcontext": nullcontext,
                 "torch": torch,
                 "devices": SimpleNamespace(device="cpu"),
                 "load_torch_file": load_file,
@@ -134,19 +201,23 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         )
         return SimpleNamespace(**ns)
 
+    @staticmethod
+    def write_embeddings(roots, count):
+        for root in roots:
+            root.mkdir(parents=True)
+        for i in range(count):
+            path = roots[i % len(roots)] / f"embedding-{i:03}.safetensors"
+            save_file({"weight": torch.full((1, 8), float(i))}, str(path))
+            yield path, hashlib.sha256(path.read_bytes()).hexdigest()
+
     def test_embedding_hashes_are_batched_across_directories_per_database(self):
         ti = self.embedding_module()
         cache = self.caches["hashes"]
-        for count, connections in ((256, 2), (501, 4)):
+        for count in (256, 501):
             with self.subTest(count=count):
                 roots = [self.root / str(count) / folder for folder in ("first", "second")]
-                for root in roots:
-                    root.mkdir(parents=True)
                 expected, entries = {}, {}
-                for i in range(count):
-                    path = roots[i % 2] / f"embedding-{i:03}.safetensors"
-                    save_file({"weight": torch.full((1, 8), float(i))}, str(path))
-                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                for path, digest in self.write_embeddings(roots, count):
                     expected[path.stem] = digest
                     entries["textual_inversion/" + path.stem] = {
                         "file_identity": self.hashes._hash_file_identity(path),
@@ -165,8 +236,57 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
                         self.assertIs(db.word_embeddings, original)
                         self.assertEqual([(e.name, e.hash) for e in original.values()], list(expected.items()))
                         batches.append(batch.call_count)
-                self.assertEqual(connect.call_count, connections)
+                # Each database load shares one connection across both get_many chunks at 501 keys.
+                self.assertEqual(connect.call_count, 2)
                 self.assertEqual(batches, [1, 1])
+
+    def test_embedding_cold_load_reuses_connection_and_commits_each_hash_inside_lock(self):
+        ti = self.embedding_module()
+        cache = self.caches["hashes"]
+        connect = cache._connect
+        lock = self.hashes._hash_request_lock
+        calculate = self.hashes.calculate_sha256_real
+
+        def trace_connection():
+            connection = connect()
+            connection.set_trace_callback(lambda sql: events.append(sql.split()[0]))
+            return connection
+
+        @contextmanager
+        def trace_lock(*args):
+            with lock(*args):
+                events.append("LOCK")
+                yield
+                events.append("UNLOCK")
+
+        def trace_hash(path):
+            events.append("HASH")
+            return calculate(path)
+
+        for count in (20, 100):
+            with self.subTest(count=count):
+                root = self.root / str(count)
+                cache.clear()
+                expected = {path.stem: digest for path, digest in self.write_embeddings([root], count)}
+                db = ti.EmbeddingDatabase()
+                events = []
+                with (
+                    patch.object(cache, "_connect", side_effect=trace_connection) as opened,
+                    patch.object(self.hashes, "_hash_request_lock", trace_lock),
+                    patch.object(self.hashes, "calculate_sha256_real", trace_hash),
+                ):
+                    db.load_from_dir(SimpleNamespace(path=root))
+                ti.errors.report.assert_not_called()
+                self.assertEqual({e.name: e.hash for e in db.word_embeddings.values()}, expected)
+                per_file = ["LOCK", "SELECT", "HASH", "BEGIN", "INSERT", "COMMIT", "UNLOCK"]
+                self.assertEqual(events, ["SELECT"] + per_file * count)
+                self.assertEqual(opened.call_count, 1)
+
+    def test_embedding_cache_without_connection_scope(self):
+        self.caches["hashes"] = {}
+        db = self.embedding_module().EmbeddingDatabase()
+        db.load_from_dir(SimpleNamespace(path=self.root))
+        self.assertEqual(db.word_embeddings["adapter"].hash, self.expected_hash())
 
     def test_embedding_hash_revalidated_after_prefetch(self):
         db = self.embedding_module().EmbeddingDatabase()

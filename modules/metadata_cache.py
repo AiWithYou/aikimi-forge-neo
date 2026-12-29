@@ -3,8 +3,9 @@
 import json
 import os
 import sqlite3
+import threading
 from collections.abc import Mapping, MutableMapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 _CHUNK_SIZE = 500
 
@@ -38,13 +39,14 @@ class MetadataCache(MutableMapping):
 
     A separate filename deliberately leaves old pickle caches unread. They are
     not migrated or deleted: metadata is regenerated from the source files.
-    Connections are short lived, so workers and application restarts share the
-    cache without inheriting connections or leaking handles.
+    Connections last for one operation by default, or one explicit scope on
+    the current thread. Each write still commits independently.
     """
 
     def __init__(self, directory):
         os.makedirs(directory, exist_ok=True)
         self.filename = os.path.join(directory, "metadata-v1.sqlite3")
+        self._local = threading.local()
         with closing(self._connect()) as connection, connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -52,26 +54,59 @@ class MetadataCache(MutableMapping):
     def _connect(self):
         return sqlite3.connect(self.filename, timeout=30)
 
+    @contextmanager
+    def connection_scope(self):
+        """Share a lazily opened connection until this thread's outermost scope exits."""
+        if hasattr(self._local, "connection"):
+            yield
+            return
+
+        self._local.connection = None
+        try:
+            yield
+        finally:
+            connection = self._local.connection
+            del self._local.connection
+            if connection is not None:
+                connection.close()
+
+    @contextmanager
+    def _connection(self):
+        if not hasattr(self._local, "connection"):
+            with closing(self._connect()) as connection:
+                yield connection
+            return
+
+        connection = self._local.connection
+        if connection is None:
+            connection = self._local.connection = self._connect()
+        try:
+            yield connection
+        except sqlite3.Error:
+            self._local.connection = None
+            connection.close()
+            raise
+
     @staticmethod
     def _key(key):
         return json.dumps(_pack(key), ensure_ascii=True, separators=(",", ":"))
 
     def __getitem__(self, key):
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute("SELECT value FROM metadata WHERE key = ?", (self._key(key),)).fetchone()
         if row is None:
             raise KeyError(key)
         return _unpack(json.loads(row[0]))
 
     def get_many(self, keys):
-        """Return present entries, closing each connection before decoding values."""
+        """Fetch each chunk before decoding its values."""
         originals = {self._key(key): key for key in keys}
         encoded = list(originals)
         result = {}
         for start in range(0, len(encoded), _CHUNK_SIZE):
             chunk = encoded[start : start + _CHUNK_SIZE]
             placeholders = ",".join("?" for _ in chunk)
-            with closing(self._connect()) as connection:
+            with self._connection() as connection:
                 query = f"SELECT key, value FROM metadata WHERE key IN ({placeholders})"  # noqa: S608 - only ? markers
                 rows = connection.execute(query, chunk).fetchall()
             for key, value in rows:
@@ -80,7 +115,7 @@ class MetadataCache(MutableMapping):
 
     def __setitem__(self, key, value):
         encoded = json.dumps(_pack(value), ensure_ascii=True, separators=(",", ":"))
-        with closing(self._connect()) as connection, connection:
+        with self._connection() as connection, connection:
             connection.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", (self._key(key), encoded))
 
     def set_many(self, items):
@@ -93,27 +128,27 @@ class MetadataCache(MutableMapping):
         ]
         for start in range(0, len(encoded), _CHUNK_SIZE):
             chunk = encoded[start : start + _CHUNK_SIZE]
-            with closing(self._connect()) as connection, connection:
+            with self._connection() as connection, connection:
                 connection.executemany("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", chunk)
 
     def __delitem__(self, key):
-        with closing(self._connect()) as connection, connection:
+        with self._connection() as connection, connection:
             cursor = connection.execute("DELETE FROM metadata WHERE key = ?", (self._key(key),))
             if cursor.rowcount == 0:
                 raise KeyError(key)
 
     def __iter__(self):
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute("SELECT key FROM metadata ORDER BY key").fetchall()
         return (_unpack(json.loads(row[0])) for row in rows)
 
     def __len__(self):
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             return connection.execute("SELECT count(*) FROM metadata").fetchone()[0]
 
     def clear(self):
-        with closing(self._connect()) as connection, connection:
+        with self._connection() as connection, connection:
             connection.execute("DELETE FROM metadata")
 
     def close(self):
-        """Compatibility: connections are already closed after each operation."""
+        """Compatibility: each operation or enclosing scope owns its connection."""
