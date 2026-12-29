@@ -56,13 +56,12 @@ def state_transaction(root):
             yield
 
 
-def managed_path(root, relative):
+def validate_relative_path(relative) -> list[str]:
+    """Check ID syntax only. Use managed_path before accessing files."""
     if not isinstance(relative, str) or len(relative) > 2048:
         raise ValueError("無効な識別子です。")
-    pinned = _RESOLVED_ROOT.get()
-    base = pinned if pinned is not None and isinstance(root, Path) and str(root) == str(pinned) else Path(root).resolve()
-    path = base
-    for part in relative.split("/"):
+    parts = relative.split("/")
+    for part in parts:
         if (
             part in {"", ".", ".."}
             or part.endswith((" ", "."))
@@ -71,6 +70,15 @@ def managed_path(root, relative):
             or part.partition(".")[0].upper() in _DEVICES
         ):
             raise ValueError("無効な識別子です。")
+    return parts
+
+
+def managed_path(root, relative):
+    parts = validate_relative_path(relative)
+    pinned = _RESOLVED_ROOT.get()
+    base = pinned if pinned is not None and isinstance(root, Path) and str(root) == str(pinned) else Path(root).resolve()
+    path = base
+    for part in parts:
         path = path / part
         try:
             info = path.lstat()

@@ -135,6 +135,106 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(file.exists())
         self.assertEqual(gallery.list_items()["total"], 0)
 
+    def test_gallery_validates_only_page_files_when_listing_many_favorites(self):
+        import os
+
+        from modules_forge import aikimi_gallery
+
+        gallery = aikimi_gallery.Gallery(self.root)
+        (self.root / "outputs").mkdir()
+        keys = [f"outputs/clip-{i}.wav" for i in range(200)]
+        for index, key in enumerate(keys):
+            path = self.root / key
+            path.touch()
+            os.utime(path, (index, index))
+        starred = keys[::2]
+        state = gallery.favorites_path
+        state.parent.mkdir(parents=True)
+        state.write_text(json.dumps(starred))
+        for favorites, expected in ((False, keys), (True, starred)):
+            page_keys = expected[3:7]
+            with (
+                self.subTest(favorites=favorites),
+                mock.patch.object(aikimi_gallery, "managed_path", wraps=aikimi_gallery.managed_path) as validate,
+            ):
+                page = gallery.list_items(favorites=favorites, order="oldest", offset=3, limit=4)
+                self.assertEqual(page["total"], len(expected))
+                self.assertFalse(page["truncated"])
+                self.assertEqual([item["id"] for item in page["items"]], page_keys)
+                self.assertEqual([item["favorite"] for item in page["items"]], [key in starred for key in page_keys])
+                self.assertCountEqual(
+                    [call.args[1] for call in validate.call_args_list],
+                    [state.relative_to(gallery.root).as_posix(), "output", "outputs", *page_keys],
+                )
+
+    def test_gallery_listing_rejects_invalid_favorites_and_filters_job_inputs(self):
+        from modules_forge.aikimi_gallery import Gallery
+
+        gallery = Gallery(self.root)
+        state = gallery.favorites_path
+        state.parent.mkdir(parents=True)
+        for values in ({}, ["outputs/a.png"] * 4097):
+            state.write_text(json.dumps(values))
+            with self.subTest(count=len(values)), self.assertRaisesRegex(ValueError, "お気に入りの形式"):
+                gallery.list_items()
+        for key in ("../outside.png", "outputs/bad?.png", "outputs/NUL.png", None):
+            state.write_text(json.dumps([key]))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "無効な識別子"):
+                gallery.list_items()
+        state.write_text(json.dumps(["outputs/moss-image/job/reference-0.png", "outputs/a.png"]))
+        self.assertEqual(gallery._favorites_for_listing(), {"outputs/a.png"})
+
+    def test_gallery_skips_a_favorite_replaced_by_a_symlink_only_for_listing(self):
+        from modules_forge.aikimi_gallery import Gallery
+
+        gallery = Gallery(self.root)
+        (self.root / "outputs").mkdir()
+        good, replaced = "outputs/good.png", "outputs/replaced.png"
+        for key in (good, replaced):
+            Image.new("RGB", (1, 1)).save(self.root / key)
+            gallery.favorite(key, True)
+        path = self.root / replaced
+        target = path.rename(self.root / "private.png")
+        try:
+            path.symlink_to(target)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("Windows symlink privilege is unavailable")
+            raise
+        for favorites in (False, True):
+            with self.subTest(favorites=favorites):
+                page = gallery.list_items(favorites=favorites)
+                self.assertEqual(page["total"], 1)
+                self.assertEqual([item["id"] for item in page["items"]], [good])
+                self.assertTrue(page["items"][0]["favorite"])
+        for operation in (
+            gallery.media_path, gallery.thumbnail, lambda key: gallery.favorite(key, False), gallery.quarantine
+        ):
+            with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, "リンク"):
+                operation(replaced)
+
+    def test_gallery_writes_revalidate_all_saved_favorites(self):
+        from modules_forge import aikimi_gallery
+
+        gallery = aikimi_gallery.Gallery(self.root)
+        (self.root / "outputs").mkdir()
+        saved = ["outputs/a.wav", "outputs/b.wav"]
+        target = "outputs/c.wav"
+        for key in [*saved, target]:
+            (self.root / key).touch()
+        for key in saved:
+            gallery.favorite(key, True)
+        for operation in (lambda: gallery.favorite(target, True), lambda: gallery.quarantine(target)):
+            with (
+                self.subTest(operation=operation),
+                mock.patch.object(gallery, "_favorites", wraps=gallery._favorites) as read,
+                mock.patch.object(aikimi_gallery, "managed_path", wraps=aikimi_gallery.managed_path) as validate,
+            ):
+                operation()
+                read.assert_called_once_with()
+                for key in saved:
+                    validate.assert_any_call(gallery.root, key)
+
     def test_gallery_reuses_metadata_across_large_searches(self):
         from modules_forge import aikimi_gallery as gallery
 
