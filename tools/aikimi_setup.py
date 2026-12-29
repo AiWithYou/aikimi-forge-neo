@@ -326,6 +326,20 @@ def _repair_identity(path: Path) -> _FileIdentity | None:
     return identity if identity is not None and None not in identity else None
 
 
+def _replace_verified(temporary: Path, target: Path, before: _FileIdentity | None) -> _FileIdentity | None:
+    """Publish a verified file and return its new identity only if the same file survived the rename."""
+    if before is not None and _repair_identity(temporary) != before:
+        before = None
+    os.replace(temporary, target)
+    if before is None:
+        return None
+    # A rename can update ChangeTime. Size, mtime, inode and device must still match.
+    after = _repair_identity(target)
+    if after is not None and before[:2] == after[:2] and before[3:] == after[3:]:
+        return after
+    return None
+
+
 @dataclass(frozen=True)
 class _GeneratedIdentity:
     spec: GeneratedArtifactSpec
@@ -525,9 +539,16 @@ class Installer:
                         f"expected {expected_count}, got {actual_count}"
                     )
 
-    def _artifact_status(self, artifact: ArtifactSpec) -> ArtifactStatus:
+    def _artifact_status(
+        self,
+        artifact: ArtifactSpec,
+        *,
+        verified_out: dict[tuple[ArtifactSpec, Path], _FileIdentity] | None = None,
+    ) -> ArtifactStatus:
         target = self._target(artifact.relative_path)
         partial = Path(f"{target}.part")
+        if verified_out is not None:
+            verified_out.pop((artifact, target), None)
         if target.exists():
             if not target.is_file() and not target.is_symlink():
                 return ArtifactStatus(
@@ -536,6 +557,7 @@ class Installer:
                     "invalid",
                     "managed path is not a regular file",
                 )
+            before = _repair_identity(target) if verified_out is not None else None
             try:
                 self._verify_file(artifact, target)
             except (OSError, SetupError) as error:
@@ -546,6 +568,8 @@ class Installer:
                     str(error),
                     target.lstat().st_size,
                 )
+            if verified_out is not None and before is not None and _repair_identity(target) == before:
+                verified_out[artifact, target] = before
             return ArtifactStatus(
                 artifact.artifact_id,
                 artifact.relative_path,
@@ -784,7 +808,12 @@ class Installer:
         if start != offset or end < start or reported_total != total:
             raise DownloadError("Resume response did not match the requested byte range")
 
-    def _download(self, artifact: ArtifactSpec) -> str:
+    def _download(
+        self,
+        artifact: ArtifactSpec,
+        *,
+        verified_out: dict[tuple[ArtifactSpec, Path], _FileIdentity] | None = None,
+    ) -> str:
         target = self._target(artifact.relative_path)
         self._ensure_parent(target)
         partial = Path(f"{target}.part")
@@ -858,8 +887,11 @@ class Installer:
 
         if not partial.is_file() or partial.stat().st_size != artifact.size:
             raise DownloadError(f"Download ended before the pinned size for {artifact.artifact_id}")
+        before = _repair_identity(partial) if verified_out is not None else None
         self._verify_file(artifact, partial)
-        os.replace(partial, target)
+        published = _replace_verified(partial, target, before)
+        if verified_out is not None and published is not None:
+            verified_out[artifact, target] = published
         self._log(f"{artifact.artifact_id}: verified and installed")
         return artifact.relative_path
 
@@ -933,6 +965,7 @@ class Installer:
         _lock: bool = True,
         _missing_paths: frozenset[Path] = frozenset(),
         _verified_artifacts: Mapping[tuple[ArtifactSpec, Path], _FileIdentity] | None = None,
+        _verified_out: dict[tuple[ArtifactSpec, Path], _FileIdentity] | None = None,
         _verified_generated: tuple[_GeneratedIdentity, str] | None = None,
     ) -> dict[str, object]:
         if not dry_run and _lock:
@@ -942,6 +975,9 @@ class Installer:
                     dry_run=False,
                     keep_source=keep_source,
                     _lock=False,
+                    _verified_artifacts=_verified_artifacts,
+                    _verified_out=_verified_out,
+                    _verified_generated=_verified_generated,
                 )
         profile = self._profile(profile_name)
         if dry_run:
@@ -989,15 +1025,17 @@ class Installer:
                 target = self._target(artifact.relative_path)
                 verified = _verified_artifacts.get((artifact, target))
                 if verified is not None and _repair_identity(target) == verified:
+                    if _verified_out is not None:
+                        _verified_out[artifact, target] = verified
                     skipped.append(artifact.relative_path)
                     continue
-            status = self._artifact_status(artifact)
+            status = self._artifact_status(artifact, verified_out=_verified_out)
             if status.state == "ready":
                 skipped.append(artifact.relative_path)
                 continue
             if status.state == "invalid":
                 raise IntegrityError(f"Existing artifact is invalid: {artifact.artifact_id}; run repair")
-            installed.append(self._download(artifact))
+            installed.append(self._download(artifact, verified_out=_verified_out))
 
         if profile.generated is not None and not generated_ready:
             generated_status = self._verify_generated(profile)
@@ -1078,10 +1116,7 @@ class Installer:
         for artifact in profile.artifacts:
             target = self._target(artifact.relative_path)
             partial = Path(f"{target}.part")
-            before = None if dry_run else _repair_identity(target)
-            status = self._artifact_status(artifact)
-            if status.state == "ready" and before is not None and _repair_identity(target) == before:
-                verified_artifacts[artifact, target] = before
+            status = self._artifact_status(artifact, verified_out=None if dry_run else verified_artifacts)
             if status.state == "invalid":
                 if target.is_symlink():
                     raise SetupError(f"Refusing to repair a symbolic-link target: {artifact.relative_path}")

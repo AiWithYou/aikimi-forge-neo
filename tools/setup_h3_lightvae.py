@@ -26,17 +26,26 @@ def emit(message):
 def profile(variant="light_int8") -> ProfileSpec:
     value = json.loads(MANIFEST.read_text("utf-8"))
     artifacts = tuple(ArtifactSpec(**value["artifacts"][key]) for key in value["variants"][variant])
-    return ProfileSpec(variant, "H3 LightVAE", artifacts,
-                       tuple(dict.fromkeys(item.license_url for item in artifacts)), sum(item.size for item in artifacts))
+    return ProfileSpec(
+        variant,
+        "H3 LightVAE",
+        artifacts,
+        tuple(dict.fromkeys(item.license_url for item in artifacts)),
+        sum(item.size for item in artifacts),
+    )
 
 
 def exports(variant):
     value = json.loads(MANIFEST.read_text("utf-8"))
-    return [(value["artifacts"][key], value["native_exports"][key]) for key in value["variants"][variant]
-            if key in value["native_exports"]]
+    return [
+        (value["artifacts"][key], value["native_exports"][key])
+        for key in value["variants"][variant]
+        if key in value["native_exports"]
+    ]
 
 
-def install_exports(installer, records):
+def install_exports(installer, records, verified_artifacts, verified_exports):
+    """Reuse only this command's checks. The converter rechecks identities under the lock."""
     import torch
 
     threads = torch.get_num_threads()
@@ -44,8 +53,23 @@ def install_exports(installer, records):
         torch.set_num_threads(min(threads, 4))
         with installer._mutation_lock():
             for source, native in records:
-                export_native(installer._target(source["relative_path"]), installer._target(native["relative_path"]),
-                              native["component"], source["sha256"], native["sha256"], native["size"])
+                path = installer._target(source["relative_path"])
+                identity = verified_artifacts.get((ArtifactSpec(**source), path))
+                # A previous variant's source check cannot replace a missing installer identity.
+                key = path, source["sha256"]
+                if identity is None:
+                    verified_exports.pop(key, None)
+                else:
+                    verified_exports[key] = identity
+                export_native(
+                    path,
+                    installer._target(native["relative_path"]),
+                    native["component"],
+                    source["sha256"],
+                    native["sha256"],
+                    native["size"],
+                    verified_identities=verified_exports,
+                )
     finally:
         torch.set_num_threads(threads)
 
@@ -59,21 +83,34 @@ def main(argv=None) -> int:
     profiles = [profile(name) for name in (("light_int8", "light_fp32", "lynnreal") if args.all else (args.variant,))]
     try:
         root = configured_model_root()
+        verified_artifacts = {}
+        verified_exports = {}
         for item in profiles:
             installer = Installer(root, {item.name: item})
             records = exports(item.name)
-            extra_bytes = sum(native["size"] for _, native in records
-                              if not installer._target(native["relative_path"]).is_file())
+            extra_bytes = sum(
+                native["size"] for _, native in records if not installer._target(native["relative_path"]).is_file()
+            )
             if not args.dry_run:
                 existing = next(path for path in (root, *root.parents) if path.exists())
-                required = installer._profile_download_requirement(item, generated_ready=False) + extra_bytes + DOWNLOAD_HEADROOM_BYTES
+                required = (
+                    installer._profile_download_requirement(item, generated_ready=False)
+                    + extra_bytes
+                    + DOWNLOAD_HEADROOM_BYTES
+                )
                 if shutil.disk_usage(existing).free < required:
                     raise SetupError(f"LightVAEの取得・変換に約{required}バイトの空き容量が必要です。")
-            result = installer.install(item.name, dry_run=args.dry_run, keep_source=True)
+            result = installer.install(
+                item.name,
+                dry_run=args.dry_run,
+                keep_source=True,
+                _verified_artifacts=verified_artifacts,
+                _verified_out=verified_artifacts,
+            )
             result["native_exports"] = [native for _, native in records]
             result["required_free_bytes"] = int(result.get("required_free_bytes", 0)) + extra_bytes
             if not args.dry_run and records:
-                install_exports(installer, records)
+                install_exports(installer, records, verified_artifacts, verified_exports)
             emit(json.dumps(result, ensure_ascii=False, indent=2))
     except (SetupError, OSError, ValueError) as error:
         emit(f"LightVAEを導入できませんでした: {error}")
