@@ -11,6 +11,7 @@ import sys
 import tempfile
 import types
 import unittest
+from collections import Counter
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -94,6 +95,118 @@ class FakePipe:
             if returned is not callback_kwargs:
                 raise AssertionError("callback must preserve pipeline state")
         return types.SimpleNamespace(images=[Image.new("RGBA", (kwargs["width"], kwargs["height"]), (1, 2, 3, 47))])
+
+
+class WorkerCacheKeyTests(unittest.TestCase):
+    MANIFESTS = ("runtime.json", "model-files.json", "turbo-files.json", "regular-gguf-files.json")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.model = self.root / "model"
+        self.model.mkdir()
+
+    def rglob_key(self, *, patch=None, adapter=None, outpaint=None):
+        def entries(root, base):
+            return tuple(
+                (str(path.relative_to(base)), path.stat().st_size, path.stat().st_mtime_ns)
+                for path in sorted(root.rglob("*"))
+                if path.is_file() and ".cache" not in path.relative_to(base).parts
+            )
+
+        manifests = tuple(
+            (name, path.stat().st_size, path.stat().st_mtime_ns)
+            for name in self.MANIFESTS
+            if (path := self.root / name).is_file()
+        )
+        return (
+            str(self.model),
+            "int8",
+            "offload",
+            entries(self.model, self.model),
+            manifests,
+            entries(self.root / "turbo", self.root),
+            entries(self.root / "regular-gguf", self.root),
+            patch,
+            adapter,
+            outpaint,
+        )
+
+    def test_cache_key_preserves_path_order_and_stats_each_asset_once(self):
+        from modules_forge.qwen_image21 import fun_acc_lora, fun_controlnet, outpaint_lora
+
+        patch = fun_controlnet.checkpoint_path(self.root)
+        adapter = fun_acc_lora.weights_path(self.root)
+        config = fun_acc_lora.adapter_dir(self.root) / fun_acc_lora.CONFIG
+        outpaint = outpaint_lora.adapter_path(self.root, "v2")
+        files = [patch, adapter, config, outpaint, *(self.root / name for name in self.MANIFESTS)]
+        for tree in (self.model, self.root / "turbo", self.root / "regular-gguf"):
+            files.extend(tree / name for name in ("a/b.json", "a-c/d.json", "Z.json", "beta/Mixed.JSON"))
+        for index, path in enumerate(files, 1):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x" * index)
+
+        def metadata(path):
+            info = path.stat()
+            return info.st_size, info.st_mtime_ns
+
+        expected = self.rglob_key(
+            patch=(str(patch), *metadata(patch)),
+            adapter=(str(adapter), *metadata(adapter), *metadata(config)),
+            outpaint=("v2", "digest", *metadata(outpaint)),
+        )
+        outpaint_info = {"version": "v2", "sha256": "digest", "path": str(outpaint)}
+        with (
+            mock.patch.object(fun_acc_lora, "installed", return_value={"path": str(adapter)}),
+            mock.patch.object(outpaint_lora, "installed", return_value=outpaint_info),
+            mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as stats,
+        ):
+            actual = worker._cache_key(self.model, "int8", "offload", control=True, fun_acc=True, outpaint_version="v2")
+        self.assertEqual(actual, expected)
+        calls = Counter(call.args[0] for call in stats.call_args_list)
+        for path in files:
+            self.assertEqual(calls[path], 1, path)
+
+    def test_cache_key_skips_cache_files_without_scanning_cache_directories(self):
+        for tree in (self.model, self.root / "turbo", self.root / "regular-gguf"):
+            cache = tree / "nested/.cache/deep"
+            cache.mkdir(parents=True)
+            (cache / "ignored").touch()
+            (tree / ".cache").touch()
+            (tree / "nested/kept").touch()
+        for index in range(100):
+            (self.model / "nested/.cache" / str(index)).touch()
+        expected = self.rglob_key()
+        with (
+            mock.patch.object(os, "scandir", wraps=os.scandir) as scans,
+            mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as stats,
+        ):
+            self.assertEqual(worker._cache_key(self.model, "int8", "offload"), expected)
+        for name, operation in (("scandir", scans), ("stat", stats)):
+            with self.subTest(operation=name):
+                self.assertTrue(operation.called)
+                for call in operation.call_args_list:
+                    self.assertNotIn(".cache", Path(call.args[0]).relative_to(self.root).parts)
+
+    def test_cache_key_skips_missing_trees_and_non_file_manifests(self):
+        (self.root / "runtime.json").mkdir()
+        (self.model / "config.json").touch()
+        self.assertEqual(worker._cache_key(self.model, "int8", "offload"), self.rglob_key())
+        with self.assertRaises(FileNotFoundError):
+            worker._cache_key(self.model, "int8", "offload", control=True)
+
+    def test_cache_key_follows_only_links_to_regular_files(self):
+        target = self.root / "external"
+        target.mkdir()
+        (target / "weights").write_bytes(b"weights")
+        try:
+            (self.model / "valid").symlink_to(target / "weights")
+            (self.model / "broken").symlink_to(target / "missing")
+            (self.model / "directory").symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"Symbolic links unavailable: {exc}")
+        self.assertEqual(worker._cache_key(self.model, "int8", "offload"), self.rglob_key())
 
 
 class WorkerJobTests(unittest.TestCase):

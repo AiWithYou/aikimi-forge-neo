@@ -12,6 +12,7 @@ import importlib.metadata
 import json
 import math
 import os
+import stat
 import sys
 import time
 import traceback
@@ -85,6 +86,32 @@ def clear_runtime() -> None:
         torch.cuda.empty_cache()
 
 
+def _regular_stat(path: Path) -> os.stat_result | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def _tree_entries(root: Path, base: Path) -> tuple:
+    if not root.is_dir():
+        return ()
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".cache"]
+        for filename in filenames:
+            if filename == ".cache":
+                continue
+            path = Path(dirpath) / filename
+            info = _regular_stat(path)
+            if info is not None:
+                entries.append((path, str(path.relative_to(base)), info.st_size, info.st_mtime_ns))
+    # Preserve sorted(rglob("*")) order, including platform-specific Path comparisons.
+    entries.sort(key=lambda entry: entry[0])
+    return tuple(entry[1:] for entry in entries)
+
+
 def _cache_key(
     model_path: Path,
     precision: str,
@@ -95,53 +122,44 @@ def _cache_key(
 ) -> tuple:
     # Include weight shards as well as configs: overwriting files in the same
     # directory must not silently reuse an older resident checkpoint.
-    metadata = tuple(
-        (str(path.relative_to(model_path)), path.stat().st_size, path.stat().st_mtime_ns)
-        for path in sorted(model_path.rglob("*"))
-        if path.is_file() and ".cache" not in path.relative_to(model_path).parts
-    )
+    metadata = _tree_entries(model_path, model_path)
     manifests = tuple(
-        (name, path.stat().st_size, path.stat().st_mtime_ns)
+        (name, info.st_size, info.st_mtime_ns)
         for name in ("runtime.json", "model-files.json", "turbo-files.json", "regular-gguf-files.json")
-        if (path := model_path.parent / name).is_file()
+        if (info := _regular_stat(model_path.parent / name)) is not None
     )
-    turbo = tuple(
-        (str(path.relative_to(model_path.parent)), path.stat().st_size, path.stat().st_mtime_ns)
-        for path in sorted((model_path.parent / "turbo").rglob("*"))
-        if path.is_file() and ".cache" not in path.relative_to(model_path.parent).parts
-    )
-    regular = tuple(
-        (str(path.relative_to(model_path.parent)), path.stat().st_size, path.stat().st_mtime_ns)
-        for path in sorted((model_path.parent / "regular-gguf").rglob("*"))
-        if path.is_file() and ".cache" not in path.relative_to(model_path.parent).parts
-    )
+    turbo = _tree_entries(model_path.parent / "turbo", model_path.parent)
+    regular = _tree_entries(model_path.parent / "regular-gguf", model_path.parent)
     patch = None
     if control:
         from modules_forge.qwen_image21.fun_controlnet import checkpoint_path
 
         path = checkpoint_path(model_path.parent)
-        patch = (str(path), path.stat().st_size, path.stat().st_mtime_ns)
+        info = path.stat()
+        patch = (str(path), info.st_size, info.st_mtime_ns)
     adapter = None
     if fun_acc:
         from modules_forge.qwen_image21.fun_acc_lora import CONFIG, adapter_dir, installed
 
-        info = installed(model_path.parent)
-        path = Path(info["path"])
+        path = Path(installed(model_path.parent)["path"])
         config_path = adapter_dir(model_path.parent) / CONFIG
+        path_info = path.stat()
+        config_info = config_path.stat()
         adapter = (
             str(path),
-            path.stat().st_size,
-            path.stat().st_mtime_ns,
-            config_path.stat().st_size,
-            config_path.stat().st_mtime_ns,
+            path_info.st_size,
+            path_info.st_mtime_ns,
+            config_info.st_size,
+            config_info.st_mtime_ns,
         )
     outpaint = None
     if outpaint_version in {"v1", "v2"}:
         from modules_forge.qwen_image21.outpaint_lora import installed
 
-        info = installed(model_path.parent, outpaint_version)
-        path = Path(info["path"])
-        outpaint = (info["version"], info["sha256"], path.stat().st_size, path.stat().st_mtime_ns)
+        outpaint_info = installed(model_path.parent, outpaint_version)
+        path = Path(outpaint_info["path"])
+        info = path.stat()
+        outpaint = (outpaint_info["version"], outpaint_info["sha256"], info.st_size, info.st_mtime_ns)
     return str(model_path), precision, memory_mode, metadata, manifests, turbo, regular, patch, adapter, outpaint
 
 
