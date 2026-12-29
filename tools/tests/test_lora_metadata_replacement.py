@@ -1,4 +1,4 @@
-"""LoRA scans batch SQLite reads and writes while preserving file identity, names and aliases."""
+"""LoRA scans batch SQLite I/O and validate matching metadata and AddNet hits together."""
 
 from __future__ import annotations
 
@@ -44,6 +44,7 @@ class LoraMetadataReplacementTests(unittest.TestCase):
         cache.cached_data_for_file = load_definitions(
             "modules/cache.py", {"cached_data_for_file"}, {"cache": cache.cache, "dump_cache": lambda: None}
         )["cached_data_for_file"]
+        self.cache = cache
         self.hashes = load_module("modules/hashes.py", shared, self.caches)
         self.network = load_definitions(
             "extensions-builtin/sd_forge_lora/network.py",
@@ -109,7 +110,7 @@ class LoraMetadataReplacementTests(unittest.TestCase):
         self.assertEqual(self.network("adapter", str(filename)).alias, "new-alias")
         self.assertEqual(self.reads.call_count, 2)
 
-    def test_mixed_listing_batches_501_addnet_hashes_and_skips_embedded_hashes(self):
+    def seed_cached_adapters(self):
         expected = {}
         rows = {"safetensors-metadata": {}, "hashes-addnet": {}}
         for i in range(501):
@@ -128,6 +129,96 @@ class LoraMetadataReplacementTests(unittest.TestCase):
                     "INSERT INTO metadata (key, value) VALUES (?, ?)",
                     ((db._key(key), json.dumps(_pack(record))) for key, record in records.items()),
                 )
+        return expected
+
+    def test_cached_listing_checks_each_shared_file_version_once(self):
+        expected = self.seed_cached_adapters()
+        with (
+            patch("modules.file_identity.os", SimpleNamespace(name="nt", stat=os.stat, path=os.path)),
+            patch.object(local_assets, "file_version", wraps=local_assets.file_version) as version,
+            patch.object(self.cache, "cached_data_for_file", wraps=self.cache.cached_data_for_file) as read,
+            patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect,
+        ):
+            self.scan()
+        self.assertEqual(version.call_count, 501)
+        self.assertCountEqual(
+            [call.args[0] for call in version.call_args_list], [e.filename for e in self.entries.values()]
+        )
+        self.assertEqual(connect.call_count, 4)
+        self.assertEqual({e.name: (e.alias, e.metadata, e.hash, e.shorthash) for e in self.entries.values()}, expected)
+        read.assert_not_called()
+        self.reads.assert_not_called()
+
+    def test_shared_identity_rejects_changed_or_unavailable_change_time(self):
+        path = self.write("loras/adapter.safetensors", "new")
+        fields = cache_file_identity(path)[:-1]
+        key = "lora/adapter"
+        for previous, changed in ((1, 2), (1, None), (None, None)):
+            identity = (*fields, previous)
+            self.metadata[key] = {"file_identity": identity, "value": {"ss_output_name": "old"}}
+            self.caches["hashes-addnet"][key] = {"file_identity": identity, "sha256": "a" * 64}
+            with (
+                self.subTest(previous=previous, changed=changed),
+                patch("modules.file_identity.cache_file_identity", return_value=(*fields, changed)),
+                patch.object(self.hashes, "sha256_from_cache", wraps=self.hashes.sha256_from_cache) as lookup,
+            ):
+                self.reads.reset_mock()
+                self.scan()
+                lookup.assert_called_once()
+                self.reads.assert_called_once()
+                self.assertEqual((self.entries["adapter"].alias, self.entries["adapter"].hash), ("new", ""))
+                self.assertEqual(self.metadata[key]["value"]["ss_output_name"], "old" if changed is None else "new")
+
+    def test_shared_identity_hash_failure_rechecks_metadata_without_retry(self):
+        path = str(self.write("adapter.safetensors", "fresh", "b" * 64))
+        stale = (*cache_file_identity(path)[:-1], -1)
+        metadata = {"file_identity": stale, "value": {"ss_output_name": "old"}}
+        addnet = {"file_identity": stale, "sha256": "a" * 64}
+        for failure in (None, ValueError(), TypeError(), AttributeError()):
+            with (
+                self.subTest(failure=failure),
+                patch.object(self.hashes, "sha256_from_cache", side_effect=failure, return_value=None) as lookup,
+            ):
+                self.errors.reset_mock()
+                entry = self.network("adapter", path, prefetched_metadata=metadata, prefetched_sha256_entry=addnet)
+                lookup.assert_called_once_with(path, "lora/adapter", use_addnet_hash=True, prefetched_entry=addnet)
+                self.assertEqual((entry.alias, entry.hash), ("fresh", "b" * 64))
+                if failure is not None:
+                    self.errors.display.assert_called_once_with(failure, f'reading cached hash of "{path}"')
+        with (
+            patch.object(self.hashes, "sha256_from_cache", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            self.network("adapter", path, prefetched_metadata=metadata, prefetched_sha256_entry=addnet)
+
+    def test_unpaired_or_invalid_records_use_regular_metadata_lookup(self):
+        path = str(self.write("adapter.safetensors", "fresh"))
+        identity = cache_file_identity(path)
+        metadata = {"file_identity": identity, "value": {"ss_output_name": "cached"}}
+        addnet = {"file_identity": identity, "sha256": "a" * 64}
+        for record, hashed, alias, digest in (
+            (None, addnet, "fresh", "a" * 64),
+            ({"file_identity": identity}, addnet, "fresh", "a" * 64),
+            (dict(metadata, file_identity=identity[:-1]), addnet, "fresh", "a" * 64),
+            (dict(metadata, value=[]), addnet, "adapter", "a" * 64),
+            (dict(metadata, value={"ss_output_name": []}), addnet, "adapter", "a" * 64),
+            (dict(metadata, value={"sshs_model_hash": "embedded"}), addnet, "adapter", "embedded"),
+            (metadata, None, "cached", ""),
+            (metadata, {"file_identity": identity}, "cached", ""),
+            (metadata, dict(addnet, sha256=""), "cached", ""),
+            (metadata, dict(addnet, sha256=42), "cached", ""),
+            (metadata, dict(addnet, file_identity=identity[:-1]), "cached", ""),
+        ):
+            with (
+                self.subTest(record=record, hashed=hashed),
+                patch.object(self.cache, "cached_data_for_file", wraps=self.cache.cached_data_for_file) as read,
+            ):
+                entry = self.network("adapter", path, prefetched_metadata=record, prefetched_sha256_entry=hashed)
+                read.assert_called_once()
+                self.assertEqual((entry.alias, entry.hash), (alias, digest))
+
+    def test_mixed_listing_batches_501_addnet_hashes_and_skips_embedded_hashes(self):
+        expected = self.seed_cached_adapters()
         for name, ext, digest in (("plain", "pt", "a" * 64), ("other", "ckpt", "b" * 64)):
             path = self.write(f"loras/{name}.{ext}")
             self.cache_hash(name, path, digest)
@@ -219,9 +310,11 @@ class LoraMetadataReplacementTests(unittest.TestCase):
 
     def test_standalone_network_writes_immediately(self):
         path = self.write("adapter.safetensors", "standalone")
+        self.cache_hash("adapter", path, "a" * 64)
         entry = self.network("adapter", str(path))
         reopened = MetadataCache(self.root / "safetensors-metadata")
         self.assertEqual(reopened["lora/adapter"]["value"], entry.metadata)
+        self.assertEqual((entry.alias, entry.hash), ("standalone", "a" * 64))
 
     def test_listing_supports_two_argument_constructors(self):
         path = self.write("loras/adapter.safetensors")
