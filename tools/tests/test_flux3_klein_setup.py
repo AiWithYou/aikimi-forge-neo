@@ -19,19 +19,45 @@ class Flux3SetupTests(unittest.TestCase):
 
     def test_components_only_succeeds_without_official_diffusion_model(self):
         with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
             with (
                 patch.object(setup, "prepare_runtime"),
                 patch.object(setup, "runtime_ready", return_value=True),
-                patch.object(setup.core, "model_ready", return_value=False),
-                patch.object(setup.core, "components_ready", return_value=True),
+                patch.object(setup.core, "model_ready") as model_ready,
+                patch.object(setup.core, "components_ready", return_value=True) as components_ready,
                 patch.object(setup, "download_asset") as download,
             ):
-                result = setup.run(components_only=True, root=Path(temporary), report=lambda *_: None)
+                result = setup.run(components_only=True, root=root, report=lambda *_: None)
             self.assertTrue(result["ok"])
             self.assertTrue(result["components_ready"])
-            self.assertFalse(result["model_ready"])
+            model_ready.assert_not_called()
+            self.assertIsNone(result["model_ready"])
+            components_ready.assert_called_once_with(root, {"model": "distilled", "precision": "int8", "pup": False})
             self.assertEqual(download.call_count, 2)
             self.assertFalse(any("diffusion_models/" in call.args[1]["path"] for call in download.call_args_list))
+
+    def test_full_setup_checks_components_separately_only_if_model_is_not_ready(self):
+        request = {"model": "base", "precision": "bf16", "pup": True}
+        for ready, components in ((True, True), (False, True), (False, False)):
+            with (
+                self.subTest(model_ready=ready, components_ready=components),
+                tempfile.TemporaryDirectory() as temporary,
+                patch.object(setup, "prepare_runtime"),
+                patch.object(setup, "runtime_ready", return_value=True),
+                patch.object(setup.core, "model_ready", return_value=ready) as model_ready,
+                patch.object(setup.core, "components_ready", return_value=components) as components_ready,
+                patch.object(setup, "download_asset"),
+            ):
+                root = Path(temporary).resolve()
+                result = setup.run(root=root, model="base", precision="bf16", with_pup=True, report=lambda *_: None)
+                model_ready.assert_called_once_with(root, request)
+                if ready:
+                    components_ready.assert_not_called()
+                else:
+                    components_ready.assert_called_once_with(root, request)
+                self.assertIs(result["ok"], ready)
+                self.assertIs(result["model_ready"], ready)
+                self.assertIs(result["components_ready"], components)
 
     def test_cli_defaults_skip_pup_and_allow_explicit_opt_in(self):
         with patch.object(setup, "run", return_value={"ok": True}) as run, redirect_stdout(io.StringIO()):
@@ -99,13 +125,17 @@ class Flux3SetupTests(unittest.TestCase):
             with (
                 patch.object(setup, "prepare_runtime"),
                 patch.object(setup, "runtime_ready", return_value=True),
-                patch.object(setup.core, "model_ready", return_value=False),
+                patch.object(setup.core, "model_ready") as model_ready,
+                patch.object(setup.core, "components_ready") as components_ready,
                 patch.object(setup, "download_asset") as download,
             ):
-                result = setup.run(runtime_only=True, root=Path(temporary))
+                result = setup.run(runtime_only=True, root=Path(temporary).resolve())
             self.assertTrue(result["ok"])
             self.assertTrue(result["runtime_ready"])
-            self.assertFalse(result["model_ready"])
+            model_ready.assert_not_called()
+            components_ready.assert_not_called()
+            self.assertIsNone(result["model_ready"])
+            self.assertIsNone(result["components_ready"])
             download.assert_not_called()
 
     def test_verified_local_file_never_downloads_again(self):

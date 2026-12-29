@@ -300,7 +300,6 @@ def run(
     runtime_only=False,
 ):
     value = manifest()
-    request = {"profile": profile}
     root = core.safe_model_root(root)
     plan = [] if runtime_only else download_plan(profile=profile)
     targets = [(spec, target_path(root, spec["path"])) for spec in plan]
@@ -320,7 +319,7 @@ def run(
         if not core.runtime_ready(root):
             raise MingImageSetupError("Ming Imageの実行環境を検証できませんでした。")
         if runtime_only:
-            return {**result, "ok": True, "runtime_ready": True, "model_ready": core.model_ready(root, request)}
+            return {**result, "ok": True, "runtime_ready": True, "model_ready": None}
         files = install_models(root, targets, value, download)
     return {**result, "ok": True, "files": len(files), "runtime_ready": True, "model_ready": True}
 
