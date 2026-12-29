@@ -24,9 +24,7 @@ def update_generation_info(generation_info, html_info, img_index):
             return html_info, gr.skip()
         return plaintext_to_html(generation_info["infotexts"][img_index]), gr.skip()
     except Exception:
-        pass
-    # if the json parse or anything else fails, just return the old html_info
-    return html_info, gr.skip()
+        return html_info, gr.skip()
 
 
 def plaintext_to_html(text, classname=None):
@@ -37,19 +35,15 @@ def plaintext_to_html(text, classname=None):
 
 def update_logfile(logfile_path, fields):
     """Update a logfile from old format to new format to maintain CSV integrity."""
-    with open(logfile_path, "r", encoding="utf8", newline="") as file:
+    with open(logfile_path, encoding="utf8", newline="") as file:
         reader = csv.reader(file)
-        rows = list(reader)
+        header = next(reader, None)
 
-    # blank file: leave it as is
-    if not rows:
-        return
+        # blank file or already synced: leave it as is
+        if header is None or len(header) == len(fields):
+            return
 
-    # file is already synced, do nothing
-    if len(rows[0]) == len(fields):
-        return
-
-    rows[0] = fields
+        rows = [fields, *reader]
 
     # append new fields to each row as empty values
     for row in rows[1:]:
