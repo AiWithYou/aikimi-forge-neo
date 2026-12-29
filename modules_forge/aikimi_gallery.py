@@ -13,7 +13,7 @@ import zlib
 from collections import OrderedDict, deque
 from functools import lru_cache, partial
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from sys import getsizeof
 
 from PIL import Image, ImageOps
@@ -27,6 +27,7 @@ from modules_forge.workspace_store import (
     read_json,
     resolved_root,
     state_transaction,
+    validate_relative_path,
     write_json,
 )
 
@@ -354,14 +355,27 @@ class Gallery:
     def favorites_path(self):
         return managed_path(self.root, STATE_DIRECTORY + "/gallery_favorites.json")
 
-    def _favorites(self):
+    def _read_favorites(self):
         try:
             values = read_json(self.favorites_path)
         except FileNotFoundError:
-            return set()
+            return []
         if not isinstance(values, list) or len(values) > 4096:
             raise ValueError("お気に入りの形式が不正です。")
+        return values
+
+    def _favorites(self):
+        values = self._read_favorites()
         return {key for key in values if _is_gallery_result(managed_path(self.root, key).relative_to(self.root))}
+
+    def _favorites_for_listing(self):
+        # These IDs are only lookup keys. The scan and media_path validate the files.
+        starred = set()
+        for key in self._read_favorites():
+            validate_relative_path(key)
+            if _is_gallery_result(PurePosixPath(key)):
+                starred.add(key)
+        return starred
 
     def favorite(self, identifier, enabled):
         with state_transaction(self.root):
@@ -470,7 +484,7 @@ class Gallery:
         with resolved_root(self.root) as base:
             if str(base) != str(self.root):
                 raise ValueError("管理対象外です。")
-            starred = self._favorites()
+            starred = self._favorites_for_listing()
             total = 0
             truncated = False
             keyword = query.casefold()
