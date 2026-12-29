@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image, PngImagePlugin
 
@@ -554,3 +555,157 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(pool.submit(gpu_residency.residency_snapshot).result()["current_engine"], "moss_image")
         finally:
             gpu_residency.finish()
+
+
+class GalleryMediaTests(unittest.TestCase):
+    def setUp(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from starlette.middleware.gzip import GZipMiddleware
+
+        from modules.aikimi_workspace_api import register_workspace_routes
+        from modules_forge.workspace_store import open_regular
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.key = "outputs/clip.mp4"
+        self.path = root / self.key
+        self.path.parent.mkdir()
+        self.data = bytes(range(251)) * 270
+        self.path.write_bytes(self.data)
+        app = FastAPI()
+        app.add_middleware(GZipMiddleware, minimum_size=1000)
+        app.auth = True
+        app.tokens = {"test-session": "operator"}
+        app.cookie_id = "workspace"
+        with mock.patch("modules.paths_internal.data_path", str(root)):
+            register_workspace_routes(app)
+        self.client = self.enterContext(TestClient(app))
+        self.client.cookies.set("access-token-workspace", "test-session")
+
+        def track_open(path):
+            self.stream = open_regular(path)
+            self.addCleanup(self.stream.close)
+            self.read = self.enterContext(mock.patch.object(self.stream, "read", wraps=self.stream.read))
+            return self.stream
+
+        self.open = self.enterContext(mock.patch("modules.aikimi_workspace_api.open_regular", side_effect=track_open))
+
+    def get(self, headers=None, key=None):
+        return self.client.get("/aikimi/api/v1/gallery/media", params={"id": key or self.key}, headers=headers)
+
+    def check_response(self, response, status, content, etag=None):
+        self.assertEqual(response.status_code, status)
+        self.assertEqual(response.content, content)
+        self.assertTrue(self.stream.closed)
+        self.assertEqual(response.headers["accept-ranges"], "bytes")
+        self.assertEqual(response.headers["cache-control"], "private, max-age=60, must-revalidate")
+        self.assertEqual(response.headers["vary"], "Cookie, Authorization")
+        self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+        self.assertEqual(response.headers["content-security-policy"], "sandbox")
+        self.assertRegex(response.headers["etag"], r'^"[0-9a-f]{64}"$')
+        if etag:
+            self.assertEqual(response.headers["etag"], etag)
+        if status in (200, 206):
+            self.assertEqual(response.headers["content-length"], str(len(content)))
+            self.assertEqual(response.headers["content-type"], "video/mp4")
+        else:
+            self.read.assert_not_called()
+        if status == 304:
+            self.assertNotIn("content-length", response.headers)
+        if status in (200, 304):
+            self.assertNotIn("content-range", response.headers)
+
+    def test_full_and_single_ranges_read_only_requested_bytes(self):
+        full = self.get()
+        self.check_response(full, 200, self.data)
+        size = len(self.data)
+        for value, start, stop in (
+            ("bytes=0-0", 0, 1),
+            ("bytes=7-65545", 7, 65546),
+            ("bytes=65536-", 65536, size),
+            (f"bytes={size - 1}-{size + 50}", size - 1, size),
+            ("bytes=-10", size - 10, size),
+            ("bytes=-999999", 0, size),
+            ("BYTES=003-005", 3, 6),
+            ("bytes=" + "0" * 5000 + "4-5", 4, 6),
+            ("bytes=5-" + "9" * 5000, 5, size),
+        ):
+            with self.subTest(value=value[:40]):
+                response = self.get({"Range": value})
+                self.check_response(response, 206, self.data[start:stop], full.headers["etag"])
+                self.assertEqual(response.headers["content-range"], f"bytes {start}-{stop - 1}/{size}")
+                expected = [mock.call(min(65536, stop - i)) for i in range(start, stop, 65536)]
+                self.assertEqual(self.read.call_args_list, expected)
+
+    def test_unsatisfiable_ranges_and_empty_file(self):
+        size = len(self.data)
+        for value in (f"bytes={size}-", "bytes=999999-1000000", "bytes=-0", "bytes=" + "9" * 5000 + "-"):
+            with self.subTest(value=value[:40]):
+                response = self.get({"Range": value})
+                self.check_response(response, 416, b"")
+                self.assertEqual(response.headers["content-range"], f"bytes */{size}")
+        self.path.write_bytes(b"")
+        self.check_response(self.get(), 200, b"")
+        response = self.get({"Range": "bytes=0-"})
+        self.check_response(response, 416, b"")
+        self.assertEqual(response.headers["content-range"], "bytes */0")
+        self.check_response(self.get({"Range": "bytes=-1"}), 200, b"")
+
+    def test_invalid_and_multiple_ranges_return_full_media(self):
+        for value in (
+            "items=0-1",
+            "bytes=-",
+            "bytes=--1",
+            "bytes=1--3",
+            "bytes=5-3",
+            "bytes=+1-3",
+            "bytes=1 -2",
+            "bytes=1-2x",
+            "bytes=1-2,5-7",
+        ):
+            with self.subTest(value=value):
+                self.check_response(self.get({"Range": value}), 200, self.data)
+        self.check_response(self.get([("Range", "bytes=1-2"), ("Range", "bytes=5-7")]), 200, self.data)
+
+    def test_revalidation_precedes_range_and_if_range_requires_a_strong_match(self):
+        etag = self.get().headers["etag"]
+        for headers in (
+            {"If-None-Match": etag},
+            {"If-None-Match": f'"old", W/{etag}'},
+            {"If-None-Match": "*", "Range": "bytes=999999-"},
+        ):
+            self.check_response(self.get(headers), 304, b"", etag)
+        for validator in ('"old"', f"W/{etag}", "Sun, 06 Nov 1994 08:49:37 GMT"):
+            self.check_response(self.get({"Range": "bytes=1-3", "If-Range": validator}), 200, self.data, etag)
+        response = self.get({"Range": "bytes=1-3", "If-Range": etag, "If-None-Match": '"old"'})
+        self.check_response(response, 206, self.data[1:4], etag)
+        self.path.write_bytes(b"changed")
+        changed = self.get({"If-None-Match": etag})
+        self.check_response(changed, 200, b"changed")
+        self.assertNotEqual(changed.headers["etag"], etag)
+
+    def test_conditional_and_range_requests_require_auth_and_file_access(self):
+        for headers in ({"If-None-Match": "*"}, {"Range": "bytes=0-1"}, {"Range": "bytes=999999-"}):
+            with self.subTest(headers=headers):
+                self.client.cookies.clear()
+                self.assertEqual(self.get(headers).status_code, 401)
+                self.client.cookies.set("access-token-workspace", "test-session")
+                self.assertEqual(self.get(headers, "outputs/../clip.mp4").status_code, 400)
+                self.open.assert_not_called()
+                with mock.patch("modules.aikimi_workspace_api.open_regular", side_effect=PermissionError):
+                    self.assertEqual(self.get(headers).status_code, 400)
+
+    def test_closes_stream_on_setup_and_read_errors(self):
+        for operation in ("fileno", "seek", "read"):
+            with (
+                self.subTest(operation=operation),
+                self.path.open("rb") as stream,
+                mock.patch("modules.aikimi_workspace_api.open_regular", return_value=stream),
+                mock.patch.object(stream, operation, side_effect=OSError("media unavailable")),
+            ):
+                if operation == "read":
+                    with self.assertRaisesRegex(OSError, "media unavailable"):
+                        self.get({"Range": "bytes=1-2"})
+                else:
+                    self.assertEqual(self.get({"Range": "bytes=1-2"}).status_code, 400)
+                self.assertTrue(stream.closed)
