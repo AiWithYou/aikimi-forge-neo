@@ -335,6 +335,7 @@ def on_ui_tabs():
     initial = local_assets.selection("moss_image").get("checkpoint", "official")
     if not isinstance(initial, str) or not initial:
         initial = "official"
+    lora_choices = local_lora.inventory(MODEL_ROOT)
     with gr.Blocks(analytics_enabled=False) as blocks:
         with gr.Row() as model_controls:
             model = gr.Dropdown(
@@ -363,7 +364,7 @@ def on_ui_tabs():
         with gr.Column() as lora_controls:
             with gr.Row():
                 loras = gr.Dropdown(
-                    local_lora.inventory(MODEL_ROOT),
+                    lora_choices,
                     value=[],
                     multiselect=True,
                     label="LoRA",
@@ -412,7 +413,7 @@ def on_ui_tabs():
                     elem_id="moss-image-reference-attention",
                 )
                 edit_lora = gr.Dropdown(
-                    [("選択してください", ""), *local_lora.inventory(MODEL_ROOT)],
+                    [("選択してください", ""), *lora_choices],
                     value="",
                     label="編集用LoRA",
                     elem_id="moss-image-edit-lora",

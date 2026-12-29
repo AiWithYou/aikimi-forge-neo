@@ -4,6 +4,7 @@ import importlib
 import json
 import math
 import os
+import stat
 import struct
 import tempfile
 import unittest
@@ -64,7 +65,7 @@ class LoraTests(unittest.TestCase):
 
     def test_inventory_header_and_content_identity_change_together(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             path = adapter(root / "loras/AikimiLoRA.safetensors")
             adapter(root / "loras/.hidden.safetensors")
             self.assertEqual(self.lora().inventory(root), ["AikimiLoRA.safetensors"])
@@ -76,9 +77,46 @@ class LoraTests(unittest.TestCase):
             self.assertNotEqual(before["sha256"], self.lora().inspect(root, path.name)["sha256"])
             self.assertNotIn("path", before)
 
+    def test_inventory_checks_the_managed_directory_once_and_sorts_visible_files(self):
+        lora = self.lora()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            directory = root / "loras"
+            self.assertEqual(lora.inventory(root), [])
+            self.assertFalse(directory.exists())
+            adapter(directory / "Zebra.safetensors")
+            adapter(directory / "a/b/style.safetensors")
+            adapter(directory / ".hidden/style.safetensors")
+            (directory / ".safetensors").mkdir()
+            (directory / "folder.safetensors").mkdir()
+            with patch.object(lora, "canonical_path", wraps=lora.canonical_path) as check:
+                self.assertEqual(lora.inventory(root), ["a/b/style.safetensors", "Zebra.safetensors"])
+            check.assert_called_once_with(directory)
+
+    def test_inventory_and_resolution_reject_links_at_every_level(self):
+        lora = self.lora()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve() / "models/flux"
+            directory = root / "loras"
+            file = adapter(directory / "nested/style.safetensors")
+            original = Path.lstat
+            for link in (root.parent, root, directory, file.parent, file):
+
+                def linked(path, link=link):
+                    if path != link:
+                        return original(path)
+                    if path == file:
+                        return SimpleNamespace(st_mode=stat.S_IFLNK)
+                    return SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=0xA0000003)
+
+                with self.subTest(link=link), patch.object(Path, "lstat", linked):
+                    self.assertEqual(lora.inventory(root), [])
+                    with self.assertRaisesRegex(core.Flux3Error, "LoRAが見つからない"):
+                        lora.resolve(root, "nested/style.safetensors")
+
     def test_linked_adapter_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             target = adapter(root / "outside.safetensors")
             (root / "loras").mkdir()
             try:

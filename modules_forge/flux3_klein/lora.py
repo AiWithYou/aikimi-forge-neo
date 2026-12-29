@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import stat
 from pathlib import Path, PurePosixPath
 
 from modules_forge import local_assets
@@ -40,14 +41,28 @@ def validate_name(name):
     return name
 
 
+def _resolve_in(directory: Path, name: str) -> Path:
+    validate_name(name)
+    candidate = directory
+    for part in PurePosixPath(name).parts:
+        candidate = candidate / part
+        try:
+            attributes = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(attributes.st_mode) or getattr(attributes, "st_reparse_tag", 0) & 0x20000000:
+            raise ValueError("linked paths are not allowed for FLUX 3 managed files")
+    path = candidate.resolve(strict=False)
+    if not path.is_relative_to(directory) or not path.is_file():
+        raise ValueError("missing")
+    return path
+
+
 def resolve(root, name):
     validate_name(name)
     try:
         directory = canonical_path(Path(root) / "loras")
-        path = canonical_path(directory / name)
-        if not path.is_relative_to(directory) or not path.is_file():
-            raise ValueError("missing")
-        return path
+        return _resolve_in(directory, name)
     except (OSError, ValueError) as error:
         raise Flux3Error("LoRAが見つからないか、管理フォルダー外を参照しています。一覧を更新してください。") from error
 
@@ -55,12 +70,14 @@ def resolve(root, name):
 def inventory(root):
     try:
         directory = canonical_path(Path(root) / "loras")
+        if not directory.is_dir():
+            return []
         result = []
         for path in directory.rglob("*.safetensors"):
             name = path.relative_to(directory).as_posix()
             try:
-                resolve(root, name)
-            except ValueError:
+                _resolve_in(directory, name)
+            except (OSError, ValueError):
                 continue
             result.append(name)
         return sorted(result, key=str.casefold)
