@@ -465,6 +465,7 @@ class ApiEmbeddingTests(unittest.TestCase):
                 "devices": SimpleNamespace(device="cpu"),
                 "load_torch_file": self.read_tensor,
                 "hashes": SimpleNamespace(cache=lambda _: cache, sha256=MagicMock(return_value=None)),
+                "errors": MagicMock(),
             },
         )
         ti_package = SimpleNamespace(textual_inversion=SimpleNamespace(**ti))
@@ -696,6 +697,36 @@ class ApiEmbeddingTests(unittest.TestCase):
         api = self.api_class(MagicMock(), Lock())
         self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
         self.assertTrue(torch.equal(api.embedding_db.word_embeddings["first"].vec, torch.full((1, 8), 3.0)))
+
+    def test_transient_read_failure_leaves_snapshot_unset(self):
+        self.read_tensor.side_effect = PermissionError("locked")
+        self.source.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(self.source.word_embeddings, {})
+        self.assertIsNone(self.source.loaded_snapshot)
+        self.read_tensor.side_effect = None
+        self.read_tensor.reset_mock()
+        self.load.reset_mock()
+        self.connect.reset_mock()
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
+
+    def test_none_tensor_load_leaves_snapshot_unset(self):
+        import io
+        from contextlib import redirect_stdout
+
+        self.read_tensor.side_effect = lambda _path: None
+        with redirect_stdout(io.StringIO()):
+            self.source.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(self.source.word_embeddings, {})
+        self.assertIsNone(self.source.loaded_snapshot)
+        self.read_tensor.side_effect = None
+        self.read_tensor.reset_mock()
+        self.load.reset_mock()
+        self.connect.reset_mock()
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
 
 
 class OptionUpdateTests(unittest.TestCase):

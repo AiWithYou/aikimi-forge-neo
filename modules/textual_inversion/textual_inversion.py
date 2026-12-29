@@ -90,6 +90,7 @@ class EmbeddingDatabase:
         self.embedding_dirs = {}
         self.previously_displayed_embeddings = ()
         self.loaded_snapshot = None
+        self._load_failed = False
 
     def add_embedding_dir(self, path):
         self.embedding_dirs[path] = DirWithTextualInversionEmbeddings(path)
@@ -142,6 +143,7 @@ class EmbeddingDatabase:
             )
             self.register_embedding(embedding, None)
         else:
+            self._load_failed = True
             print(f'Failed to load Textual Inversion "{name}"')  # noqa: T201 - console diagnostic
 
     @staticmethod
@@ -191,6 +193,7 @@ class EmbeddingDatabase:
                     else:
                         self.load_from_file(path, filename, prefetched_sha256_entry=entries[key])
                 except Exception:
+                    self._load_failed = True
                     errors.report(f"Error loading embedding {filename}", exc_info=True)
 
     def load_from_dir(self, embdir):
@@ -245,6 +248,7 @@ class EmbeddingDatabase:
         self.word_embeddings.clear()
         self.skipped_embeddings.clear()
         self.loaded_snapshot = None
+        self._load_failed = False
 
         if sync_with_sd_model:
             self.expected_shape = self.get_expected_shape()
@@ -269,7 +273,7 @@ class EmbeddingDatabase:
         sorted_word_embeddings = {e.name: e for e in sorted(self.word_embeddings.values(), key=lambda e: e.name.lower())}
         self.word_embeddings.clear()
         self.word_embeddings.update(sorted_word_embeddings)
-        if track_snapshot and before_snapshot is not None and self.directory_snapshot(snapshot_path) == before_snapshot:
+        if track_snapshot and not self._load_failed and before_snapshot is not None and self.directory_snapshot(snapshot_path) == before_snapshot:
             self.loaded_snapshot = before_snapshot
 
     def find_embedding_at_position(self, tokens, offset):
