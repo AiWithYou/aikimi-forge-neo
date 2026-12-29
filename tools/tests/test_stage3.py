@@ -36,6 +36,7 @@ class WorkspaceTests(unittest.TestCase):
 
         folder = self.root / "outputs"
         folder.mkdir()
+        resolved_folder = folder.resolve()
         metadata = PngImagePlugin.PngInfo()
         metadata.add_text("parameters", "ocean\nSteps: 20")
         image = folder / "0.png"
@@ -45,15 +46,21 @@ class WorkspaceTests(unittest.TestCase):
             (folder / f"{index}.png").write_bytes(png)
             (folder / f"{index}.json").write_text(json.dumps({"model": f"coral-{index}", "seed": index}))
         gallery._METADATA_CACHE.clear()
-        with mock.patch.object(gallery, "open_regular", wraps=gallery.open_regular) as opened:
+        with (
+            mock.patch.object(gallery, "open_regular", wraps=gallery.open_regular) as opened,
+            mock.patch.object(gallery, "read_json", wraps=gallery.read_json) as read,
+        ):
             first = gallery.Gallery(self.root).list_items(query="ocean", limit=40)
             self.assertEqual(first["total"], 300)
-            first_opens = sum(call.args[0].parent == folder for call in opened.call_args_list)
-            self.assertEqual(first_opens, 600)
+            first_opens = sum(call.args[0].parent == resolved_folder for call in opened.call_args_list)
+            first_reads = sum(call.args[0].parent == resolved_folder for call in read.call_args_list)
+            self.assertEqual((first_opens, first_reads), (300, 300))
             opened.reset_mock()
+            read.reset_mock()
             second = gallery.Gallery(self.root).list_items(query="ocean", limit=40)
-            second_opens = sum(call.args[0].parent == folder for call in opened.call_args_list)
-        self.assertEqual(second_opens, 0)
+            second_opens = sum(call.args[0].parent == resolved_folder for call in opened.call_args_list)
+            second_reads = sum(call.args[0].parent == resolved_folder for call in read.call_args_list)
+        self.assertEqual((second_opens, second_reads), (0, 0))
         self.assertEqual(second, first)
 
     def test_gallery_metadata_cache_bounds_and_copies(self):
@@ -135,9 +142,18 @@ class WorkspaceTests(unittest.TestCase):
                     {"prompt": "ocean token=<redacted>", "negative_prompt": "", "steps": "20"},
                 ],
             )
+        sidecar = path.with_suffix(".json").resolve()
+        original_read_json = gallery.read_json
+
+        def forbid_sidecar(target, *args, **kwargs):
+            if target == sidecar:
+                raise PermissionError
+            return original_read_json(target, *args, **kwargs)
+
         with (
             mock.patch.object(gallery, "managed_path", wraps=gallery.managed_path) as validate,
             mock.patch.object(gallery, "open_regular", side_effect=PermissionError),
+            mock.patch.object(gallery, "read_json", side_effect=forbid_sidecar),
         ):
             self.assertEqual(instance.list_items(query="ocean")["total"], 1)
             validate.assert_any_call(instance.root, "outputs/scene.json")
@@ -181,6 +197,8 @@ class WorkspaceTests(unittest.TestCase):
         Image.new("RGB", (1, 1)).save(path, pnginfo=metadata)
         sidecar = path.with_suffix(".json")
         sidecar.write_text('{"prompt":"coral"}')
+        path = path.resolve()
+        sidecar = sidecar.resolve()
         gallery._METADATA_CACHE.clear()
         info_png = path.stat()
         info_json = sidecar.stat()

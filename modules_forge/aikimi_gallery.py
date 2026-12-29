@@ -279,20 +279,10 @@ def _sidecar_fields(path, identity):
     cached = _METADATA_CACHE.get(key)
     if cached is not None:
         return cached
-    with open_regular(path) as stream:
-        info = os.fstat(stream.fileno())
-        raw = stream.read(262145)
-    if len(raw) > 262144:
-        raise ValueError("ファイル容量の上限を超えています。")
-    try:
-        parsed = json.loads(raw)
-    except (RecursionError, UnicodeError, ValueError):
-        raise ValueError("JSON の形式が不正です。") from None
     fields = {}
-    _collect(parsed, fields)
-    if (info.st_mtime_ns, info.st_size, info.st_ino) == (identity[0], identity[2], identity[3]) and (
-        os.name == "nt" or info.st_ctime_ns == identity[1]
-    ):
+    _collect(read_json(path, 262144), fields)
+    info = path.stat()
+    if (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino) == identity:
         _METADATA_CACHE.put(key, fields)
     return fields
 
