@@ -378,6 +378,105 @@ class MiniMaxH3WorkflowTests(unittest.TestCase):
             prepare_media(request, Path(temporary))
 
 
+class MiniMaxH3HistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.output = self.root / "forge"
+        self.runtime_output = self.root / "output" / "video"
+        self.output.mkdir()
+        self.runtime_output.mkdir(parents=True)
+
+    def test_history_matches_platform_specific_names_in_each_directory(self):
+        forge = {"MiniMax_H3_forge.mp4"}
+        runtime = {"clip_MiniMax-H3_a.mp4", "clip_minimax-h3_b.mp4", "MiniMaxH3_minimaxh3.mp4"}
+        forge_windows = {"minimax_h3_lower.mp4", "MiNiMaX_H3_mixed.mp4", "MiniMax_H3_upper.MP4"}
+        runtime_windows = {"clip_MINIMAX-h3_mixed.mp4", "clip_MiniMax-H3_upper.MP4"}
+        for name in forge | forge_windows | {"clip_MiniMax_H3_extra.mp4", "MiniMax_H3_a.mov"}:
+            (self.output / name).touch()
+        for name in runtime | runtime_windows | {"other.mp4", "MiniMaxH3.mp4.tmp"}:
+            (self.runtime_output / name).touch()
+        (self.runtime_output / "MiniMax_H3_folder.mp4").mkdir()
+
+        for platform in ("nt", "posix"):
+            platform_os = SimpleNamespace(name=platform, scandir=os.scandir)
+            with self.subTest(platform=platform), mock.patch.object(h3_bridge, "os", platform_os):
+                items = list_history(self.root, self.output)
+                expected = forge | runtime
+                if platform == "nt":
+                    expected |= forge_windows | runtime_windows
+                self.assertCountEqual([item.path.name for item in items], expected)
+
+    def test_history_scans_once_and_resolves_and_stats_each_video_once(self):
+        videos = {self.runtime_output / f"MiniMax_H3_{index:04d}.mp4" for index in range(1000)}
+        for path in videos:
+            path.touch()
+        for runtime, output in ((None, self.runtime_output), (self.root, self.root / "missing")):
+            with (
+                self.subTest(runtime=runtime),
+                mock.patch.object(os, "scandir", wraps=os.scandir) as scan,
+                mock.patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve,
+                mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as stat,
+            ):
+                items = list_history(runtime, output, limit=len(videos))
+                self.assertEqual(len(items), len(videos))
+                for operation in (resolve, stat):
+                    paths = [call.args[0] for call in operation.call_args_list if call.args[0].suffix == ".mp4"]
+                    self.assertEqual(len(paths), len(videos))
+                    self.assertEqual(set(paths), videos)
+                scan.assert_called_once_with(self.runtime_output)
+
+    def test_history_rejects_external_symlinks_before_stat(self):
+        outside = self.root / "outside.mp4"
+        outside.touch()
+        for directory in (self.output, self.runtime_output):
+            try:
+                (directory / "MiniMax_H3_link.mp4").symlink_to(outside)
+            except OSError as exc:
+                self.skipTest(f"File symlinks are unavailable: {exc}")
+
+        with mock.patch.object(Path, "stat", autospec=True, side_effect=Path.stat) as stat:
+            self.assertEqual(list_history(self.root, self.output), [])
+        self.assertFalse(any(call.args[0].suffix == ".mp4" for call in stat.call_args_list))
+
+    def test_history_prefers_forge_and_limits_after_sorting_both_sources(self):
+        old = self.runtime_output / "MiniMax_H3_a.mp4"
+        shared = self.runtime_output / "MiniMax_H3_b.mp4"
+        newest = self.runtime_output / "clip_MiniMaxH3_c.mp4"
+        for timestamp, video in enumerate((old, shared, newest), start=1_700_000_000):
+            video.write_bytes(b"video")
+            os.utime(video, (timestamp, timestamp))
+
+        items = list_history(self.root, self.runtime_output, limit=2)
+        self.assertEqual(
+            items,
+            [
+                HistoryItem(newest, newest.stat().st_mtime, "ComfyUI", 5),
+                HistoryItem(shared, shared.stat().st_mtime, "Forge Neo", 5),
+            ],
+        )
+
+    def test_history_skips_unreadable_directory_and_missing_entry(self):
+        missing = self.runtime_output / "MiniMax_H3_missing.mp4"
+        video = self.runtime_output / "MiniMax_H3_ok.mp4"
+        missing.touch()
+        video.touch()
+        scandir, stat = os.scandir, Path.stat
+
+        def scan_directory(directory):
+            if directory == self.output:
+                raise PermissionError
+            return scandir(directory)
+
+        def stat_file(path, **kwargs):
+            if path == missing:
+                raise FileNotFoundError
+            return stat(path, **kwargs)
+
+        with mock.patch.object(os, "scandir", scan_directory), mock.patch.object(Path, "stat", stat_file):
+            items = list_history(self.root, self.output)
+        self.assertEqual([item.path for item in items], [video])
+
+
 class MiniMaxH3RuntimeTests(unittest.TestCase):
     def setUp(self):
         # 遅延後始末をmockするテストも、実ジョブと同じ所有権を保持する。
