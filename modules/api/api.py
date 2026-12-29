@@ -111,12 +111,19 @@ def _init_embedding_db(embeddings_dir):
     ):
         source_dir = next(iter(source.embedding_dirs.values()))
         source_path = os.path.normcase(os.path.abspath(str(source_dir.path)))
-        if source_path == os.path.normcase(os.path.abspath(str(embeddings_dir))) and not source_dir.has_changed():
+        source_snapshot = getattr(source, "loaded_snapshot", None)
+        if (
+            source_snapshot is not None
+            and source_path == os.path.normcase(os.path.abspath(str(embeddings_dir)))
+            and not source_dir.has_changed()
+            and db.directory_snapshot(embeddings_dir) == source_snapshot
+        ):
             # Share loaded embeddings, but keep the indexes independent for API refreshes.
             db.word_embeddings.update(source.word_embeddings)
             db.skipped_embeddings.update(source.skipped_embeddings)
             db.ids_lookup.update({token: list(entries) for token, entries in source.ids_lookup.items()})
             db.embedding_dirs[embeddings_dir].mtime = source_dir.mtime
+            db.loaded_snapshot = source_snapshot
             return db
 
     db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)

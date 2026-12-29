@@ -583,6 +583,120 @@ class ApiEmbeddingTests(unittest.TestCase):
         self.source.expected_shape = 768
         self.assert_reloaded()
 
+    def _reload_source_with_nested(self, *filenames):
+        import safetensors.torch
+        import torch
+
+        nested = self.directory / "nested"
+        nested.mkdir(exist_ok=True)
+        for name in filenames:
+            safetensors.torch.save_file({"weight": torch.ones(1, 8)}, str(nested / name))
+        self.source.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.source.skipped_embeddings["other"] = self.source.skipped_embeddings.get("other") or SimpleNamespace(
+            name="other", step=7, sd_checkpoint=None, sd_checkpoint_name=None, shape=None, vectors=0
+        )
+        self.read_tensor.reset_mock()
+        self.load.reset_mock()
+        self.connect.reset_mock()
+        return nested
+
+    def test_nested_file_added_forces_reload(self):
+        import safetensors.torch
+        import torch
+
+        nested = self._reload_source_with_nested()
+        safetensors.torch.save_file({"weight": torch.ones(1, 8)}, str(nested / "added.safetensors"))
+        self.assertFalse(self.source_dir.has_changed())
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(sorted(api.get_embeddings()["loaded"]), ["added", "first"])
+
+    def test_nested_file_removed_forces_reload(self):
+        nested = self._reload_source_with_nested("removed.safetensors")
+        (nested / "removed.safetensors").unlink()
+        self.assertFalse(self.source_dir.has_changed())
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
+
+    def test_inplace_overwrite_with_restored_mtime_forces_reload(self):
+        import safetensors.torch
+        import torch
+
+        target = self.directory / "first.safetensors"
+        original_stat = target.stat()
+        replacement = self.directory.parent / "replacement.safetensors"
+        safetensors.torch.save_file({"weight": torch.full((1, 8), 2.0)}, str(replacement))
+        payload = replacement.read_bytes()
+        self.assertEqual(len(payload), original_stat.st_size)
+        with target.open("r+b") as handle:
+            handle.write(payload)
+            handle.truncate(len(payload))
+        os.utime(target, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        self.assertFalse(self.source_dir.has_changed())
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.assertTrue(torch.equal(api.embedding_db.word_embeddings["first"].vec, torch.full((1, 8), 2.0)))
+
+    def test_unreliable_change_time_or_missing_snapshot_forces_reload(self):
+        from modules import file_identity
+
+        self.source.loaded_snapshot = None
+        self.assert_reloaded()
+        self.load.reset_mock()
+        self.read_tensor.reset_mock()
+        self.connect.reset_mock()
+        self.source.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.load.reset_mock()
+        self.read_tensor.reset_mock()
+        self.connect.reset_mock()
+        original = file_identity.cache_file_identity
+
+        def drop_change_time(filename):
+            return (*original(filename)[:6], None)
+
+        with patch.object(file_identity, "cache_file_identity", side_effect=drop_change_time):
+            self.assert_reloaded()
+
+    def test_non_embedding_nested_file_keeps_reuse(self):
+        nested = self._reload_source_with_nested()
+        (nested / "preview.png").write_bytes(b"png-bytes")
+        self.assertFalse(self.source_dir.has_changed())
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_not_called()
+        self.read_tensor.assert_not_called()
+        self.connect.assert_not_called()
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
+
+    def test_file_changed_during_ui_load_leaves_snapshot_unset(self):
+        import safetensors.torch
+        import torch
+
+        target = self.directory / "first.safetensors"
+        original_read = self.read_tensor._mock_wraps
+        changed = False
+
+        def read_then_mutate(path):
+            nonlocal changed
+            data = original_read(path)
+            if not changed:
+                changed = True
+                replacement = self.directory.parent / "mutated.safetensors"
+                safetensors.torch.save_file({"weight": torch.full((1, 8), 3.0)}, str(replacement))
+                target.write_bytes(replacement.read_bytes())
+            return data
+
+        self.read_tensor.side_effect = read_then_mutate
+        self.source.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.assertIsNone(self.source.loaded_snapshot)
+        self.read_tensor.side_effect = None
+        self.read_tensor.reset_mock()
+        self.load.reset_mock()
+        self.connect.reset_mock()
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.assertTrue(torch.equal(api.embedding_db.word_embeddings["first"].vec, torch.full((1, 8), 3.0)))
+
 
 class OptionUpdateTests(unittest.TestCase):
     @classmethod

@@ -89,17 +89,21 @@ class EmbeddingDatabase:
         self.expected_shape = -1
         self.embedding_dirs = {}
         self.previously_displayed_embeddings = ()
+        self.loaded_snapshot = None
 
     def add_embedding_dir(self, path):
         self.embedding_dirs[path] = DirWithTextualInversionEmbeddings(path)
+        self.loaded_snapshot = None
 
     def clear_embedding_dirs(self):
         self.embedding_dirs.clear()
+        self.loaded_snapshot = None
 
     def register_embedding(self, embedding, model):
         return self.register_embedding_by_name(embedding, model, embedding.name)
 
     def register_embedding_by_name(self, embedding, model, name):
+        self.loaded_snapshot = None
         ids = [0, 0, 0]  # model.cond_stage_model.tokenize([name])[0]
         first_id = ids[0]
         if first_id not in self.ids_lookup:
@@ -192,6 +196,40 @@ class EmbeddingDatabase:
     def load_from_dir(self, embdir):
         self._load_from_dirs([embdir])
 
+    @staticmethod
+    def directory_snapshot(path):
+        if not os.path.isdir(path):
+            return ()
+        from modules.file_identity import cache_file_identity
+
+        entries = []
+        walk_failed = False
+
+        def on_error(_error):
+            nonlocal walk_failed
+            walk_failed = True
+
+        for root, _, fns in os.walk(path, followlinks=True, onerror=on_error):
+            if walk_failed:
+                return None
+            for fn in fns:
+                if os.path.splitext(fn)[1].lower() not in EmbeddingDatabase._extensions:
+                    continue
+                fullfn = os.path.join(root, fn)
+                try:
+                    identity = cache_file_identity(fullfn)
+                except OSError:
+                    return None
+                if identity[2] == 0:
+                    continue
+                if identity[-1] is None:
+                    return None
+                entries.append(identity)
+        if walk_failed:
+            return None
+        entries.sort()
+        return tuple(entries)
+
     def load_textual_inversion_embeddings(self, force_reload=False, sync_with_sd_model=True):
         if not force_reload:
             need_reload = False
@@ -206,11 +244,19 @@ class EmbeddingDatabase:
         self.ids_lookup.clear()
         self.word_embeddings.clear()
         self.skipped_embeddings.clear()
+        self.loaded_snapshot = None
 
         if sync_with_sd_model:
             self.expected_shape = self.get_expected_shape()
 
         custom_dir_loader = type(self).load_from_dir is not EmbeddingDatabase.load_from_dir
+        track_snapshot = (
+            not custom_dir_loader
+            and type(self).load_from_file is EmbeddingDatabase.load_from_file
+            and len(self.embedding_dirs) == 1
+        )
+        snapshot_path = next(iter(self.embedding_dirs.values())).path if track_snapshot else None
+        before_snapshot = self.directory_snapshot(snapshot_path) if track_snapshot else None
         if not custom_dir_loader:
             self._load_from_dirs(self.embedding_dirs.values())
         for embdir in self.embedding_dirs.values():
@@ -223,6 +269,8 @@ class EmbeddingDatabase:
         sorted_word_embeddings = {e.name: e for e in sorted(self.word_embeddings.values(), key=lambda e: e.name.lower())}
         self.word_embeddings.clear()
         self.word_embeddings.update(sorted_word_embeddings)
+        if track_snapshot and before_snapshot is not None and self.directory_snapshot(snapshot_path) == before_snapshot:
+            self.loaded_snapshot = before_snapshot
 
     def find_embedding_at_position(self, tokens, offset):
         token = tokens[offset]
