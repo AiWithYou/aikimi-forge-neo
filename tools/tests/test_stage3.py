@@ -162,9 +162,10 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertFalse(page["truncated"])
                 self.assertEqual([item["id"] for item in page["items"]], page_keys)
                 self.assertEqual([item["favorite"] for item in page["items"]], [key in starred for key in page_keys])
+                directories = ["outputs"] if favorites else ["output", "outputs"]
                 self.assertCountEqual(
                     [call.args[1] for call in validate.call_args_list],
-                    [state.relative_to(gallery.root).as_posix(), "output", "outputs", *page_keys],
+                    [state.relative_to(gallery.root).as_posix(), *directories, *page_keys],
                 )
 
     def test_gallery_listing_rejects_invalid_favorites_and_filters_job_inputs(self):

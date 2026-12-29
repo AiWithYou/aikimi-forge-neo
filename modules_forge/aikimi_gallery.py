@@ -112,6 +112,20 @@ def _is_gallery_result(relative):
     return True
 
 
+def _listing_item(relative, studio, media):
+    identifier = relative.as_posix()
+    name = relative.name
+    if len(identifier) > 2048 or "\\" in name or ":" in name or ntpath.isreserved(name):
+        return None
+    kind = MEDIA[relative.suffix.lower()]
+    owner = STUDIOS.get(relative.parts[1], "forge")
+    if "/".join(relative.parts[1:3]) in H3_IMAGE_OUTPUTS:
+        owner = "minimax_h3_image"
+    if (studio and studio != owner) or (media and media != kind):
+        return None
+    return identifier, kind, owner
+
+
 def _public(value):
     text = str(value)[:16384]
     return "" if ABSOLUTE.search(text) else redact_text(text)
@@ -304,6 +318,20 @@ def _sidecar_lookup(parent, entries, remaining):
     return present
 
 
+def _favorite_sidecar_lookup(parent):
+    names = {}
+
+    def present(name):
+        key = name.casefold()
+        # Distinct files (e.g. Straße and Strasse) can share a casefolded key.
+        if key not in names or names[key][0] != name:
+            names[key] = name, (parent / name).is_file(follow_symlinks=False)
+        return names[key][1]
+
+    present.shared_cache = {}
+    return present
+
+
 def _thumbnail_identity(info):
     return info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino
 
@@ -491,6 +519,54 @@ class Gallery:
                 # Page candidates keep the lookup alive, but need fresh validation.
                 shared_cache.clear()
 
+    def _scan_favorites(self, starred, studio="", media=""):
+        if not starred:
+            return
+
+        # Apply the budget in ID order before grouping lookups by exact parent spelling.
+        remaining = MAX_SCAN_ENTRIES
+        truncated = False
+        groups = {}
+        for identifier in sorted(starred):
+            relative = PurePosixPath(identifier)
+            if _listing_item(relative, studio, media) is None:
+                continue
+            if remaining == 0:
+                truncated = True
+                break
+            remaining -= 1
+            groups.setdefault(relative.parent.as_posix(), []).append(relative)
+
+        for directory, relatives in groups.items():
+            try:
+                parent = managed_path(self.root, directory)
+                if parent.resolve(strict=True).relative_to(self.root).as_posix() != directory:
+                    continue
+            except (OSError, ValueError):
+                continue
+
+            has_sidecar = _favorite_sidecar_lookup(parent)
+            try:
+                for relative in relatives:
+                    child = parent / relative.name
+                    try:
+                        info = child.lstat()
+                        attributes = getattr(info, "st_file_attributes", 0)
+                        if not stat.S_ISREG(info.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        # Compare all components to also reject a redirected parent.
+                        if child.resolve(strict=True).relative_to(self.root).parts != relative.parts:
+                            continue
+                    except (OSError, ValueError):
+                        continue
+                    if _is_gallery_result(child.relative_to(self.root)):
+                        yield relative, info, has_sidecar
+            finally:
+                has_sidecar.shared_cache.clear()
+
+        if truncated:
+            yield None
+
     def list_items(self, studio="", media="", query="", favorites=False, order="newest", offset=0, limit=40):
         if (
             not 1 <= limit <= 100
@@ -511,22 +587,20 @@ class Gallery:
 
             def matches():
                 nonlocal total, truncated
-                scan = self._scan(studio) if studio else self._scan()
+                if favorites:
+                    scan = self._scan_favorites(starred, studio, media)
+                else:
+                    scan = self._scan(studio) if studio else self._scan()
                 for candidate in scan:
                     if candidate is None:
                         truncated = True
                         break
                     relative, info, has_sidecar = candidate
-                    identifier = relative.as_posix()
+                    item = _listing_item(relative, studio, media)
+                    if item is None:
+                        continue
+                    identifier, kind, owner = item
                     name = relative.name
-                    if len(identifier) > 2048 or "\\" in name or ":" in name or ntpath.isreserved(name):
-                        continue
-                    kind = MEDIA[relative.suffix.lower()]
-                    owner = STUDIOS.get(relative.parts[1], "forge")
-                    if "/".join(relative.parts[1:3]) in H3_IMAGE_OUTPUTS:
-                        owner = "minimax_h3_image"
-                    if (studio and studio != owner) or (media and media != kind) or (favorites and identifier not in starred):
-                        continue
                     if keyword and keyword not in name.casefold():
                         fields = self._metadata(self.root / relative, info, has_sidecar, has_sidecar.shared_cache)
                         if keyword not in " ".join((name, *fields.values())).casefold():
