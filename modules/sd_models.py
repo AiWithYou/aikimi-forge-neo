@@ -50,6 +50,10 @@ def replace_key(d, key, new_key, value):
 
 
 class CheckpointInfo:
+    @staticmethod
+    def cache_key(filename):
+        return "checkpoint/" + os.path.normcase(os.path.abspath(filename))
+
     def __init__(self, filename):
         self.filename = filename
         abspath: str = os.path.abspath(filename)
@@ -75,10 +79,11 @@ class CheckpointInfo:
             metadata.pop("modelspec.thumbnail", None)
             return metadata
 
+        cache_key = self.cache_key(filename)
         self.metadata = {}
         if self.is_safetensors:
             try:
-                self.metadata = cache.cached_data_for_file("safetensors-metadata", "checkpoint/" + name, filename, read_metadata)
+                self.metadata = cache.cached_data_for_file("safetensors-metadata", cache_key, filename, read_metadata)
             except Exception as e:
                 errors.display(e, f"reading metadata for {filename}")
 
@@ -87,7 +92,7 @@ class CheckpointInfo:
         self.model_name = os.path.splitext(name.replace("/", "_").replace("\\", "_"))[0]
         self.hash = model_hash(filename)
 
-        self.sha256 = hashes.sha256_from_cache(self.filename, f"checkpoint/{name}")
+        self.sha256 = hashes.sha256_from_cache(self.filename, cache_key)
         self.shorthash = self.sha256[0:10] if self.sha256 else None
 
         self.title = name if self.shorthash is None else f"{name} [{self.shorthash}]"
@@ -107,7 +112,7 @@ class CheckpointInfo:
             checkpoint_aliases[id] = self if id not in checkpoint_aliases or previous is self or previous is not None and previous.filename == self.filename else None
 
     def calculate_shorthash(self):
-        self.sha256 = hashes.sha256(self.filename, f"checkpoint/{self.name}")
+        self.sha256 = hashes.sha256(self.filename, self.cache_key(self.filename))
         if self.sha256 is None:
             return
 

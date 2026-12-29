@@ -74,6 +74,54 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         with safe_open(str(filename), framework="numpy") as tensors:
             return tensors.metadata()
 
+    def alternating_files(self):
+        other = self.root / "second" / self.path.name
+        other.parent.mkdir()
+        other.write_bytes(self.path.read_bytes().replace(b"old-alias", b"new-alias"))
+        return [self.path, other] * 4
+
+    def test_alternating_checkpoint_roots(self):
+        files = self.alternating_files()
+        reads = Mock(side_effect=self.read_metadata)
+        checkpoint = load_definitions(
+            "modules/sd_models.py",
+            {"CheckpointInfo", "replace_key"},
+            {
+                "os": os,
+                "cmd_opts": SimpleNamespace(ckpt_dirs=[files[1].parent]),
+                "model_path": self.root,
+                "model_hash": Mock(return_value="legacy"),
+                "cache": SimpleNamespace(cached_data_for_file=self.cached),
+                "read_metadata_from_safetensors": reads,
+                "hashes": self.hashes,
+                "checkpoints_list": {},
+                "checkpoint_aliases": {},
+            },
+        )["CheckpointInfo"]
+        cached, results = [], []
+        with patch.object(self.hashes, "calculate_sha256_real", wraps=self.hashes.calculate_sha256_real) as calculate:
+            for path, alias in zip(files, ["old-alias", "new-alias"] * 4, strict=True):
+                info = checkpoint(str(path))
+                self.assertEqual(info.name, self.path.name)
+                self.assertEqual(info.metadata["ss_output_name"], alias)
+                cached.append(info.sha256)
+                results.append(info.calculate_shorthash())
+        expected = [hashlib.sha256(path.read_bytes()).hexdigest() for path in files]
+        self.assertEqual(results, [digest[:10] for digest in expected])
+        self.assertEqual((calculate.call_count, reads.call_count), (2, 2))
+        self.assertEqual(cached, [None, None] + expected[2:])
+
+    def test_alternating_vaes(self):
+        files = self.alternating_files()
+        vae = load_definitions("modules/sd_vae.py", {"get_loaded_vae_hash"}, {"os": os, "hashes": self.hashes})
+        results = []
+        with patch.object(self.hashes, "calculate_sha256_real", wraps=self.hashes.calculate_sha256_real) as calculate:
+            for path in files:
+                vae["loaded_vae_file"] = str(path)
+                results.append(vae["get_loaded_vae_hash"]())
+        self.assertEqual(results, [hashlib.sha256(path.read_bytes()).hexdigest()[:10] for path in files])
+        self.assertEqual(calculate.call_count, 2)
+
     def test_same_size_and_mtime_inplace_write_rehashes_full_and_addnet(self):
         original = [self.hashes.sha256(self.path, "model", addnet) for addnet in (False, True)]
         self.mutate_in_place()
