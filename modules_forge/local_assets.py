@@ -159,6 +159,32 @@ def _hash_cache_entry(path: str):
     return _HASH_BATCH.pending.get(path, _HASH_BATCH.snapshot.get(path))
 
 
+def _store_file_digest(path: str, version: tuple, digest: str, *, check_cancel=None) -> None:
+    entry = {"version": list(version), "sha256": digest}
+    if hasattr(_HASH_BATCH, "pending"):
+        if check_cancel is not None:
+            check_cancel()
+        _HASH_BATCH.pending[path] = entry
+    else:
+        _save_hash_cache({path: entry}, check_cancel=check_cancel)
+
+
+def record_file_digest(path: Path, version: tuple, digest: str) -> bool:
+    """Reuse a full-file SHA-256 only while the file still matches the version that was read."""
+    if not (isinstance(version, tuple) and len(version) == 4 and version[2] is not None):
+        return False
+    if not isinstance(digest, str) or len(digest) != 64:
+        return False
+    try:
+        resolved = Path(path).resolve()
+        if file_version(resolved) != version:
+            return False
+    except OSError:
+        return False
+    _store_file_digest(str(resolved), version, digest)
+    return True
+
+
 def _calculate_digest(path: str, *version, check_cancel=None) -> str:
     if check_cancel is not None:
         check_cancel()
@@ -187,13 +213,7 @@ def _calculate_digest(path: str, *version, check_cancel=None) -> str:
             check_cancel()
             digest = hasher.hexdigest()
     if version[2] is not None and tuple(version) == file_version(Path(path)):
-        entry = {"version": list(version), "sha256": digest}
-        if hasattr(_HASH_BATCH, "pending"):
-            if check_cancel is not None:
-                check_cancel()
-            _HASH_BATCH.pending[path] = entry
-        else:
-            _save_hash_cache({path: entry}, check_cancel=check_cancel)
+        _store_file_digest(path, version, digest, check_cancel=check_cancel)
     return digest
 
 
