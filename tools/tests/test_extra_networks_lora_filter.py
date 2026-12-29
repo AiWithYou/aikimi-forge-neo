@@ -308,6 +308,38 @@ class ExtraNetworksPageTests(unittest.TestCase):
         entry.is_dir.assert_called_once_with()
         self.assertEqual(tree, {"portraits": {os.path.join("portraits", "sample.safetensors"): item}})
 
+    def test_tree_closes_directory_iterator_before_descending(self):
+        deep = self.root / "a" / "b" / "c" / "deep.safetensors"
+        deep.parent.mkdir(parents=True)
+        deep.touch()
+        item = self.module.ExtraNetworksItem({"filename": str(deep)})
+        real_scandir = os.scandir
+        active = 0
+        peak = 0
+
+        class TrackedScan:
+            def __init__(self, target):
+                self._scan = real_scandir(target)
+
+            def __enter__(self):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                return self._scan.__enter__()
+
+            def __exit__(self, *exc):
+                nonlocal active
+                active -= 1
+                return self._scan.__exit__(*exc)
+
+        with patch.object(os, "scandir", side_effect=TrackedScan):
+            tree = self.module.get_tree(str(self.root), {str(deep): item})
+        self.assertEqual((peak, active), (1, 0))
+        a = os.path.join(self.root.name, "a")
+        b = os.path.join(a, "b")
+        c = os.path.join(b, "c")
+        self.assertEqual(tree, {self.root.name: {a: {b: {c: {os.path.join(c, deep.name): item}}}}})
+
     def test_dirs_and_tree_follow_directory_symlinks(self):
         alias = self.root / "alias"
         try:

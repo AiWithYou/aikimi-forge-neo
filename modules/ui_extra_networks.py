@@ -46,7 +46,7 @@ def get_tree(paths: str | list[str], items: dict[str, ExtraNetworksItem]) -> dic
         paths = [paths]
 
     def _scan_dir(dir_path: str, _root: str) -> dict:
-        tree = {}
+        entries = []
         with os.scandir(dir_path) as it:
             for entry in it:
                 try:
@@ -54,12 +54,17 @@ def get_tree(paths: str | list[str], items: dict[str, ExtraNetworksItem]) -> dic
                 except OSError:
                     is_dir = False
 
-                if is_dir:
-                    dir_tree = _scan_dir(entry.path, _root)
-                    if dir_tree:
-                        tree[os.path.relpath(entry.path, _root)] = dir_tree
-                elif entry.path in items:
-                    tree[os.path.relpath(entry.path, _root)] = items[entry.path]
+                if is_dir or entry.path in items:
+                    entries.append((is_dir, entry.path))
+
+        tree = {}
+        for is_dir, entry_path in entries:
+            if is_dir:
+                dir_tree = _scan_dir(entry_path, _root)
+                if dir_tree:
+                    tree[os.path.relpath(entry_path, _root)] = dir_tree
+            else:
+                tree[os.path.relpath(entry_path, _root)] = items[entry_path]
         return tree
 
     res = {}
