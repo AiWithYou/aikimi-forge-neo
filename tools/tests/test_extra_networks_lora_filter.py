@@ -12,12 +12,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 EXTRA_NETWORKS_JS = ROOT / "javascript" / "extraNetworks.js"
 LORA_PAGE_PY = ROOT / "extensions-builtin" / "sd_forge_lora" / "ui_extra_networks_lora.py"
 EXTRA_NETWORKS_PY = ROOT / "modules" / "ui_extra_networks.py"
+
+
+def load_definitions(path, names, **namespace):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    definitions = [
+        node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
+    ]
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)  # noqa: S102
+    return SimpleNamespace(**namespace)
 
 
 def load_extra_networks(pages, **namespace):
@@ -26,21 +35,18 @@ def load_extra_networks(pages, **namespace):
     gr = MagicMock()
     gr.HTML.side_effect = lambda value, elem_id: elem_id
     gr.Button.side_effect = lambda label, elem_id, **kwargs: buttons.setdefault(elem_id, Mock())
-    tree = ast.parse(EXTRA_NETWORKS_PY.read_text(encoding="utf-8"))
-    names = {"ExtraNetworksUi", "create_ui", "ExtraNetworksPage", "ExtraNetworksItem", "get_tree", "quote_js"}
-    definitions = [
-        node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
-    ]
+    names = {
+        "ExtraNetworksUi", "create_ui", "ExtraNetworksPage", "ExtraNetworksItem", "get_tree", "quote_js", "get_single_card"
+    }
     namespace.update(
         gr=gr, extra_pages=pages, pages_in_preferred_order=list, os=os, html=html, json=json, dataclass=dataclass
     )
-    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(EXTRA_NETWORKS_PY), "exec"), namespace)  # noqa: S102
-    return SimpleNamespace(buttons=buttons, **namespace)
+    return load_definitions(EXTRA_NETWORKS_PY, names, buttons=buttons, Path=Path, **namespace)
 
 
 class ExtraNetworksPageTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         model = self.root / "portraits" / "sample.safetensors"
         model.parent.mkdir()
         model.touch()
@@ -48,6 +54,7 @@ class ExtraNetworksPageTests(unittest.TestCase):
             name="sample", filename=str(model), prompt="''", shorthash="abc", local_preview="", user_metadata={}
         )
         self.opts = SimpleNamespace(
+            samples_format="png",
             extra_networks_tree_view_style="Tree",
             extra_networks_tree_view_default_enabled=True,
             extra_networks_tree_view_default_width=180,
@@ -63,34 +70,141 @@ class ExtraNetworksPageTests(unittest.TestCase):
         )
         shared = SimpleNamespace(
             opts=self.opts,
+            cmd_opts=SimpleNamespace(ckpt_dirs=[]),
             natural_sort_key=str.lower,
             html=lambda name: (ROOT / "html" / name).read_text(encoding="utf-8"),
         )
-        self.module = load_extra_networks([], shared=shared, util=Mock())
+        util = load_definitions(ROOT / "modules/util.py", {"MassFileLister", "MassFileListerCachedDir"}, os=os)
+        extra_networks = load_definitions(ROOT / "modules/extra_networks.py", {"get_user_metadata"}, os=os, json=json)
+        self.module = load_extra_networks(
+            [], shared=shared, util=util, extra_networks=extra_networks, allowed_preview_extensions=lambda: ("png",)
+        )
         self.page = self.module.ExtraNetworksPage("LoRA")
         self.page.allowed_directories_for_previews = lambda: [str(self.root)]
         self.page.list_items = Mock(return_value=[self.item])
 
+    def checkpoint_page(self, *models):
+        checkpoints = {}
+        for model in models:
+            model.touch()
+            checkpoints[f"{model.name} [abc]"] = SimpleNamespace(
+                name_for_extra=model.stem, filename=str(model), sha256="abc123", shorthash="abc", metadata={}
+            )
+        module = load_definitions(
+            ROOT / "modules/ui_extra_networks_checkpoints.py",
+            {"ExtraNetworksPageCheckpoints"},
+            sd_models=SimpleNamespace(
+                checkpoints_list=checkpoints, checkpoint_aliases=checkpoints, model_path=str(self.root)
+            ),
+            ui_extra_networks=self.module,
+            shared=self.module.shared,
+            os=os,
+            html=html,
+        )
+        page = module.ExtraNetworksPageCheckpoints()
+        self.module.extra_pages.append(page)
+        return page
+
+    def test_checkpoint_listing_reuses_metadata_and_preview_directories(self):
+        names = ("custom", "legacy", "text", "plain")
+        models = [self.root / "portraits" / f"{name}.safetensors" for name in names]
+        page = self.checkpoint_page(*models)
+        metadata = {"description": "A & B", "vae_te": ["a.vae", "b.te"], "sd_version_str": "sdxl"}
+        models[0].with_suffix(".json").write_text(json.dumps(metadata), encoding="utf-8")
+        models[1].with_suffix(".json").write_text('{"vae": "old.vae"}', encoding="utf-8")
+        models[2].with_suffix(".txt").write_text("Plain text", encoding="utf-8")
+        extra = self.module.extra_networks
+        for style in ("Tree", "Dirs"):
+            with self.subTest(style=style):
+                self.opts.extra_networks_tree_view_style = style
+                with (
+                    patch.object(extra, "get_user_metadata", wraps=extra.get_user_metadata) as read,
+                    patch("builtins.open", wraps=open) as opened,
+                    patch.object(
+                        page, "allowed_directories_for_previews", wraps=page.allowed_directories_for_previews
+                    ) as dirs,
+                ):
+                    pane = page.create_html("txt2img")
+                self.assertEqual(read.call_args_list, [call(str(model), lister=page.lister) for model in models])
+                self.assertEqual(
+                    [c.args[0] for c in opened.call_args_list if c.args[0].endswith(".json")],
+                    [str(model.with_suffix(".json")) for model in models[:2]],
+                )
+                self.assertEqual(dirs.call_count, 3)
+                self.assertEqual(page.items["custom"]["vae"], metadata["vae_te"])
+                self.assertEqual(page.items["legacy"]["vae"], ["old.vae"])
+                self.assertEqual(page.items["plain"]["user_metadata"], {})
+                self.assertIn('data-sort-SDversion="sdxl"', pane)
+                self.assertIn('<span class="description">A &amp; B</span>', pane)
+                self.assertIn('<span class="description">Plain text</span>', pane)
+                for model in models:
+                    item = page.items[model.stem]
+                    modules = '["a.vae", "b.te"]' if model == models[0] else "null"
+                    onclick = html.escape(f'return selectCheckpoint("{model.name} [abc]", {modules})')
+                    self.assertEqual(pane.count(onclick), 2 if style == "Tree" else 1)
+                    self.assertIn(page.create_item_html("txt2img", item, page.card_tpl), pane)
+                    if style == "Tree":
+                        path = os.path.relpath(model, self.root.parent)
+                        self.assertIn(page.create_tree_file_item_html("txt2img", path, item), pane)
+
+    def test_single_checkpoint_card_refreshes_modules_and_description_using_lookup_name(self):
+        model = self.root / "sample.safetensors"
+        page = self.checkpoint_page(model)
+        name = "sample.safetensors [abc]"
+        sidecar = model.with_suffix(".json")
+        sidecar.write_text('{"vae_te": ["old.vae"], "description": "old"}', encoding="utf-8")
+        page.create_html("txt2img")
+        sidecar.write_text('{"vae_te": ["new.vae"], "description": "new"}', encoding="utf-8")
+        extra = self.module.extra_networks
+        with patch.object(extra, "get_user_metadata", wraps=extra.get_user_metadata) as read:
+            response = self.module.get_single_card(page.name, "txt2img", name)
+        for request in read.call_args_list:
+            self.assertIsNone(request.kwargs.get("lister"))
+        card = json.loads(response.body)["html"]
+        self.assertIn(html.escape(f'return selectCheckpoint("{name}", ["new.vae"])'), card)
+        self.assertIn('<span class="description">new</span>', card)
+
+        # The uncached re-read must also update a previously created item.
+        sidecar.write_text('{"vae_te": [], "description": "cleared"}', encoding="utf-8")
+        item = page.items[name]
+        page.read_user_metadata(item, use_cache=False)
+        self.assertEqual(item["onclick"], html.escape(f'return selectCheckpoint("{name}", null)'))
+        self.assertEqual(item["description"], "cleared")
+
+    def test_item_renderers_reuse_an_explicitly_empty_directory_list(self):
+        with patch.object(self.page, "allowed_directories_for_previews", return_value=[]) as dirs:
+            self.page.create_item_html("txt2img", self.item, self.page.card_tpl, allowed_directories=[])
+            self.page.create_tree_file_item_html("txt2img", "sample", self.item, allowed_directories=[])
+            dirs.assert_not_called()
+            self.page.create_item_html("txt2img", self.item)
+            dirs.assert_called_once_with()
+
     def test_loading_pane_skips_directory_access(self):
+        for page in (self.page, self.checkpoint_page(self.root / "model.safetensors")):
+            with self.subTest(page=page.name):
+                self.check_loading_pane(page)
+
+    def check_loading_pane(self, page):
+        prefix = f"txt2img_{page.extra_networks_tabname}"
         for style in ("Tree", "Dirs"):
             with self.subTest(style=style), ExitStack() as stack:
                 self.opts.extra_networks_tree_view_style = style
                 probes = {}
                 for owner, names in (
-                    (self.page, ("allowed_directories_for_previews", "create_tree_view_html", "create_dirs_view_html")),
+                    (page, ("list_items", "allowed_directories_for_previews")),
+                    (page, ("create_tree_view_html", "create_dirs_view_html")),
                     (os, ("walk", "scandir", "listdir")),
                     (os.path, ("isdir",)),
                 ):
                     for name in names:
                         probes[name] = stack.enter_context(patch.object(owner, name, wraps=getattr(owner, name)))
-                pane = self.page.create_html("txt2img", empty=True)
+                pane = page.create_html("txt2img", empty=True)
                 self.assertEqual({name: fn.call_count for name, fn in probes.items() if fn.called}, {})
-                self.page.list_items.assert_not_called()
                 self.assertIn("Loading...", pane)
-                self.assertIn("id='txt2img_lora_pane'", pane)
-                self.assertIn("id='txt2img_lora_cards'", pane)
-                self.assertIn('id="txt2img_lora_controls"', pane)
-                self.assertRegex(pane, rf"id='txt2img_lora_{style.lower()}'[^>]*>\s*</div>")
+                self.assertIn(f"id='{prefix}_pane'", pane)
+                self.assertIn(f"id='{prefix}_cards'", pane)
+                self.assertIn(f'id="{prefix}_controls"', pane)
+                self.assertRegex(pane, rf"id='{prefix}_{style.lower()}'[^>]*>\s*</div>")
                 if style == "Tree":
                     self.assertIn("resize-handle-row", pane)
 

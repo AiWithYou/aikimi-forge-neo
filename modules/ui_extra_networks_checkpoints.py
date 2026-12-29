@@ -14,37 +14,48 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
     def refresh(self):
         shared.refresh_checkpoints()
 
-    def create_item(self, name, index=None, enable_filter=True):
+    def _checkpoint_onclick(self, name, user_metadata):
+        preferred_modules = user_metadata.get("vae_te") or None
+        return html.escape(
+            f"return selectCheckpoint({ui_extra_networks.quote_js(name)}, {ui_extra_networks.quote_js(preferred_modules)})"
+        )
+
+    def read_user_metadata(self, item, use_cache=True):
+        super().read_user_metadata(item, use_cache=use_cache)
+        lookup_name = item.get("_checkpoint_lookup_name", item["name"])
+        item["onclick"] = self._checkpoint_onclick(lookup_name, item["user_metadata"])
+
+    def create_item(self, name, index=None, enable_filter=True, possible_directories=None):
         checkpoint: sd_models.CheckpointInfo = sd_models.checkpoint_aliases.get(name)
         if checkpoint is None:
             return
 
         path = os.path.splitext(checkpoint.filename)[0]
-        search_terms = [self.search_terms_from_path(checkpoint.filename)]
+        search_terms = [self.search_terms_from_path(checkpoint.filename, possible_directories=possible_directories)]
         if checkpoint.sha256:
             search_terms.append(checkpoint.sha256)
 
-        user_metadata: dict = ui_extra_networks.extra_networks.get_user_metadata(checkpoint.filename)
-        preferred_modules = user_metadata.get("vae_te") or None
-
-        return {
+        item = {
+            "_checkpoint_lookup_name": name,
             "name": checkpoint.name_for_extra,
             "filename": checkpoint.filename,
             "shorthash": checkpoint.shorthash,
             "preview": self.find_preview(path),
             "description": self.find_description(path),
             "search_terms": search_terms,
-            "onclick": html.escape(f"return selectCheckpoint({ui_extra_networks.quote_js(name)}, {ui_extra_networks.quote_js(preferred_modules)})"),
             "local_preview": f"{path}.{shared.opts.samples_format}",
             "metadata": checkpoint.metadata,
             "sort_keys": {"default": index, **self.get_sort_keys(checkpoint.filename)},
         }
+        self.read_user_metadata(item, use_cache=enable_filter)
+        return item
 
     def list_items(self):
         # instantiate a list to protect against concurrent modification
         names = list(sd_models.checkpoints_list)
+        possible_directories = self.allowed_directories_for_previews()
         for index, name in enumerate(names):
-            item = self.create_item(name, index)
+            item = self.create_item(name, index, possible_directories=possible_directories)
             if item is not None:
                 yield item
 
