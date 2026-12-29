@@ -3,15 +3,19 @@ import importlib
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 from argparse import Namespace
+from contextlib import nullcontext
 from pathlib import Path
+from threading import Lock
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from fastapi import HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.security.http import HTTPBase
 
 import modules
 import modules_forge
@@ -30,6 +34,8 @@ from modules.aikimi_security.remote_access import (
     server_bind_name,
     validate_remote_access,
 )
+from modules.metadata_cache import MetadataCache
+from tools.tests.test_runtime_efficiency import load_definitions
 
 ROOT = Path(__file__).resolve().parents[2]
 SENTINEL = "unit-test-sensitive-value-7fb4"
@@ -431,6 +437,151 @@ class PublicModelRouteTests(unittest.TestCase):
         self.assertNotIn("private-user", serialized)
         self.assertNotIn("C:\\\\Users", serialized)
         self.assertNotIn("/home/", serialized)
+
+
+class ApiEmbeddingTests(unittest.TestCase):
+    ui_module = "modules.ui_extra_networks_textual_inversion"
+
+    def setUp(self):
+        import safetensors.torch
+        import torch
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.directory = root / "embeddings"
+        self.directory.mkdir()
+        safetensors.torch.save_file({"weight": torch.ones(1, 8)}, str(self.directory / "first.safetensors"))
+        cache = MetadataCache(root / "hashes")
+        reader = load_definitions(
+            "backend/utils.py", {"load_torch_file"}, {"torch": torch, "safetensors": safetensors, "DISABLE_MMAP": True}
+        )
+        self.read_tensor = MagicMock(wraps=reader["load_torch_file"])
+        ti = load_definitions(
+            "modules/textual_inversion/textual_inversion.py",
+            {"Embedding", "EmbeddingDatabase", "DirWithTextualInversionEmbeddings", "create_embedding_from_data"},
+            {
+                "os": os,
+                "nullcontext": nullcontext,
+                "torch": torch,
+                "devices": SimpleNamespace(device="cpu"),
+                "load_torch_file": self.read_tensor,
+                "hashes": SimpleNamespace(cache=lambda _: cache, sha256=MagicMock(return_value=None)),
+            },
+        )
+        ti_package = SimpleNamespace(textual_inversion=SimpleNamespace(**ti))
+        database = ti["EmbeddingDatabase"]
+        self.source = database()
+        self.source.add_embedding_dir(self.directory)
+        self.source.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.source.skipped_embeddings["other"] = ti["Embedding"](None, "other", step=7)
+        self.source_dir = self.source.embedding_dirs[self.directory]
+        self.read_tensor.reset_mock()
+
+        # Exercise the actual constructor with routes and script setup isolated from the UI.
+        self.options = SimpleNamespace(embeddings_dir=os.path.join(str(root), ".", "embeddings"), api_server_stop=False)
+        replacements = {
+            self.ui_module: fake_module(self.ui_module, embedding_db=self.source),
+            "modules.aikimi_workspace_api": MagicMock(),
+        }
+        self.enterContext(patch.dict(sys.modules, replacements))
+        self.api_class = load_definitions(
+            "modules/api/api.py",
+            {"Api", "_init_embedding_db"},
+            {
+                "os": os,
+                "sys": sys,
+                "modules": SimpleNamespace(textual_inversion=ti_package),
+                "cmd_opts": self.options,
+                "shared": SimpleNamespace(cmd_opts=self.options),
+                "APIRouter": APIRouter,
+                "Depends": Depends,
+                "HTTPBase": HTTPBase,
+                "Lock": Lock,
+                "credentials_from_options": MagicMock(return_value={}),
+                "models": MagicMock(),
+                "scripts": MagicMock(),
+                "gr": MagicMock(),
+            },
+        )["Api"]
+        self.load = self.enterContext(
+            patch.object(
+                database,
+                "load_textual_inversion_embeddings",
+                autospec=True,
+                side_effect=database.load_textual_inversion_embeddings,
+            )
+        )
+        self.connect = self.enterContext(patch.object(sqlite3, "connect", wraps=sqlite3.connect))
+
+    def test_unchanged_ui_embeddings_skip_all_loading_and_preserve_public_results(self):
+        expected = self.api_class.get_embeddings(SimpleNamespace(embedding_db=self.source))
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_not_called()
+        self.read_tensor.assert_not_called()
+        self.connect.assert_not_called()
+        self.assertEqual(api.get_embeddings(), expected)
+        self.assertEqual(list(expected["loaded"]), ["first"])
+        self.assertEqual(list(expected["skipped"]), ["other"])
+        db = api.embedding_db
+        self.assertIsNot(db, self.source)
+        self.assertIs(db.word_embeddings["first"], self.source.word_embeddings["first"])
+        self.assertEqual(db.ids_lookup, self.source.ids_lookup)
+        self.assertIsNot(db.ids_lookup[0], self.source.ids_lookup[0])
+        self.assertIsNot(db.embedding_dirs[self.options.embeddings_dir], self.source_dir)
+        self.assertEqual(db.embedding_dirs[self.options.embeddings_dir].mtime, self.source_dir.mtime)
+
+    def test_api_edits_and_refresh_leave_ui_unchanged(self):
+        api = self.api_class(MagicMock(), Lock())
+        api.embedding_db.word_embeddings.clear()
+        api.embedding_db.skipped_embeddings.clear()
+        api.embedding_db.ids_lookup[0].clear()
+        (self.directory / "second.safetensors").write_bytes((self.directory / "first.safetensors").read_bytes())
+        api.refresh_embeddings()
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first", "second"])
+        self.assertEqual(list(self.source.word_embeddings), ["first"])
+        self.assertEqual(list(self.source.skipped_embeddings), ["other"])
+        self.assertEqual(len(self.source.ids_lookup[0]), 1)
+
+    def assert_reloaded(self):
+        api = self.api_class(MagicMock(), Lock())
+        self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
+        self.read_tensor.assert_called_once()
+        self.connect.assert_called_once()
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
+        self.assertEqual(api.get_embeddings()["skipped"], {})
+
+    def test_ui_not_imported(self):
+        del sys.modules[self.ui_module]
+        self.assert_reloaded()
+        self.assertNotIn(self.ui_module, sys.modules)
+
+    def test_ui_database_not_created_yet(self):
+        del sys.modules[self.ui_module].embedding_db
+        self.assert_reloaded()
+
+    def test_different_directory(self):
+        self.source.clear_embedding_dirs()
+        self.source.add_embedding_dir(self.directory.parent)
+        self.source.embedding_dirs[self.directory.parent].update()
+        self.assert_reloaded()
+
+    def test_multiple_directories(self):
+        self.source.add_embedding_dir(self.directory.parent)
+        self.assert_reloaded()
+
+    def test_changed_directory(self):
+        updated = self.source_dir.mtime + 10
+        os.utime(self.directory, (updated, updated))
+        self.assertTrue(self.source_dir.has_changed())
+        self.assert_reloaded()
+
+    def test_unloaded_directory(self):
+        self.source_dir.mtime = None
+        self.assert_reloaded()
+
+    def test_different_expected_shape(self):
+        self.source.expected_shape = 768
+        self.assert_reloaded()
 
 
 class OptionUpdateTests(unittest.TestCase):

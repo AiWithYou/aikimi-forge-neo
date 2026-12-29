@@ -2,6 +2,7 @@ import base64
 import datetime
 import io
 import os
+import sys
 import time
 from contextlib import closing
 from io import BytesIO
@@ -95,6 +96,31 @@ def _public_forge_model_status(status, module_list):
         _public_module_reference(value, module_list) for value in modules
     ]
     return payload
+
+
+def _init_embedding_db(embeddings_dir):
+    db = modules.textual_inversion.textual_inversion.EmbeddingDatabase()
+    db.add_embedding_dir(embeddings_dir)
+
+    ui_module = sys.modules.get("modules.ui_extra_networks_textual_inversion")
+    source = getattr(ui_module, "embedding_db", None)
+    if (
+        source is not None
+        and getattr(source, "expected_shape", -1) == db.expected_shape
+        and len(source.embedding_dirs) == 1
+    ):
+        source_dir = next(iter(source.embedding_dirs.values()))
+        source_path = os.path.normcase(os.path.abspath(str(source_dir.path)))
+        if source_path == os.path.normcase(os.path.abspath(str(embeddings_dir))) and not source_dir.has_changed():
+            # Share loaded embeddings, but keep the indexes independent for API refreshes.
+            db.word_embeddings.update(source.word_embeddings)
+            db.skipped_embeddings.update(source.skipped_embeddings)
+            db.ids_lookup.update({token: list(entries) for token, entries in source.ids_lookup.items()})
+            db.embedding_dirs[embeddings_dir].mtime = source_dir.mtime
+            return db
+
+    db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+    return db
 
 
 def _run_api_processing(p, script_runner, selectable_scripts, script_args):
@@ -330,9 +356,7 @@ class Api:
         if not self.default_script_arg_img2img:
             self.default_script_arg_img2img = self.init_default_script_args(img2img_script_runner)
 
-        self.embedding_db = modules.textual_inversion.textual_inversion.EmbeddingDatabase()
-        self.embedding_db.add_embedding_dir(cmd_opts.embeddings_dir)
-        self.embedding_db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        self.embedding_db = _init_embedding_db(cmd_opts.embeddings_dir)
 
     def add_api_route(self, path: str, endpoint, **kwargs):
         if self.credentials:
