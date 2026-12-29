@@ -1,4 +1,4 @@
-"""Refiner restoration must work after the UNet has already been offloaded."""
+"""Refiner settings persist only on change, and restoration handles an offloaded UNet."""
 
 import ast
 import sys
@@ -10,21 +10,82 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def load_postprocess():
+def load_refiner_method(name, **namespace):
     path = ROOT / "modules/processing_scripts/refiner.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ScriptRefiner")
-    method = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "postprocess")
+    method = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == name)
     method.decorator_list = []
-    namespace = {}
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)  # noqa: S102
-    return namespace["postprocess"]
+    return namespace[name]
+
+
+class RefinerSetupTests(unittest.TestCase):
+    key = "refiner_lora_replacement"
+
+    def setUp(self):
+        self.opts = Mock(data={self.key: "a=b"})
+        self.opts.set.side_effect = self.set_option
+        shared = SimpleNamespace(opts=self.opts, config_filename="config.json")
+        self.setup = load_refiner_method("setup", shared=shared)
+
+    def set_option(self, key, value):
+        if self.opts.data.get(key) == value:
+            return False
+        self.opts.data[key] = value
+        return True
+
+    def test_unchanged_replacements_skip_save_and_keep_refiner_settings(self):
+        for _ in range(10):
+            p = SimpleNamespace()
+            self.setup(None, p, True, "refiner", 0.75, 6.0, " a=b\n")
+            self.assertEqual((p.refiner_checkpoint, p.refiner_switch_at, p.refiner_cfg), ("refiner", 0.75, 6.0))
+        self.opts.save.assert_not_called()
+
+    def test_changed_replacements_save_once(self):
+        p = SimpleNamespace()
+        self.setup(None, p, True, "refiner", 0.75, 0.5, " a=c\n")
+        self.assertIsNone(p.refiner_cfg)
+        self.assertEqual(self.opts.data[self.key], "a=c")
+        self.opts.save.assert_called_once_with("config.json")
+        self.setup(None, p, True, "refiner", 0.75, 0.5, "a=c")
+        self.opts.save.assert_called_once_with("config.json")
+
+    def test_rejected_change_skips_save(self):
+        self.opts.set = Mock(return_value=False)
+        self.setup(None, SimpleNamespace(), True, "refiner", 0.75, 6.0, "a=c")
+        self.opts.set.assert_called_once_with(self.key, "a=c")
+        self.opts.save.assert_not_called()
+
+    def test_disabled_or_unselected_refiner_leaves_options_untouched(self):
+        for enabled, checkpoint in ((False, "refiner"), (True, None), (True, ""), (True, "None")):
+            with self.subTest(enabled=enabled, checkpoint=checkpoint):
+                p = SimpleNamespace(refiner_checkpoint="old", refiner_switch_at=0.5)
+                self.setup(None, p, enabled, checkpoint, 0.75, 6.0, "a=c")
+                self.assertIsNone(p.refiner_checkpoint)
+                self.assertIsNone(p.refiner_switch_at)
+                self.opts.set.assert_not_called()
+                self.opts.save.assert_not_called()
+
+    def test_save_failure_restores_previous_state_and_retries(self):
+        for previous in ({self.key: "a=b"}, {self.key: None}, {}):
+            with self.subTest(previous=previous):
+                self.opts.data = previous.copy()
+                self.opts.save.reset_mock()
+                self.opts.save.side_effect = [OSError("save failed"), None]
+                p = SimpleNamespace()
+                with self.assertRaisesRegex(OSError, "save failed"):
+                    self.setup(None, p, True, "refiner", 0.75, 6.0, "a=c")
+                self.assertEqual(self.opts.data, previous)
+                self.setup(None, p, True, "refiner", 0.75, 6.0, "a=c")
+                self.assertEqual(self.opts.save.call_count, 2)
+                self.assertEqual(self.opts.data[self.key], "a=c")
 
 
 class RefinerRestoreTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.postprocess = staticmethod(load_postprocess())
+        cls.postprocess = staticmethod(load_refiner_method("postprocess"))
 
     def run_restore(self, residents, *, checkpoint="original.safetensors"):
         original = SimpleNamespace(ORIGINAL_CHECKPOINT=checkpoint)
