@@ -536,14 +536,14 @@ def cached_canvas_preview(path):
     # Serialize the miss as well so simultaneous callbacks write just one PNG.
     with _CANVAS_PREVIEW_LOCK:
         try:
-            resolved = Path(path).resolve()
+            resolved = os.path.realpath(path)
             before = cache_file_identity(resolved)
         except OSError:
             before = None
         if before is None or before[-1] is None:
             return CachedCanvasFile(_save_canvas_preview(path, cache_dir))
 
-        key = (os.path.normcase(str(resolved)), os.path.normcase(os.path.abspath(cache_dir)), before)
+        key = (os.path.normcase(resolved), os.path.normcase(os.path.abspath(cache_dir)), before)
         cached = _CANVAS_PREVIEWS.get(key)
         if cached is not None:
             cached_path, cached_identity = cached

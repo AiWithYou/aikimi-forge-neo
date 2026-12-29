@@ -140,7 +140,7 @@ class CanvasPreviewTests(unittest.TestCase):
 
             def unavailable(path, source=source, error=error):
                 stamp = identity(path)
-                if (path == self.source) != source:
+                if (Path(path) == self.source) != source:
                     return stamp
                 if error:
                     raise OSError("identity unavailable")
@@ -162,7 +162,7 @@ class CanvasPreviewTests(unittest.TestCase):
 
         def changed(path):
             nonlocal calls
-            if path == self.source:
+            if Path(path) == self.source:
                 calls += 1
                 if calls == 2:
                     return (*initial[:-1], initial[-1] + 1)
