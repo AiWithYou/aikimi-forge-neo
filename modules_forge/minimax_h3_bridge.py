@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import copy
 import ctypes
+import fnmatch
 import functools
 import hashlib
 import html
@@ -13,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -3309,46 +3311,37 @@ def cancel_generation(prompt_id: str, server_url: str) -> None:
             client.close()
 
 
-def list_history(runtime_root: Path | None, output_directory: Path, limit: int = 12) -> list[HistoryItem]:
-    found: dict[Path, HistoryItem] = {}
-    if output_directory.is_dir():
-        output_root = output_directory.resolve()
-        for path in output_directory.glob("MiniMax_H3_*.mp4"):
-            try:
-                resolved = path.resolve()
-                if not resolved.is_relative_to(output_root) or not resolved.is_file():
+def _scan_history(directory: Path, source: str, patterns: tuple[str, ...]) -> Iterator[HistoryItem]:
+    try:
+        if not directory.is_dir():
+            return
+        root = directory.resolve()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name.lower() if os.name == "nt" else entry.name
+                if not any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
                     continue
-                file_stat = resolved.stat()
-            except OSError:
-                continue
-            found[resolved] = HistoryItem(
-                resolved,
-                file_stat.st_mtime,
-                "Forge Neo",
-                file_stat.st_size,
-            )
+                try:
+                    resolved = Path(entry.path).resolve()
+                    if not resolved.is_relative_to(root):
+                        continue
+                    file_stat = resolved.stat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(file_stat.st_mode):
+                    yield HistoryItem(resolved, file_stat.st_mtime, source, file_stat.st_size)
+    except OSError:
+        return
+
+
+def list_history(runtime_root: Path | None, output_directory: Path, limit: int = 12) -> list[HistoryItem]:
+    forge_pattern = "minimax_h3_*.mp4" if os.name == "nt" else "MiniMax_H3_*.mp4"
+    found = {item.path: item for item in _scan_history(output_directory, "Forge Neo", (forge_pattern,))}
     if runtime_root is not None:
         runtime_output = runtime_root / "output" / "video"
-        if runtime_output.is_dir():
-            runtime_output_root = runtime_output.resolve()
-            for pattern in ("*MiniMax*H3*.mp4", "*minimax*h3*.mp4"):
-                for path in runtime_output.glob(pattern):
-                    try:
-                        resolved = path.resolve()
-                        if not resolved.is_relative_to(runtime_output_root) or not resolved.is_file():
-                            continue
-                        file_stat = resolved.stat()
-                    except OSError:
-                        continue
-                    found.setdefault(
-                        resolved,
-                        HistoryItem(
-                            resolved,
-                            file_stat.st_mtime,
-                            "ComfyUI",
-                            file_stat.st_size,
-                        ),
-                    )
+        patterns = ("*minimax*h3*.mp4",) if os.name == "nt" else ("*MiniMax*H3*.mp4", "*minimax*h3*.mp4")
+        for item in _scan_history(runtime_output, "ComfyUI", patterns):
+            found.setdefault(item.path, item)
     return sorted(found.values(), key=lambda item: item.modified_at, reverse=True)[:limit]
 
 
