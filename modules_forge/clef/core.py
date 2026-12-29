@@ -187,6 +187,79 @@ def read_result(directory):
     return result
 
 
+def _copy_json(value):
+    """Only dicts and lists need copying in a decoded JSON tree."""
+    if isinstance(value, dict):
+        return {key: _copy_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_json(item) for item in value]
+    return value
+
+
+class RunningResultReader:
+    """Merge only new, complete journal records for one running job."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._result = None
+        self._indexes = {}
+        self._base_key = self._journal_inode = None
+        self._size = self._offset = 0
+
+    def read(self, directory):
+        try:
+            valid = self._refresh(directory)
+        except FileNotFoundError:
+            valid = False
+        if not valid:
+            self.reset()
+            return read_result(directory)
+
+        result = _copy_json(self._result)
+        try:
+            result["loading"] = json.loads((directory / "loading.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        return result
+
+    def _refresh(self, directory):
+        base = directory / "result.json"
+        stat = base.stat()
+        key = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+        if self._result is None:
+            result = json.loads(base.read_text(encoding="utf-8"))
+            if result["status"] != "running":
+                return False
+            self._indexes = {item["id"]: i for i, item in enumerate(result["items"])}
+            self._result, self._base_key = result, key
+        elif key != self._base_key:
+            return False
+
+        with (directory / "results.jsonl").open("rb") as journal:
+            stat = os.fstat(journal.fileno())
+            if self._journal_inode not in (None, stat.st_ino) or stat.st_size < self._size:
+                return False
+            self._journal_inode = stat.st_ino
+            if stat.st_size == self._size:
+                return True
+            journal.seek(self._offset)
+            data = journal.read(stat.st_size - self._offset)
+
+        for line in data.splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                break
+            entry = json.loads(line)
+            item = entry["item"]
+            self._result["items"][self._indexes[item["id"]]] = item
+            self._result["seconds"] = entry["seconds"]
+            self._offset += len(line)
+        # The observed size includes any partial line. The offset only counts complete lines.
+        self._size = stat.st_size
+        return True
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:

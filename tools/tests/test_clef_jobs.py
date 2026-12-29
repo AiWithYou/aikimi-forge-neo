@@ -9,8 +9,8 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 
-from modules_forge.clef.core import TEMPLATES, ClefError, atomic_json
-from modules_forge.clef.service import Studio, snapshot_inputs
+from modules_forge.clef.core import TEMPLATES, ClefError, atomic_json, read_result
+from modules_forge.clef.service import Job, Studio, snapshot_inputs
 from tools.clef_worker import process_run
 
 MODEL_IDENTITY = {"path": "fixture-bundle", "sha256": "fixture-model-content"}
@@ -109,14 +109,134 @@ def test_batch_publishes_each_item_without_serializing_the_full_batch_again(tmp_
 
 
 def test_partial_result_reader_ignores_an_unfinished_utf8_journal_tail(tmp_path):
-    from modules_forge.clef.core import read_result
-
     directory = tmp_path / "run"
     atomic_json(directory / "result.json", {"status": "running", "items": [{"id": "0", "status": "pending"}]})
     completed = {"item": {"id": "0", "status": "done", "answers": {}}, "seconds": 0.5}
     (directory / "results.jsonl").write_bytes(json.dumps(completed).encode() + b"\n" + b'{"name":"\xe6\x97')
     result = read_result(directory)
     assert result["items"][0]["status"] == "done" and result["seconds"] == 0.5
+
+
+@pytest.fixture
+def poll(tmp_path):
+    studio = Studio(tmp_path / "runtime", tmp_path / "outputs")
+    studio.jobs["run"] = Job("owner", tmp_path, Mock())
+    items = [{"id": str(i), "status": "pending"} for i in range(2)]
+    atomic_json(tmp_path / "result.json", {"status": "running", "items": items})
+    (tmp_path / "results.jsonl").touch()
+    yield lambda: studio.status("run", "owner")["result"]
+    studio.jobs.clear()
+
+
+def journal_line(index):
+    item = {"id": str(index), "name": f"画像{index}", "status": "done", "answers": {"q": {"noul": 0.8}}}
+    return json.dumps({"item": item, "seconds": index + 1}, ensure_ascii=False).encode() + b"\n"
+
+
+def test_running_status_reads_base_and_each_appended_record_once(tmp_path, poll, monkeypatch):
+    count = 300
+    base, journal = tmp_path / "result.json", tmp_path / "results.jsonl"
+    watched = {base.resolve(), journal.resolve()}
+    items = [{"id": str(i), "status": "pending"} for i in range(count)]
+    atomic_json(base, {"status": "running", "items": items})
+    original_open, loads = Path.open, json.loads
+    bytes_read = parsed = 0
+
+    def track_open(path, mode="r", *args, **kwargs):
+        stream = original_open(path, mode, *args, **kwargs)
+        if "r" in mode and path.resolve() in watched:
+            read = stream.read
+
+            def track_read(*args, **kwargs):
+                nonlocal bytes_read
+                start = stream.tell()
+                value = read(*args, **kwargs)
+                bytes_read += stream.tell() - start
+                return value
+
+            stream.read = track_read
+        return stream
+
+    def track_loads(data):
+        nonlocal parsed
+        value = loads(data)
+        if "item" in value:
+            parsed += 1
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", track_open)
+        patch.setattr(json, "loads", track_loads)
+        for i in range(count):
+            with journal.open("ab") as stream:
+                stream.write(journal_line(i))
+            result = poll()
+            assert result["seconds"] == i + 1
+    assert result == read_result(tmp_path)
+    assert (bytes_read, parsed) == (base.stat().st_size + journal.stat().st_size, count)
+
+
+def test_running_status_waits_for_newline_even_across_split_utf8(tmp_path, poll):
+    journal = tmp_path / "results.jsonl"
+    line = journal_line(1)
+    split = line.index("画".encode()) + 1
+    journal.write_bytes(journal_line(0) + line[:split])
+    assert poll()["seconds"] == 1
+    with journal.open("ab") as stream:
+        stream.write(line[split:-1])
+    assert poll()["seconds"] == 1
+    with journal.open("ab") as stream:
+        stream.write(b"\n")
+    assert poll() == read_result(tmp_path)
+    assert poll()["items"][1]["name"] == "画像1"
+
+
+@pytest.mark.parametrize("change", ["shrink", "replace", "remove"])
+def test_running_status_invalidates_changed_journal(tmp_path, poll, change):
+    journal = tmp_path / "results.jsonl"
+    journal.write_bytes(journal_line(0) + journal_line(1))
+    assert poll()["seconds"] == 2
+    if change == "shrink":
+        journal.write_bytes(journal_line(0))
+    elif change == "replace":
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(journal_line(1) + journal_line(0))
+        replacement.replace(journal)
+    else:
+        journal.unlink()
+    assert poll() == read_result(tmp_path)
+
+
+def test_running_status_follows_replaced_base_and_published_result(tmp_path, poll):
+    base, journal = tmp_path / "result.json", tmp_path / "results.jsonl"
+    journal.write_bytes(journal_line(0))
+    assert poll()["items"][0]["status"] == "done"
+    atomic_json(base, {"status": "running", "items": [{"id": "0"}], "id": "resumed"})
+    assert poll() == read_result(tmp_path)
+    complete = {"status": "complete", "items": [{"id": "0", "status": "done"}]}
+    atomic_json(base, complete)
+    journal.unlink()
+    journal.mkdir()  # A published result must be readable even if the journal cannot be opened.
+    assert poll() == complete
+
+
+def test_running_status_isolates_snapshots_and_refreshes_loading(tmp_path, poll):
+    loading = tmp_path / "loading.json"
+    (tmp_path / "results.jsonl").write_bytes(journal_line(0))
+    assert "loading" not in poll()
+    atomic_json(loading, {"seconds": 3})
+    result = poll()
+    assert result["loading"] == {"seconds": 3}
+    result["status"] = "failed"
+    result["items"][0]["answers"]["q"]["noul"] = 0
+    result["items"][1]["status"] = "cancelled"
+    result["items"].clear()
+    result["loading"].clear()
+    assert poll() == read_result(tmp_path)
+    atomic_json(loading, {"seconds": 4})
+    assert poll()["loading"] == {"seconds": 4}
+    loading.unlink()
+    assert "loading" not in poll()
 
 
 def test_resume_recovers_journal_results_and_does_not_repeat_completed_inference(tmp_path, monkeypatch):
@@ -256,10 +376,9 @@ def test_interrupted_execution_needs_both_exact_processes_to_have_stopped(tmp_pa
 
 
 def test_final_status_cannot_freeze_a_result_read_before_completion(tmp_path, monkeypatch):
-    from modules_forge.clef.service import Job
-
     directory = tmp_path / "run"
     atomic_json(directory / "result.json", {"status": "running", "items": []})
+    (directory / "results.jsonl").touch()
     job = Job("owner", directory, Mock())
     studio = Studio(tmp_path / "runtime", tmp_path / "outputs")
     studio.jobs["run"] = job
@@ -275,6 +394,11 @@ def test_final_status_cannot_freeze_a_result_read_before_completion(tmp_path, mo
     monkeypatch.setattr(Path, "read_text", read_with_completion)
     info = studio.status("run", "owner")
     assert not (info["done"] and info["result"]["status"] == "running")
+    reread = Mock(wraps=read_result)
+    monkeypatch.setattr("modules_forge.clef.service.read_result", reread)
+    final = studio.status("run", "owner")
+    assert final["done"] and final["result"] == {"status": "partial", "items": []}
+    assert reread.call_count == 1 and reread.call_args.args[0].resolve() == directory.resolve()
 
 
 def test_process_receipt_rejects_nonfinite_or_boolean_identity():
