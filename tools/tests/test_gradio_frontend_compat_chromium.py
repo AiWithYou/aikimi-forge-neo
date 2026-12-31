@@ -26,6 +26,10 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
         return page
 
     def choose(self, page, field, index):
+        if field == "forge_ui_preset":
+            # Gradio mounts the input before it has populated the choices.
+            self.assertTrue(page.wait_for("#forge_ui_preset input", "element.value !== ''"))
+            page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
         page.evaluate(f"document.querySelector('#{field} input').focus()")
         option = f'#{field} li[data-index="{index}"]'
         self.assertTrue(page.wait_for(option, "true", 5000), page.exceptions)
@@ -206,6 +210,67 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
         self.assertEqual(saved, [])
         self.assertEqual(page.exceptions, [])
 
+    def test_preset_validation_protects_the_target_but_other_success_callbacks_do_not(self):
+        validating, release = threading.Event(), threading.Event()
+        watching, resume = threading.Event(), threading.Event()
+        saved = []
+
+        def validate(_values, preset):
+            if preset == "two":
+                validating.set()
+                if not release.wait(15):
+                    raise TimeoutError("Preset validation was not released")
+                raise gr.Error("Invalid checkpoint")
+
+        def observe(_values, preset):
+            if preset == "two":
+                watching.set()
+                if not resume.wait(15):
+                    raise TimeoutError("Observer was not released")
+
+        def save(values, preset):
+            saved.append((values, preset))
+            return "saved"
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            preset = gr.Dropdown(["one", "two"], value="one", interactive=True, elem_id="forge_ui_preset")
+            with gr.Accordion("Details", open=True, elem_id="forge_model_details"):
+                modules = gr.Dropdown(
+                    ["A", "C"], value=["A"], multiselect=True, interactive=True, elem_id="setting_sd_modules"
+                )
+            status = gr.Textbox("ready", elem_id="save-status")
+            serial = dict(queue=True, show_progress="hidden", concurrency_limit=1, concurrency_id="forge-module-selection")
+            changed = preset.change(lambda p: ["C" if p == "two" else "A"], preset, modules, **serial)
+            changed.success(validate, [modules, preset], **serial).failure(
+                lambda: ("one", ["A"], "recovered"), outputs=[preset, modules, status], **serial
+            )
+            changed.success(observe, [modules, preset], show_progress="hidden")
+            modules.input(save, [modules, preset], status, trigger_mode="always_last", **serial)
+
+        page = self.open_demo(demo)
+        self.addCleanup(release.set)
+        self.addCleanup(resume.set)
+
+        def backspace():
+            page.evaluate("document.querySelector('#setting_sd_modules input').focus()")
+            for kind in ("keyDown", "keyUp"):
+                page.send("Input.dispatchKeyEvent", dict(type=kind, key="Backspace", code="Backspace", windowsVirtualKeyCode=8))
+
+        self.choose(page, "forge_ui_preset", 1)
+        self.assertTrue(validating.wait(5))
+        self.assertTrue(watching.wait(5))
+        self.assertTrue(page.wait_for("#setting_sd_modules .token > span", "element.textContent === 'C'"))
+        backspace()
+        release.set()
+        self.assertTrue(page.wait_for("#save-status textarea", "element.value === 'recovered'"))
+        self.assertTrue(page.wait_for("#setting_sd_modules .token > span", "element.textContent === 'A'"))
+        self.assertTrue(page.wait_for("#forge_model_details", "!element.inert"))
+        self.assertEqual(saved, [])
+        backspace()
+        self.assertTrue(page.wait_for("#save-status textarea", "element.value === 'saved'"))
+        self.assertEqual(saved, [([], "one")])
+        self.assertEqual(page.exceptions, [])
+
     def test_delayed_load_cannot_overwrite_input_or_new_choices(self):
         loading, release = threading.Event(), threading.Event()
         saving, resume = threading.Event(), threading.Event()
@@ -310,8 +375,6 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
         self.addCleanup(apply.set)
         self.addCleanup(fail.set)
         self.addCleanup(resume.set)
-        self.assertTrue(page.wait_for("#forge_refresh_checkpoint", "document.querySelector('#forge_ui_preset input')?.value === 'one'"))
-        page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
 
         def clear():
             self.click(page, "#setting_sd_modules .remove-all")

@@ -104,7 +104,15 @@ _BLOCKS_EDITS = (
         b"this.queue.add(t.id);continue}t.functions.backend",
         b"this.queue.add(t.id);continue}"
         b"if(isModuleInput||restoresModules)this.forgeModulesEdited=true;"
-        b'const field=restoresModules&&(document.getElementById("forge_model_details")||'
+        # The displayed preset is still tentative during its chained validation.
+        # Only that success callback has a failure handler restoring both fields.
+        b'const validating=this.forgeModules!=null&&e.type==="fn"&&!t.outputs.length&&'
+        b"t.inputs.includes(this.forgeModules)&&t.inputs.includes(e.target_id)&&"
+        b'this.client.config.components.some(c=>c.id===e.target_id&&c.props.elem_id==="forge_ui_preset")&&'
+        b'this.dependencies_by_event.get("change-"+e.target_id)?.some(d=>d.get_triggers().success.includes(t.id))&&'
+        b"t.get_triggers().failure.some(id=>{const out=this.dependencies_by_fn.get(id)?.outputs;"
+        b"return out?.includes(this.forgeModules)&&out.includes(e.target_id)});"
+        b'const field=(restoresModules||validating)&&(document.getElementById("forge_model_details")||'
         b'document.getElementById("setting_sd_modules"));'
         b"const hold=field&&(!field.inert||field.forgeRestores);"
         b"if(hold){field.forgeRestores=(field.forgeRestores||0)+1;field.inert=true}"
