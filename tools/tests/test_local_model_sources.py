@@ -71,7 +71,7 @@ class HashCacheBatchTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.cache = self.root / "hashes.json"
         self.enterContext(patch.object(local_assets, "HASH_CACHE", self.cache))
-        self.addCleanup(local_assets._digest.cache_clear)
+        self.addCleanup(local_assets._cached_digest.cache_clear)
         self.model = self.root / "model"
         self.a = tensor_file(self.model / "a.safetensors")
         self.b = tensor_file(self.model / "b.safetensors", value=2)
@@ -82,7 +82,7 @@ class HashCacheBatchTests(unittest.TestCase):
     def test_directory_reads_full_cache_once_then_skips_disk_on_lru_hits(self):
         expected = local_assets.identity(self.model)
         json_file(self.cache, {**dict.fromkeys(map(str, range(1022)), {}), **self.records()})
-        local_assets._digest.cache_clear()
+        local_assets._cached_digest.cache_clear()
         with (
             patch.object(local_assets, "_hash_cache_records", wraps=local_assets._hash_cache_records) as read,
             patch.object(local_assets.hashlib, "file_digest", side_effect=AssertionError("unexpected rehash")),
@@ -166,6 +166,21 @@ class HashCacheBatchTests(unittest.TestCase):
         with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as read:
             local_assets.file_identity(self.a)
         read.assert_called_once()
+
+    def test_conversion_digest_never_reuses_an_uncertain_version(self):
+        weak = (self.a.stat().st_size, 0, None, 1)
+        with (
+            patch.object(local_assets, "_hash_cache_records", side_effect=AssertionError("uncertain version")),
+            patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as read,
+            local_assets.hash_cache_batch(),
+        ):
+            first = local_assets._digest(str(self.a), *weak)
+            tensor_file(self.a, value=3)
+            current = local_assets._digest(str(self.a), *weak)
+        self.assertNotEqual(first, current)
+        self.assertEqual(current, hashlib.sha256(self.a.read_bytes()).hexdigest())
+        self.assertEqual(read.call_count, 2)
+        self.assertFalse(self.cache.exists())
 
     def test_missing_change_counter_bypasses_both_caches(self):
         with (
@@ -332,7 +347,7 @@ class LocalAssetsTests(unittest.TestCase):
         with TemporaryDirectory() as folder, patch.object(local_assets, "HASH_CACHE", Path(folder) / "hashes.json"):
             path = tensor_file(Path(folder) / "weights.safetensors")
             first = local_assets.file_identity(path)
-            local_assets._digest.cache_clear()
+            local_assets._cached_digest.cache_clear()
             with patch.object(local_assets.hashlib, "file_digest", side_effect=AssertionError("unexpected rehash")):
                 self.assertEqual(local_assets.file_identity(path), first)
             tensor_file(path, value=9)

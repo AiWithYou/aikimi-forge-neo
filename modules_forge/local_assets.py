@@ -201,26 +201,26 @@ def _calculate_digest(path: str, *version, check_cancel=None) -> str:
             check_cancel()
             digest = hasher.hexdigest()
     if version[2] is not None:
-        # Reject an unconfirmed read before _digest can add it to the LRU.
+        # Reject an unconfirmed read before it can enter the LRU.
         _check_version(Path(path), version)
         _store_file_digest(path, version, digest, check_cancel=check_cancel)
     return digest
 
 
-@lru_cache(maxsize=256)
-def _digest(path: str, *version) -> str:
-    return _calculate_digest(path, *version)
+_cached_digest = lru_cache(maxsize=256)(_calculate_digest)
+
+
+def _digest(path: str, *version, check_cancel=None) -> str:
+    # Converters also call this directly. Never cache an uncertain version.
+    if version[2] is None or check_cancel is not None:
+        return _calculate_digest(path, *version, check_cancel=check_cancel)
+    return _cached_digest(path, *version)
 
 
 def file_identity(path: Path, *, check_cancel=None) -> dict:
     path = Path(path).resolve()
     before = file_version(path)
-    # Filesystems without a reliable change counter are hashed on every check.
-    if check_cancel is not None:
-        digest = _calculate_digest(str(path), *before, check_cancel=check_cancel)
-    else:
-        digest_fn = _digest if before[2] is not None else _digest.__wrapped__
-        digest = digest_fn(str(path), *before)
+    digest = _digest(str(path), *before, check_cancel=check_cancel)
     _check_version(path, before)
     if check_cancel is not None:
         check_cancel()
