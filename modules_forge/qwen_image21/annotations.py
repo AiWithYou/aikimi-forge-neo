@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps
@@ -140,7 +140,7 @@ def _validate_editor(original: Image.Image, editor_background: Image.Image, size
 def resolve_annotation(
     gallery_paths: list[str], target_path: str | None, editor_value: dict | None
 ) -> tuple[int, tuple[str, ...]]:
-    """Bind editor strokes to the current reference list, ignoring its composite."""
+    """Bind strokes using the background path or borrowed image, ignoring the editor composite."""
     if not target_path or editor_value is None:
         return -1, ()
     if not isinstance(editor_value, dict):
@@ -156,11 +156,16 @@ def resolve_annotation(
         raise QwenImage21Error("描画対象が不正です。参照画像から選択し直してください。")
     index = reference_index(paths, str(target_path))
     target = paths[index]
-    background_path = editor_value.get("background")
-    if not isinstance(background_path, (str, Path)):
+    background_value = editor_value.get("background")
+    if isinstance(background_value, Image.Image):
+        background = _rgba_image(background_value)
+        background_context = nullcontext(background) if background is background_value else closing(background)
+    elif isinstance(background_value, (str, Path)):
+        background_path = validate_images([background_value])[0]
+        background_context = closing(_rgba(background_path))
+    else:
         raise QwenImage21Error("描画の背景画像がありません。対象を読み込み直してください。")
-    background = validate_images([background_path])[0]
-    with closing(_rgba(target)) as original, closing(_rgba(background)) as editor_background:
+    with background_context as editor_background, closing(_rgba(target)) as original:
         _validate_editor(original, editor_background, sizes)
     return index, checked
 

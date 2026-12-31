@@ -698,9 +698,8 @@ def start_canvas(
             if annotation_target and foreground is not None and foreground.getchannel("A").getbbox() is not None:
                 if background is None:
                     raise QwenImage21Error("編集元を読み込み直してください。")
-                background.save(directory / "background.png", format="PNG")
                 foreground.save(directory / "marks.png", format="PNG")
-                editor = {"background": str(directory / "background.png"), "layers": [str(directory / "marks.png")]}
+                editor = {"background": background, "layers": [str(directory / "marks.png")]}
             mask_reference, mask_path = -1, ""
             if preserve_unmasked or control_inpaint:
                 paths = reference_paths(gallery)

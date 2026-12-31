@@ -99,6 +99,51 @@ class AnnotationTests(unittest.TestCase):
         with self.assertRaisesRegex(core.QwenImage21Error, "画像が変わり"):
             annotations.resolve_annotation(self.paths, str(self.second), self.editor)
 
+    def test_in_memory_preview_is_borrowed_even_when_conversion_returns_the_input(self):
+        target = str(self.second)
+        convert = annotations._rgba_image
+
+        def reuse_background(image, **kwargs):
+            return image if image is background else convert(image, **kwargs)
+
+        with (
+            closing(annotations.annotation_preview(target)) as background,
+            patch.object(annotations, "_rgba_image", side_effect=reuse_background),
+        ):
+            self.editor["background"] = background
+            self.assertEqual(annotations.resolve_annotation(self.paths, target, self.editor), (1, (str(self.layer),)))
+            red, green, blue, alpha = background.getpixel((0, 0))
+            changed = (red + 1, green, blue, alpha)
+            background.putpixel((0, 0), changed)
+            with self.assertRaisesRegex(core.QwenImage21Error, "画像が変わり"):
+                annotations.resolve_annotation(self.paths, target, self.editor)
+            self.assertEqual(background.getpixel((0, 0)), changed)
+
+    def test_in_memory_background_orients_rgb_without_modifying_the_input(self):
+        with Image.new("RGB", (6, 8), (10, 20, 30)) as background:
+            background.getexif()[274] = 6
+            self.editor["background"] = background
+            self.assertEqual(annotations.resolve_annotation(self.paths, str(self.first), self.editor)[0], 0)
+            self.assertEqual(background.size, (6, 8))
+            self.assertEqual(background.getexif()[274], 6)
+            self.assertEqual(background.getpixel((0, 0)), (10, 20, 30))
+
+    def test_in_memory_background_limits_pixels_before_decoding(self):
+        with (
+            Image.open(self.background) as background,
+            patch.object(background, "_size", (8001, 5000)),
+            patch.object(background, "load", side_effect=AssertionError("oversized image decoded")),
+            self.assertRaisesRegex(core.QwenImage21Error, "4000万画素"),
+        ):
+            annotations.resolve_annotation(self.paths, str(self.first), {**self.editor, "background": background})
+
+    def test_background_paths_are_validated_and_other_types_rejected(self):
+        self.editor["background"] = self.background
+        self.assertEqual(annotations.resolve_annotation(self.paths, str(self.first), self.editor)[0], 0)
+        for value, message in ((self.root / "missing.png", "参照画像1"), (None, "背景画像"), ({}, "背景画像")):
+            with self.subTest(value=value), self.assertRaisesRegex(core.QwenImage21Error, message):
+                annotations.resolve_annotation(self.paths, str(self.first), {**self.editor, "background": value})
+
     def test_painted_mask_matches_flattened_preview_with_one_reference_decode(self):
         target = str(self.second)
         with (
