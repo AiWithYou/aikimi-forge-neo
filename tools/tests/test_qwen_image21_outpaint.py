@@ -426,6 +426,7 @@ class UIContractTests(unittest.TestCase):
 
     def test_real_gradio_tab_build_and_private_callbacks(self):
         tabs = self.ui.on_ui_tabs()
+        self.addCleanup(tabs[0][0].close)
         self.assertEqual(tabs[0][2], "qwen_image21_outpaint")
         config = tabs[0][0].get_config_file()
         for dependency in config["dependencies"]:
@@ -438,6 +439,8 @@ class UIContractTests(unittest.TestCase):
         ids = {component["props"].get("elem_id"): component for component in config["components"]}
         for elem_id in (
             "qwen21-outpaint-source",
+            "qwen21-outpaint-canvas",
+            "qwen21-outpaint-canvas-commit",
             "qwen21-outpaint-prepare",
             "qwen21-outpaint-stitch",
             "qwen21-outpaint-restored",
@@ -451,6 +454,7 @@ class UIContractTests(unittest.TestCase):
             "qwen21-outpaint-reset-source",
         ):
             self.assertIn(elem_id, ids)
+        self.assertNotIn("qwen21-outpaint-preview", ids)
         self.assertFalse(ids["qwen21-outpaint-preview-column"]["props"]["visible"])
         source_id = ids["qwen21-outpaint-source"]["id"]
         native_feather_id = ids["qwen21-outpaint-native-feather"]["id"]
@@ -460,7 +464,34 @@ class UIContractTests(unittest.TestCase):
                 for dependency in config["dependencies"]
             )
         )
-        tabs[0][0].close()
+
+    def test_preview_changes_update_poll_state_and_trigger_readiness(self):
+        tab = self.ui.on_ui_tabs()[0][0]
+        self.addCleanup(tab.close)
+        config = tab.get_config_file()
+        ids = {item["props"].get("elem_id"): item["id"] for item in config["components"]}
+
+        def events(callback):
+            return [event for event in config["dependencies"] if tab.fns[event["id"]].fn is callback]
+
+        (poll,) = events(self.ui.poll_native)
+        previews = events(self.ui.preview_for_native)
+        inputs = [ids[f"qwen21-outpaint-{name}"] for name in ("source", "left", "top", "right", "bottom")]
+        outputs = [
+            ids["qwen21-outpaint-preview-column"],
+            ids["qwen21-outpaint-preview-caption"],
+            poll["inputs"][2],  # valid_canvas
+            ids["qwen21-outpaint-view"],
+        ]
+        self.assertCountEqual(
+            [target for event in previews for target in event["targets"]], [(i, "change") for i in inputs]
+        )
+        for event in previews:
+            self.assertEqual(event["inputs"], inputs)
+            self.assertEqual(event["outputs"], outputs)
+        self.assertCountEqual(
+            [event["trigger_after"] for event in events(self.ui.native_readiness)], [event["id"] for event in previews]
+        )
 
     def test_native_start_snapshots_inputs_and_passes_owner_and_selected_model(self):
         studio = types.SimpleNamespace(
@@ -546,35 +577,39 @@ class UIContractTests(unittest.TestCase):
         self.assertTrue(button["interactive"])
         self.assertFalse(invalid["interactive"])
 
-    def test_preview_marks_extension_and_keeps_original_visible(self):
-        source = Image.new("RGB", (256, 256), (10, 200, 30))
-        column, preview, caption = self.ui.preview_canvas(source, 128, 0, 0, 0)
-        image = preview["value"]
+    def test_preview_reports_dimensions_and_validity_without_an_image(self):
+        source = Image.new("RGBA", (256, 256), (255, 0, 0, 0))
+        column, caption, valid, stage = self.ui.preview_for_native(source, 128, 0, 0, 0)
         self.assertTrue(column["visible"])
-        self.assertLessEqual(max(image.size), self.ui.PREVIEW_SIDE)
-        self.assertEqual(image.size[0] * 256, image.size[1] * 384)  # Same aspect as the 384 × 256 canvas.
-        self.assertEqual(image.getpixel((image.width - 10, image.height // 2)), (10, 200, 30))
-        stripes = {image.getpixel((x, y)) for x in range(0, 40) for y in range(0, 40)}
-        self.assertEqual(stripes, {(128, 128, 128), (158, 158, 158)})
-        self.assertIn("384 × 256", caption)
+        self.assertIn("元画像 256 × 256", caption)
+        self.assertIn("完成 384 × 256 px", caption)
+        self.assertIn("斜線に描き足す / 橙枠が元画像", caption)
+        self.assertNotIn("調整", caption)
+        self.assertIs(valid, True)
+        self.assertEqual(stage["selected"], "range")
 
-    def test_preview_reports_alignment_and_errors_inline(self):
-        _, _, caption = self.ui.preview_canvas(Image.new("RGB", (256, 256)), 1, 0, 0, 0)
+    def test_preview_reports_alignment_only_for_adjusted_sides(self):
+        _, caption, valid = self.ui.preview_canvas(Image.new("RGB", (256, 256)), 1, 1, 0, 2)
+        self.assertIs(valid, True)
+        self.assertIn("完成 288 × 288 px", caption)
         self.assertIn("32 px単位", caption)
-        self.assertIn("左 +31 px", caption)
-        column, preview, caption = self.ui.preview_canvas(Image.new("RGB", (1536, 1024)), 128, 128, 128, 128)
-        self.assertTrue(column["visible"])
-        self.assertFalse(preview["visible"])
-        self.assertIn("2 MP", caption)
-        column, preview, caption = self.ui.preview_canvas(None, 128, 128, 128, 128)
-        self.assertFalse(column["visible"])
-        self.assertIsNone(preview)
+        self.assertIn("左 +31 px / 上 +14 px / 下 +15 px", caption)
 
-    def test_preview_transparent_source_matches_gray_reference(self):
-        _, preview, _ = self.ui.preview_canvas(Image.new("RGBA", (256, 256), (255, 0, 0, 0)), 128, 0, 0, 0)
-        image = preview["value"]
-        inner = {image.getpixel((x, y)) for x in range(image.width - 40, image.width - 4) for y in range(4, 40)}
-        self.assertEqual(inner, {(128, 128, 128)})
+    def test_invalid_preview_shows_warning_but_cannot_generate(self):
+        source = Image.new("RGB", (1536, 1024))
+        column, caption, valid, stage = self.ui.preview_for_native(source, 128, 128, 128, 128)
+        self.assertTrue(column["visible"])
+        self.assertIn("余白を調整してください", caption)
+        self.assertIn("2 MP", caption)
+        self.assertIs(valid, False)
+        self.assertEqual(stage["selected"], "range")
+
+    def test_missing_source_clears_preview_and_validity(self):
+        column, caption, valid, stage = self.ui.preview_for_native(None, 128, 128, 128, 128)
+        self.assertFalse(column["visible"])
+        self.assertEqual(caption, "")
+        self.assertIs(valid, False)
+        self.assertEqual(stage["selected"], "range")
 
     def test_completed_result_reuse_reads_owned_artifact_without_changing_alpha(self):
         original = Image.new("RGBA", (256, 256), (9, 80, 70, 0))
