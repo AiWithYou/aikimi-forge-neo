@@ -221,6 +221,28 @@ class CheckpointSelectorUiTests(unittest.TestCase):
             self.assertEqual(local_assets.selection("forge")["checkpoints"]["xl"], str(selected))
             refresh.assert_called_once()
 
+    def test_only_checkpoint_input_imports_a_new_file_and_reselection_uses_the_registered_path(self):
+        ui, opts, _ = load_main_entry()
+        path = str(tensor_file(self.root / "outside/draft.safetensors").resolve())
+        registered = dict(ui.sd_models.checkpoints_list)
+        ui.sd_models.get_closet_checkpoint_match = registered.get
+        info = SimpleNamespace(filename=path, register=lambda: registered.update({path: info}))
+        ui.sd_models.CheckpointInfo = lambda value: info if value == path else self.fail(value)
+        with patch.object(ui, "refresh_model_loading_parameters"), gr.Blocks() as tab:
+            ui.make_checkpoint_manager_ui()
+            self.addCleanup(tab.close)
+            event, = [fn for fn in tab.fns.values() if fn.inputs == [ui.ui_checkpoint, ui.ui_forge_preset]]
+            with self.assertRaisesRegex(ValueError, "not available"):
+                ui.checkpoint_change(path, None, save=False)
+            self.assertNotIn(path, registered)
+            with patch.object(local_assets, "local_path", wraps=local_assets.local_path) as validate:
+                self.assertIsNone(event.fn(f'"{path}"', "xl"))
+                self.assertIsNone(event.fn(path, "xl"))
+                validate.assert_called_once()
+        self.assertEqual(opts.data["sd_model_checkpoint"], path)
+        self.assertEqual(local_assets.library()["forge_checkpoint"], [path])
+        self.assertEqual(local_assets.selection("forge")["checkpoints"]["xl"], path)
+
     def test_forge_checkpoint_ui_is_visible_and_excludes_config_defaults(self):
         ui, _, _ = load_main_entry()
         with patch.object(ui, "refresh_models", return_value=([], [])), gr.Blocks() as tab:

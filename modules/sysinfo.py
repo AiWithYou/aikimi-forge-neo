@@ -226,8 +226,7 @@ def set_config(
     from modules import sd_models, shared
     from modules_forge import main_entry
 
-    temporary_checkpoint = temporary_checkpoint and not save_config
-    registered_checkpoint = temporary_checkpoint
+    registered_checkpoint = temporary_checkpoint and not save_config
     should_refresh_model_loading_params = False
     changed_keys: list[str] = []
     validated_values: dict[str, Any] = {}
@@ -261,19 +260,16 @@ def set_config(
             )
         if k == "sd_model_checkpoint" and v is not None:
             aliases = sd_models.checkpoint_aliases
-            # An absolute path from a generation request is already a registered choice, even when retained.
-            if is_api and not save_config and os.path.isabs(v):
+            if is_api and (save_config or os.path.isabs(v)):
                 registered_checkpoint = True
-            if registered_checkpoint and is_api:
-                # A generation override can only select an existing registration, including links.
+            if is_api or not registered_checkpoint:
                 info = aliases.get(v)
                 if info is None:
                     raise InvalidOptionTypeError("The requested checkpoint is not available.")
-                if aliases.get(shared.opts.sd_model_checkpoint) is info:
-                    continue
-                v = info.filename
-            elif not registered_checkpoint and v not in aliases:
-                raise InvalidOptionTypeError("The requested checkpoint is not available.")
+                if registered_checkpoint:
+                    if not save_config and aliases.get(shared.opts.sd_model_checkpoint) is info:
+                        continue
+                    v = info.filename
 
         if is_generation_module_override:
             try:

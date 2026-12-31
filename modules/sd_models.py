@@ -372,7 +372,7 @@ def checkpoint_roots():
 def checkpoint_choices(current=""):
     from modules_forge.model_catalog import choice_labels
 
-    return choice_labels([info.filename for info in checkpoints_list.values()], checkpoint_roots(), current)
+    return choice_labels([info.filename for info in checkpoints_list.values()], checkpoint_roots(), current, preserve_absolute=True)
 
 
 def _strip_checkpoint_checksum(title):

@@ -3,7 +3,6 @@ import logging
 import os.path
 import threading
 from collections import Counter, defaultdict
-from pathlib import Path
 
 import gradio as gr
 import torch
@@ -595,7 +594,7 @@ def make_checkpoint_manager_ui():
 
     ui_forge_unet_dtype = gr.Dropdown(label="Diffusion in Low Bits", value=None, choices=list(forge_unet_storage_dtype_options.keys()), elem_id="forge_ui_dtype")
 
-    ui_checkpoint.input(checkpoint_change, inputs=[ui_checkpoint, ui_forge_preset], queue=False, show_progress=False)
+    ui_checkpoint.input(checkpoint_from_input, inputs=[ui_checkpoint, ui_forge_preset], queue=False, show_progress=False)
     ui_vae.input(modules_from_input, inputs=[ui_vae, ui_forge_preset], outputs=ui_vae, queue=False, show_progress=False)
     ui_forge_unet_dtype.input(dtype_change, inputs=[ui_forge_unet_dtype, ui_forge_preset], queue=False, show_progress=False)
 
@@ -665,20 +664,24 @@ def refresh_model_loading_parameters(*, refresh: bool = True):
     processing.need_global_unload = True
 
 
-def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> bool:
-    """Accept aliases and save the preset even when the active checkpoint is unchanged."""
+def checkpoint_from_input(ckpt_name: str, preset: str):
+    """An explicit selection in the model picker may add an external file."""
     candidate = ckpt_name.strip().strip('"') if isinstance(ckpt_name, str) else ckpt_name
-    remember_paths = ()
-    if isinstance(candidate, str) and os.path.isabs(candidate) and os.path.isfile(candidate):
-        ckpt_name = str(local_assets.local_path(candidate, suffixes=(".ckpt", ".safetensors", ".gguf")))
-        info = sd_models.get_closet_checkpoint_match(ckpt_name)
-        if info is None:
-            info = sd_models.CheckpointInfo(ckpt_name)
-            info.register()
-        remember_paths = (ckpt_name,)
+    if isinstance(candidate, str) and os.path.isabs(candidate):
+        ckpt_name = candidate
+        if sd_models.get_closet_checkpoint_match(candidate) is None:
+            ckpt_name = str(local_assets.local_path(candidate, suffixes=(".ckpt", ".safetensors", ".gguf")))
+            if sd_models.get_closet_checkpoint_match(ckpt_name) is None:
+                sd_models.CheckpointInfo(ckpt_name).register()
+    checkpoint_change(ckpt_name, preset)
+
+
+def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> bool:
+    """Accept registered aliases and save the preset even if the active file is unchanged."""
     new_ckpt_info = sd_models.get_closet_checkpoint_match(ckpt_name)
     if new_ckpt_info is None:
         raise ValueError(f"The selected checkpoint is not available: {ckpt_name}")
+    remember = os.path.isabs(ckpt_name)
     # A relative registration can also be another checkpoint's root-relative alias.
     ckpt_name = os.path.abspath(new_ckpt_info.filename)
     current_name = getattr(shared.opts, "sd_model_checkpoint", "")
@@ -689,14 +692,13 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
     preset_changed = preset_name is not None and ckpt_name != getattr(shared.opts, preset_name, None)
     if save:
         selected_preset = preset or shared.opts.forge_preset
-        checkpoint = str(Path(ckpt_name).resolve())
 
         def update_checkpoint(saved):
-            saved.setdefault("checkpoints", {})[selected_preset] = checkpoint
+            saved.setdefault("checkpoints", {})[selected_preset] = ckpt_name
             return saved
 
         local_assets.update_selection(
-            "forge", update_checkpoint, remember_category="forge_checkpoint", remember_paths=remember_paths
+            "forge", update_checkpoint, remember_category="forge_checkpoint", remember_paths=(ckpt_name,) if remember else ()
         )
     # A retired hash title may still identify this file, but cannot be loaded by exact lookup.
     if path_changed:
