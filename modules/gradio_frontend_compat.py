@@ -34,7 +34,9 @@ _MULTISELECT_EDITS = (
     (
         b"let i=_(pe);",
         b'let i=_(pe);const isModules=r.shared.elem_id==="setting_sd_modules";'
-        b'function commitDraft(){if(!isModules||t(n).trim()){L(t(n));if(isModules)r.dispatch("input")}o(n,"")}',
+        b'function commitDraft(){if(!isModules)L(t(n));else if(t(n).trim()){'
+        b'const index=t(A).indexOf(t(n).trim()),item=index===-1?t(n):index;'
+        b'if(!t(i).includes(item)){L(item);r.dispatch("input")}}o(n,"")}',
     ),
     (b't(n)!==""&&(L(t(n)),o(n,""))', b't(n)!==""&&commitDraft()'),
     (b'r.props.allow_custom_value&&(L(t(n)),o(n,""))', b"r.props.allow_custom_value&&commitDraft()"),

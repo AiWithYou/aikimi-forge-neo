@@ -235,6 +235,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         with self.ui.gr.Blocks() as block:
             self.ui.make_checkpoint_manager_ui()
         self.addCleanup(block.close)
+        return block
 
     def build_editor(self, metadata=None, tab="txt2img"):
         page = SimpleNamespace(
@@ -565,6 +566,11 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         button.click.return_value.then.assert_called_once()
         button.click.return_value.success.assert_not_called()
         self.assertIs(button.click.call_args.kwargs.get("preprocess", True), True)
+
+    def test_header_retains_the_last_module_input_while_saving(self):
+        block = self.build_header()
+        event = next(fn for fn in block.fns.values() if (self.ui.ui_vae._id, "input") in fn.targets)
+        self.assertEqual(event.trigger_mode, "always_last")
 
     def test_header_reuses_checkpoints_and_restores_selected_model_and_modules(self):
         self.opts.sd_model_checkpoint = "other.safetensors"

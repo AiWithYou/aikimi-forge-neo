@@ -36,7 +36,7 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
 
     def test_module_input_actions_dispatch_once_and_leave_other_multiselects_alone(self):
         with gr.Blocks(analytics_enabled=False) as demo:
-            options = dict(choices=["A", "B"], value=[], multiselect=True, allow_custom_value=True, interactive=True)
+            options = dict(choices=[("Alpha", "A"), ("Beta", "B")], value=[], multiselect=True, allow_custom_value=True, interactive=True)
             modules = gr.Dropdown(elem_id="setting_sd_modules", **options)
             other = gr.Dropdown(elem_id="other", **options)
             for field in (modules, other):
@@ -76,12 +76,16 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
                 input.focus(); key('ArrowDown'); key('Enter'); await tick();
                 root.querySelector('.token .token-remove').click(); await tick();
                 input.focus(); key('ArrowDown'); key('Enter'); await tick();
+                fill('Beta'); key('Enter'); await tick();
+                fill('Alpha'); input.blur(); await tick();
                 return {draft, inputs: window.inputs};
             })()
             """
         )
         self.assertEqual(result["draft"], "draft")
-        self.assertEqual(result["inputs"], [["first"], ["first", "second"], ["first"], [], ["B"], [], ["A"]])
+        self.assertEqual(
+            result["inputs"], [["first"], ["first", "second"], ["first"], [], ["B"], [], ["A"], ["A", "B"]]
+        )
         self.assertEqual(page.exceptions, [])
 
     def test_pending_module_input_survives_skip_but_not_explicit_restores(self):
