@@ -1,5 +1,6 @@
 """Checkpoint discovery is inexpensive, unambiguous and keeps missing selections."""
 
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -75,6 +76,57 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(official.read_bytes(), b"official model")
         self.assertEqual(custom.read_bytes(), b"custom model")
         self.assertFalse((self.root / "models/Irodori-TTS/checkpoints").exists())
+
+    def test_file_discovery_checks_only_unique_roots_for_directories(self):
+        single = self.touch("models/z.gguf")
+        shard = self.touch("models/a/shard.SAFETENSORS")
+        self.touch("models/a/model_index.json")
+        root = single.parent
+        missing = self.root / "missing"
+        non_directory = self.touch("file.txt")
+        roots = (root, root, shard.parent, missing, non_directory)
+        is_dir = Path.is_dir
+        checks = []
+
+        def record_check(path):
+            checks.append(path)
+            return is_dir(path)
+
+        for validator, expected in ((None, [shard, single]), (lambda path: path == single, [single])):
+            with self.subTest(validator=validator), patch.object(Path, "is_dir", record_check):
+                checks.clear()
+                actual = model_catalog.discover_files(roots, folders=False, validator=validator)
+                self.assertEqual(actual, [str(path) for path in expected])
+                self.assertCountEqual(checks, [root, shard.parent, missing, non_directory])
+
+    def test_file_discovery_resolves_file_links_without_following_directory_links(self):
+        target = self.touch("store/body.gguf")
+        self.touch("store/unlisted.gguf")
+        missing = self.root / "store/missing.gguf"
+        root = self.root / "models"
+        root.mkdir()
+        try:
+            (root / "first.gguf").symlink_to(target)
+            (root / "second.gguf").symlink_to(target)
+            (root / "broken.gguf").symlink_to(missing)
+            (root / "folder.gguf").symlink_to(target.parent, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+
+        self.assertEqual(model_catalog.discover_files((root,)), [str(target), str(missing)])
+
+    @unittest.skipUnless(os.name == "nt", "Windows junctions")
+    def test_file_discovery_deduplicates_junction_and_nested_roots(self):
+        import _winapi
+
+        target = self.touch("store/body.gguf")
+        root = self.root / "models"
+        root.mkdir()
+        junction = root / "linked"
+        _winapi.CreateJunction(str(target.parent), str(junction))
+        self.addCleanup(junction.rmdir)
+
+        self.assertEqual(model_catalog.discover_files((root, junction)), [str(target)])
 
     def test_folder_bundle_hides_internal_shards_and_shared_parts(self):
         bundle = self.touch("models/Full/model_index.json").parent

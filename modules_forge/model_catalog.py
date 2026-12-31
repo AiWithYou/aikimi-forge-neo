@@ -79,6 +79,10 @@ def discover_files(roots, *, suffixes=(".safetensors", ".gguf"), folders=False, 
                 candidate = path / name
                 if candidate.suffix.lower() in suffixes and (validator is None or accepted(candidate)):
                     found.append(candidate)
+
+    if not folders:
+        return [str(path) for path in sorted(_unique(found))]
+
     bundles = [path for path in found if path.is_dir()]
     return [
         str(path)
