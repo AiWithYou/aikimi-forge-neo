@@ -327,10 +327,66 @@ class ForgeLoraUITests(unittest.TestCase):
         self.network.cache = Mock()
         first = self.create("first.safetensors")
         second = self.create("second.safetensors")
-        for rows in ([], [[first, 0], [second, 0]], [[first, 1], [second, 0]]):
-            self.picker.apply_selections(self.processing(), [name for name, _ in rows], rows)
+        with patch.object(self.picker, "_registered_alias", wraps=self.picker._registered_alias) as lookup:
+            for rows in ([], [[first, 0], [second, 0]], [[first, 1], [second, 0]]):
+                self.picker.apply_selections(self.processing(), [name for name, _ in rows], rows)
+        lookup.assert_called_once()
         self.network.NetworkOnDisk.assert_called_once()
         self.assertEqual(self.network.cache.mock_calls, [])
+
+    def test_single_selection_resolves_only_possible_aliases_in_order(self):
+        unrelated = self.create("Lora/背景\U0001f30a.safetensors")
+        nonprinting = self.create("Lora/hidden\u200b.safetensors")
+        same_name = self.create("Lora/style.safetensors")
+        selected = self.create("other/style.safetensors")
+        missing = str(self.standard / "missing.safetensors")
+        self.networks.available_networks = {
+            "unrelated": SimpleNamespace(filename=unrelated),
+            "nonprinting": SimpleNamespace(filename=nonprinting),
+            "missing": SimpleNamespace(filename=missing),
+            "other": SimpleNamespace(filename=same_name),
+            "match": SimpleNamespace(filename=selected),
+            "tail": SimpleNamespace(),  # Reading past the match would access a missing filename.
+        }
+        processing = self.processing()
+        with patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+            self.picker.apply_selections(processing, [selected], [[selected, 1]])
+        self.assertEqual(processing.prompt, "portrait <lora:match:1>")
+        self.assertEqual(
+            [call.args[0] for call in resolve.call_args_list],
+            [Path(selected), Path(nonprinting), Path(missing), Path(same_name), Path(selected)],
+        )
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows paths use UTF-16")
+    def test_single_selection_keeps_first_alias_with_a_split_surrogate_pair(self):
+        selected = self.create("Lora/波\U0001f30a.safetensors")
+        self.networks.available_networks = {
+            "first": SimpleNamespace(filename=selected.replace("\U0001f30a", "\ud83c\udf0a")),
+            "later": SimpleNamespace(filename=selected),
+        }
+        processing = self.processing()
+        self.picker.apply_selections(processing, [selected], [[selected, 1]])
+        self.assertEqual(processing.prompt, "portrait <lora:first:1>")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows path length limit")
+    def test_overlong_registered_path_does_not_hide_a_later_match(self):
+        selected = self.create("Lora/selected.safetensors")
+        self.networks.available_networks = {
+            "overlong": SimpleNamespace(filename=str(self.standard / ("a" * 32768 + ".safetensors"))),
+            "match": SimpleNamespace(filename=selected),
+        }
+        processing = self.processing()
+        self.picker.apply_selections(processing, [selected], [[selected, 1]])
+        self.assertEqual(processing.prompt, "portrait <lora:match:1>")
+
+    def test_filename_filter_requires_reliable_attributes(self):
+        source = Path(self.create("Lora/other.safetensors"))
+        incomplete = [SimpleNamespace()]
+        if sys.platform == "win32":
+            incomplete.append(SimpleNamespace(st_mode=source.stat().st_mode))
+        for info in incomplete:
+            with self.subTest(info=info), patch.object(self.picker.os, "lstat", return_value=info):
+                self.assertFalse(self.picker._unrelated_file(source, "selected.safetensors"))
 
     def test_alias_lookup_skips_unrelated_regular_files_and_stops_at_the_first_match(self):
         prefix = self.create("Lora/prefix.safetensors")
