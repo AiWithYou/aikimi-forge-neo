@@ -399,6 +399,42 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.assertIsNot(match(model.name), target)
         self.assertIsNone(match(target.infotext_title()))
 
+    def test_rehash_cannot_move_a_saved_basename_to_a_shorter_title(self):
+        first = self.make_file(self.models / "a")
+        second = self.make_file(self.models / "b")
+        self.files = [str(first), str(second)]
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        target = match(str(first))
+        title = target.infotext_title()
+        target.calculate_shorthash()
+        self.assertIsNone(match(first.name))
+        self.assertIsNone(match(title))
+        self.assertIs(match(target.name), target)
+        self.assertIs(match(target.short_title), target)
+        self.files.remove(str(second))
+        self.files.append(str(self.make_file(self.models, "xmodel.ckpt")))
+        self.list_models()
+        self.assertEqual(match(first.name).filename, str(first))
+
+    def test_pasting_a_newly_ambiguous_refiner_clears_the_previous_choice(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        target = self.make_file(self.models, "base [deadbeef].ckpt")
+        self.files = [str(target)]
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        title = match(str(target)).infotext_title()
+        self.files.append(str(self.make_file(self.models, "base.ckpt")))
+        self.list_models()
+        self.assertIsNone(match(title))
+        ui, opts, _ = load_main_entry()
+        ui.sd_models.get_closet_checkpoint_match = match
+        for short in (False, True):
+            opts.sd_checkpoint_dropdown_use_short = short
+            self.assertEqual(ui.checkpoint_from_infotext(title, "None"), "None")
+            self.assertEqual(ui.checkpoint_from_infotext(title, "Use same checkpoint"), title)
+
     def test_flattened_model_name_can_end_in_a_version_label(self):
         for label in ("v1", "日本語", "1234567z", "v123456789"):
             with self.subTest(label=label):

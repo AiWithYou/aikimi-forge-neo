@@ -416,6 +416,11 @@ def get_closet_checkpoint_match(search_string):
         matches = [info for info in candidates if info.name + suffix in info.ids] or candidates
         return matches[0] if len(matches) == 1 else None
 
+    # Hashes change the title length. They cannot disambiguate a bare filename.
+    suffix = os.sep + name
+    namesakes = [info for info in listed.values() if info.name.endswith(suffix)]
+    if namesakes:
+        return namesakes[0] if len(namesakes) == 1 else None
     return min((info for info in listed.values() if name in info.title), key=lambda x: len(x.title), default=None)
 
 

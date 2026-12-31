@@ -443,7 +443,8 @@ def checkpoint_from_infotext(title, default):
         return title
     info = sd_models.get_closet_checkpoint_match(title)
     if info is None:
-        return title if default == "Use same checkpoint" else None
+        # Returning Python None would leave the previous Refiner selected.
+        return title if default == "Use same checkpoint" else default
     short = shared.opts.sd_checkpoint_dropdown_use_short
     value = info.tile(short)
     if short and info.shorthash:
