@@ -11,7 +11,7 @@ from tools.tests.chromium_helpers import _wait_expression, cdp_page, find_chromi
 
 
 class GradioModuleInputChromiumTests(unittest.TestCase):
-    def open_demo(self, demo):
+    def open_demo(self, demo, selector="#setting_sd_modules input"):
         chromium = find_chromium()
         if not chromium:
             self.skipTest("Chrome or Chromium is not installed")
@@ -22,7 +22,7 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
             server_name="127.0.0.1", server_port=reserve_local_port(), prevent_thread_lock=True, quiet=True, _app=app
         )
         page = self.enterContext(cdp_page(chromium, url))
-        self.assertTrue(page.wait_for("#setting_sd_modules input", "document.readyState === 'complete'"))
+        self.assertTrue(page.wait_for(selector, "document.readyState === 'complete'"))
         return page
 
     def choose(self, page, field, index):
@@ -159,6 +159,113 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
                 self.assertEqual(page.evaluate("window.submissions"), saved)
                 self.assertEqual(page.exceptions, [])
 
+    def click(self, page, selector):
+        # A programmatic click bypasses inert. Use the real hit target.
+        x, y = page.evaluate(f"""(() => {{
+            const button = document.querySelector('{selector}');
+            button.scrollIntoView({{block: 'center'}});
+            const r = button.getBoundingClientRect();
+            return [r.x + r.width/2, r.y + r.height/2];
+        }})()""")
+        for kind in ("mousePressed", "mouseReleased"):
+            page.send("Input.dispatchMouseEvent", dict(type=kind, x=x, y=y, button="left", clickCount=1))
+
+    def test_restore_protects_modules_before_the_closed_accordion_has_mounted_them(self):
+        started, release = threading.Event(), threading.Event()
+        saved = []
+
+        def restore():
+            started.set()
+            if not release.wait(15):
+                raise TimeoutError("Preset was not released")
+            return ["C"], "restored"
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            preset = gr.Dropdown(["one", "two"], value="one", interactive=True, elem_id="forge_ui_preset")
+            with gr.Accordion("Details", open=False, elem_id="forge_model_details"):
+                modules = gr.Dropdown(
+                    ["A", "C"], value=["A"], multiselect=True, interactive=True, elem_id="setting_sd_modules"
+                )
+            status = gr.Textbox("ready", elem_id="restore-status")
+            preset.change(restore, outputs=[modules, status], show_progress="hidden")
+            modules.input(saved.append, modules, trigger_mode="always_last")
+
+        toggle = "#forge_model_details button"
+        page = self.open_demo(demo, toggle)
+        self.addCleanup(release.set)
+        self.assertFalse(page.evaluate("!!document.querySelector('#setting_sd_modules input')"))
+        self.choose(page, "forge_ui_preset", 1)
+        self.assertTrue(started.wait(5))
+        self.click(page, toggle)
+        page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+        self.assertFalse(page.evaluate("!!document.querySelector('#setting_sd_modules input')"))
+        release.set()
+        self.assertTrue(page.wait_for("#restore-status textarea", "element.value === 'restored'"))
+        self.click(page, toggle)
+        self.assertTrue(page.wait_for("#setting_sd_modules .token > span", "element.textContent === 'C'"))
+        self.assertEqual(saved, [])
+        self.assertEqual(page.exceptions, [])
+
+    def test_delayed_load_cannot_overwrite_input_or_new_choices(self):
+        loading, release = threading.Event(), threading.Event()
+        saving, resume = threading.Event(), threading.Event()
+        saved = []
+
+        def initial():
+            loading.set()
+            if not release.wait(15):
+                raise TimeoutError("Initial list was not released")
+            return gr.update(value=["A"], choices=["A", "B", "C", ("Previous D", "d")]), "loaded"
+
+        def save(values):
+            saved.append(values)
+            saving.set()
+            if not resume.wait(15):
+                raise TimeoutError("Save was not released")
+            return values, str(len(saved))
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            modules = gr.Dropdown(
+                ["A", "B", "C"], value=["A"], multiselect=True, interactive=True, elem_id="setting_sd_modules"
+            )
+            refresh = gr.Button("Refresh", elem_id="forge_refresh_checkpoint")
+            status = gr.Textbox("ready", elem_id="load-status")
+            demo.load(initial, outputs=[modules, status], queue=False, show_progress="hidden")
+            modules.input(save, modules, [modules, status], trigger_mode="always_last", show_progress="hidden")
+            refresh.click(
+                lambda: (gr.update(value=["d"], choices=[("D", "d"), "B"]), "new"),
+                outputs=[modules, status], show_progress="hidden",
+            )
+
+        page = self.open_demo(demo)
+        self.addCleanup(release.set)
+        self.addCleanup(resume.set)
+        self.assertTrue(loading.wait(5))
+        self.choose(page, "setting_sd_modules", 1)
+        self.assertTrue(saving.wait(5))
+        self.choose(page, "setting_sd_modules", 2)
+        release.set()
+        self.assertTrue(page.wait_for("#load-status textarea", "element.value === 'loaded'"))
+        resume.set()
+        self.assertTrue(page.wait_for("#load-status textarea", "element.value === '2'"))
+        with self.subTest("update during initial load"):
+            self.assertEqual(saved, [["A", "B"], ["A", "B", "C"]])
+
+        release.clear()
+        loading.clear()
+        page.send("Page.reload")
+        self.assertTrue(loading.wait(5))
+        self.assertTrue(page.wait_for("#forge_refresh_checkpoint", "document.readyState === 'complete'"))
+        page.evaluate("document.querySelector('#forge_refresh_checkpoint').click()")
+        self.assertTrue(page.wait_for("#load-status textarea", "element.value === 'new'"))
+        release.set()
+        self.assertTrue(page.wait_for("#load-status textarea", "element.value === 'loaded'"))
+        self.assertEqual(page.evaluate("document.querySelector('#setting_sd_modules .token > span')?.textContent"), "D")
+        self.choose(page, "setting_sd_modules", 1)
+        self.assertTrue(page.wait_for("#load-status textarea", "element.value === '3'"))
+        self.assertEqual(saved[-1], ["d", "B"])
+        self.assertEqual(page.exceptions, [])
+
     def test_module_edits_resume_after_the_last_restore_even_on_failure(self):
         loading, apply = threading.Event(), threading.Event()
         refreshing, fail = threading.Event(), threading.Event()
@@ -207,15 +314,7 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
         page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
 
         def clear():
-            # A programmatic click bypasses inert. Use the real hit target.
-            x, y = page.evaluate("""(() => {
-                const button = document.querySelector('#setting_sd_modules .remove-all');
-                button.scrollIntoView({block: 'center'});
-                const r = button.getBoundingClientRect();
-                return [r.x + r.width/2, r.y + r.height/2];
-            })()""")
-            for kind in ("mousePressed", "mouseReleased"):
-                page.send("Input.dispatchMouseEvent", dict(type=kind, x=x, y=y, button="left", clickCount=1))
+            self.click(page, "#setting_sd_modules .remove-all")
 
         self.choose(page, "forge_ui_preset", 1)
         self.assertTrue(loading.wait(5))

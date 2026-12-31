@@ -67,7 +67,8 @@ _BLOCKS_EDITS = (
     ),
     (
         b"await this.handle_data(t.outputs,_.data)",
-        b"await this.handle_data(t.outputs,isModuleInput&&this.queue.has(t.id)"
+        b"await this.handle_data(t.outputs,isModuleInput&&this.queue.has(t.id)||"
+        b'this.forgeModulesEdited&&e.type==="fn"&&t.targets.some(([,event])=>event==="load")'
         b"?_.data.map((v,i)=>t.outputs[i]===this.forgeModules?void 0:v):_.data)",
     ),
     # An unknown name can fail after the user has already removed it.
@@ -97,12 +98,14 @@ _BLOCKS_EDITS = (
         b"if(dep.targets.length===1)this.queue.delete(dep.id);"
         b"const n=gi(",
     ),
-    # An edit of the previous preset can otherwise be saved under the new
-    # preset. Only accepted restores hold the field, through success or error.
+    # Late initial lists can revert both the value and the choices. Mark accepted
+    # edits and restores per app. A closed accordion may not have mounted its child.
     (
         b"this.queue.add(t.id);continue}t.functions.backend",
         b"this.queue.add(t.id);continue}"
-        b'const field=restoresModules&&document.getElementById("setting_sd_modules");'
+        b"if(isModuleInput||restoresModules)this.forgeModulesEdited=true;"
+        b'const field=restoresModules&&(document.getElementById("forge_model_details")||'
+        b'document.getElementById("setting_sd_modules"));'
         b"const hold=field&&(!field.inert||field.forgeRestores);"
         b"if(hold){field.forgeRestores=(field.forgeRestores||0)+1;field.inert=true}"
         b"try{t.functions.backend",
