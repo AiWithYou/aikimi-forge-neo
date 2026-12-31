@@ -670,6 +670,10 @@ class Processed:
 
         if include_saved_paths:
             obj["saved_paths"] = ui_tempdir.gallery_saved_paths(self.images + self.extra_images)
+            if getattr(self, "upscale_grid_indices", None) is not None:
+                # Hidden X/Y/Z cells must not supply generation info to appended control images.
+                obj["infotexts"] = self.infotexts[: len(self.images)]
+                obj["upscale_grid_indices"] = self.upscale_grid_indices
         return json.dumps(obj, default=lambda o: None)
 
     def infotext(self, p: StableDiffusionProcessing, index):

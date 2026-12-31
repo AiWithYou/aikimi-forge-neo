@@ -112,8 +112,17 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
         shared.total_tqdm.clear()
 
     first_new = getattr(processed, "index_of_first_image", 0)
-    if not processed.images or not 0 <= first_new < len(processed.images):
+    if not processed.images or not isinstance(first_new, int) or not 0 <= first_new <= len(processed.images):
         return keep_gallery("Upscaling produced no images.")
+
+    # An X/Y/Z plot can return just grids, or blank cells for failed images.
+    result_grids = set(range(first_new))
+    result_grids.update(getattr(processed, "upscale_grid_indices", ()))
+    result_infotexts = processed.infotexts[: len(processed.images)]
+    selected_new = next(
+        (i for i, text in enumerate(result_infotexts) if i not in result_grids and text is not None),
+        0,
+    )
 
     insert = getattr(shared.opts, "hires_button_gallery_insert", False)
     new_gallery = []
@@ -133,11 +142,11 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
             new_saved_paths.append(old_saved_paths[i] if i < len(old_saved_paths) else None)
             new_infotexts.append(infotexts[i] if i < len(infotexts) else None)
         if i == gallery_index:
-            selected_index = len(new_gallery) + first_new
-            new_grid_indices.extend(range(len(new_gallery), selected_index))
+            selected_index = len(new_gallery) + selected_new
+            new_grid_indices.extend(len(new_gallery) + j for j in sorted(result_grids))
             new_gallery.extend(processed.images)
             new_saved_paths.extend(ui_tempdir.gallery_saved_paths(processed.images))
-            new_infotexts.extend(processed.infotexts[: len(processed.images)])
+            new_infotexts.extend(result_infotexts)
             new_infotexts.extend([None] * (len(new_gallery) - len(new_infotexts)))
 
     geninfo["infotexts"] = new_infotexts

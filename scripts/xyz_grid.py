@@ -377,11 +377,13 @@ def draw_xyz_grid(p, xs, ys, zs, x_labels, y_labels, z_labels, cell, draw_legend
     list_size = len(xs) * len(ys) * len(zs)
 
     processed_result = None
+    has_output = False
+    grid_count = 1 + (len(zs) if include_sub_grids else 0)
 
     state.job_count = list_size * p.n_iter
 
     def process_cell(x, y, z, ix, iy, iz):
-        nonlocal processed_result
+        nonlocal processed_result, has_output
 
         def index(ix, iy, iz):
             return ix + iy * len(xs) + iz * len(xs) * len(ys)
@@ -398,10 +400,14 @@ def draw_xyz_grid(p, xs, ys, zs, x_labels, y_labels, z_labels, cell, draw_legend
             processed_result.all_seeds = [None] * list_size
             processed_result.infotexts = [None] * list_size
             processed_result.index_of_first_image = 1
+            # Save/ZIP use the original boundary. Only the upscale button needs the other grid rows.
+            processed_result.upscale_grid_indices = list(range(1, grid_count))
 
         idx = index(ix, iy, iz)
         if processed.images:
-            # Non-empty list indicates some degree of success.
+            has_output = True
+            if include_lone_images and processed.index_of_first_image:
+                processed_result.upscale_grid_indices.append(grid_count + idx)
             processed_result.images[idx] = processed.images[0]
             processed_result.all_prompts[idx] = processed.prompt
             processed_result.all_seeds[idx] = processed.seed
@@ -450,7 +456,7 @@ def draw_xyz_grid(p, xs, ys, zs, x_labels, y_labels, z_labels, cell, draw_legend
         # Should never happen, I've only seen it on one of four open tabs and it needed to refresh.
         logger.error("Processing could not begin, you may need to refresh the page or restart the WebUI")
         return Processed(p, [])
-    elif not any(processed_result.images):
+    elif not any(processed_result.images) or (getattr(p, "txt2img_upscale", False) and not has_output):
         logger.error("draw_xyz_grid failed to return any processed image...")
         return Processed(p, [])
 

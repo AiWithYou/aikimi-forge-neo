@@ -4,6 +4,7 @@ import json
 import shutil
 import unittest
 from contextlib import closing
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -63,6 +64,7 @@ class Txt2imgUpscaleTests(unittest.TestCase):
         from tools.tests.test_generation_queue import Img2imgSubmissionTests
 
         Img2imgSubmissionTests().run_ui_js("""
+const CSS = {escape(id) { assert.equal(id, "txt2img_gallery"); return id; }};
 const other = {classList: {contains: () => true}, parentElement: {offsetParent: true}};
 for (const index of [2, -1]) {
     const images = Array.from({length: 4}, (_, i) => ({classList: {contains: () => i === index}}));
@@ -115,6 +117,99 @@ for (const index of [2, -1]) {
         self.generate.return_value = SimpleNamespace(images=[], infotexts=["no image"], comments="")
         self.assert_unchanged(self.run_upscale(2))
         self.create.return_value.close.assert_called_once()
+
+    def test_grids_only_show_main_and_keep_all_grid_rows_ineligible(self):
+        for insert, start in ((False, 2), (True, 3)):
+            for count in (1, 3):
+                with self.subTest(insert=insert, count=count):
+                    self.opts.hires_button_gallery_insert = insert
+                    grids = [Image.new("RGB", (16, 16)) for _ in range(count)]
+                    self.generate.return_value = SimpleNamespace(
+                        images=grids,
+                        infotexts=["main", "sub", "sub", "hidden"],
+                        comments="",
+                        index_of_first_image=1,
+                        upscale_grid_indices=list(range(1, count)),
+                    )
+                    update, info, text, _ = self.run_upscale(2)
+                    self.assertEqual(update.get("selected_index"), start)
+                    self.assertIs(update["value"][start], grids[0])
+                    self.assertEqual(text, "main")
+                    snapshot = self.gallery, self.info
+                    self.info = json.loads(info)
+                    self.gallery = [row if isinstance(row, tuple) else (row, None) for row in update["value"]]
+                    self.assertIsNone(self.info["infotexts"][-1])
+                    self.assertEqual(self.info["upscale_grid_indices"], list(range(start, start + count)))
+                    for i in range(start, start + count):
+                        self.assert_unchanged(self.run_upscale(i))
+                    self.gallery, self.info = snapshot
+
+    def test_invalid_first_image_index_keeps_source(self):
+        for index in (-1, 2, None):
+            with self.subTest(index=index):
+                self.generate.return_value.index_of_first_image = index
+                self.assert_unchanged(self.run_upscale(2))
+
+    def test_xyz_ignores_failed_cells_and_nested_grids_and_keeps_save_boundary(self):
+        def cell(x, _y, _z, *_axes):
+            return SimpleNamespace(
+                width=8,
+                height=8,
+                seed=x,
+                prompt="p",
+                comments="",
+                images=[Image.new("RGB", (8, 8))] if x else [],
+                infotexts=[f"cell {x}"],
+                index_of_first_image=int(x == 1),
+            )
+
+        namespace = dict(
+            Image=Image,
+            copy=copy,
+            logger=Mock(),
+            state=SimpleNamespace(),
+            Processed=lambda _p, images: SimpleNamespace(images=images),
+            images=SimpleNamespace(GridAnnotation=str, image_grid=lambda _images, rows: Image.new("RGB", (24, 8))),
+        )
+        draw = load_function("scripts/xyz_grid.py", "draw_xyz_grid", namespace)
+        p = SimpleNamespace(n_iter=1, txt2img_upscale=True)
+
+        def plot(xs):
+            return draw(p, xs, [0], [0], [], [], [], cell, False, True, True, "x", "y", 0)
+
+        self.assertEqual(plot([0, 0]).images, [])
+        result = plot([0, 1, 2])
+        self.assertEqual(result.index_of_first_image, 1)
+        self.generate.return_value = result
+        update, info, text, _ = self.run_upscale(2)
+        self.assertEqual(json.loads(info)["upscale_grid_indices"], [3, 4, 6])
+        self.assertEqual(update["selected_index"], 7)
+        self.assertEqual(text, "cell 2")
+
+    def test_xyz_ui_metadata_does_not_attach_hidden_cells_to_extra_images(self):
+        class Metadata(SimpleNamespace):
+            def __getattr__(self, _name):
+                return None
+
+        record = Metadata(
+            all_prompts=["p"],
+            all_negative_prompts=[""],
+            images=[Image.new("RGB", (8, 8)) for _ in range(3)],
+            extra_images=[Image.new("RGB", (8, 8))],
+            infotexts=["main", "sub1", "sub2", "hidden"],
+            index_of_first_image=1,
+            upscale_grid_indices=[1, 2],
+        )
+        serialize = load_function("modules/processing.py", "js", {"json": json, "ui_tempdir": ui_tempdir})
+        self.assertNotIn("upscale_grid_indices", json.loads(serialize(record)))
+        data = json.loads(serialize(record, include_saved_paths=True))
+        self.assertEqual(data["index_of_first_image"], 1)
+        self.assertEqual(data["infotexts"], ["main", "sub1", "sub2"])
+        self.assertEqual(data["upscale_grid_indices"], [1, 2])
+        self.info = data
+        self.assert_unchanged(self.run_upscale(1))
+        self.assert_unchanged(self.run_upscale(3))
+        self.generate.assert_not_called()
 
     def test_single_result_keeps_source_position_only_in_replace_mode(self):
         self.opts.txt2img_upscale_same_seed = False
