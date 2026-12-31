@@ -49,7 +49,7 @@ function extraNetworksApplyLoraTreePresetFilter(page, uiPreset, filterEnabled) {
 }
 
 function registerExtraNetworkPrompt(tabname, id) {
-    const textarea = gradioApp().querySelector("#" + id + " > label > textarea");
+    const textarea = gradioApp().querySelector("#" + id + " > label textarea");
     if (!textarea) return false;
     if (!activePromptTextarea[tabname]?.isConnected) {
         activePromptTextarea[tabname] = textarea;
@@ -68,8 +68,12 @@ function registerExtraNetworkPrompts(tabname) {
     registerExtraNetworkPrompt(tabname, tabname + "_neg_prompt");
 }
 
+const pendingExtraNetworkControls = {};
+
 function setupExtraNetworksForTab(tabname) {
     registerExtraNetworkPrompts(tabname);
+    const pending = [];
+    pendingExtraNetworkControls[tabname] = pending;
     let this_tab = gradioApp().querySelector("#" + tabname + "_extra_tabs");
     let tabnav = get_uiTabList(this_tab);
     if (!tabnav) return false;
@@ -93,9 +97,14 @@ function setupExtraNetworksForTab(tabname) {
         let filterTimer = null;
         const isLoraPage = tabname_full === tabname + "_lora";
 
-        // If any of the buttons above don't exist, we want to skip this iteration of the loop.
+        // Empty pages mount under their tab. For a partial toolbar, watch only the missing IDs.
+        if (!search && !sort_dir && !refresh && !controls) return;
         if (!search || !sort_dir || !refresh || !controls) {
-            return; // `return` is equivalent of `continue` but for forEach loops.
+            if (!search) pending.push(tabname_full + "_extra_search");
+            if (!sort_dir) pending.push(tabname_full + "_extra_sort_dir");
+            if (!refresh) pending.push(tabname_full + "_extra_refresh");
+            if (!controls) pending.push(tabname_full + "_controls");
+            return;
         }
         if (search.dataset.extraNetworksInitialized === "true") return;
         search.dataset.extraNetworksInitialized = "true";
@@ -298,9 +307,40 @@ let extraNetworksApplyFilter = {};
 let extraNetworksApplySort = {};
 let activePromptTextarea = {};
 
-function setupExtraNetworks() {
-    setupExtraNetworksForTab("txt2img");
-    setupExtraNetworksForTab("img2img");
+// Gradio can mount a whole tab at once or fill an existing page later.
+const extraNetworkRoots = {};
+
+function setupExtraNetworks(records) {
+    const app = gradioApp();
+    const targets = new Set();
+    for (const record of records || []) targets.add(record.target);
+
+    for (const tabname of ["txt2img", "img2img"]) {
+        const prompt = app.getElementById(tabname + "_prompt");
+        const negative = app.getElementById(tabname + "_neg_prompt");
+        const tabs = app.getElementById(tabname + "_extra_tabs");
+        const previous = extraNetworkRoots[tabname];
+        extraNetworkRoots[tabname] = {prompt, negative, tabs};
+
+        let updateTabs = !records || tabs !== previous?.tabs;
+        let updatePrompts = prompt !== previous?.prompt || negative !== previous?.negative;
+        for (const target of targets) {
+            // The generation panel (including progress updates) is also inside these tabs.
+            if (
+                target === tabs ||
+                (tabs?.contains(target) && target.closest(".extra-page, .tab-wrapper, .tab-nav")?.parentElement === tabs)
+            ) {
+                updateTabs = true;
+                break;
+            }
+            if (prompt?.contains(target) || negative?.contains(target)) updatePrompts = true;
+        }
+        if (updateTabs || pendingExtraNetworkControls[tabname]?.some(id => app.getElementById(id))) {
+            setupExtraNetworksForTab(tabname);
+        } else if (updatePrompts) {
+            registerExtraNetworkPrompts(tabname);
+        }
+    }
 }
 
 const re_extranet = /<([^:^>]+:[^:]+):[\d.]+>(.*)/s;
@@ -827,45 +867,4 @@ window.addEventListener("keydown", function (event) {
     }
 });
 
-/**
- * Setup custom loading for this script.
- * We need to wait for all of our HTML to be generated in the extra networks tabs
- * before we can actually run the `setupExtraNetworks` function.
- * The `onUiLoaded` function actually runs before all of our extra network tabs are
- * finished generating. Thus we needed this new method.
- *
- */
-
-let uiAfterScriptsCallbacks = [];
-let uiAfterScriptsTimeout = null;
-let executedAfterScripts = false;
-
-function scheduleAfterScriptsCallbacks() {
-    clearTimeout(uiAfterScriptsTimeout);
-    uiAfterScriptsTimeout = setTimeout(function () {
-        executeCallbacks(uiAfterScriptsCallbacks);
-    }, 200);
-}
-
-onUiLoaded(function () {
-    let mutationObserver = new MutationObserver(function (m) {
-        let existingSearchfields = gradioApp().querySelectorAll("[id$='_extra_search']").length;
-        let neededSearchfields = Array.from(gradioApp().querySelectorAll("[id$='_extra_tabs']")).reduce(
-            (count, tabs) => count + Math.max(0, get_uiTabButtons(tabs).length - 1),
-            0,
-        );
-
-        if (!executedAfterScripts && existingSearchfields >= neededSearchfields) {
-            mutationObserver.disconnect();
-            executedAfterScripts = true;
-            scheduleAfterScriptsCallbacks();
-        }
-    });
-    mutationObserver.observe(gradioApp(), { childList: true, subtree: true });
-});
-
-uiAfterScriptsCallbacks.push(setupExtraNetworks);
-
-onUiUpdate(function () {
-    setupExtraNetworks();
-});
+onUiUpdate(setupExtraNetworks);
