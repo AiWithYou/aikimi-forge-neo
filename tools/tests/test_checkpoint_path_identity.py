@@ -24,12 +24,14 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         names = {
             "CheckpointInfo",
+            "CheckpointSelection",
             "checkpoint_tiles",
             "_CheckpointList",
             "_checkpoint_index",
             "_scan_checkpoints",
             "_strip_checkpoint_checksum",
             "get_closet_checkpoint_match",
+            "_match_checkpoint",
             "list_models",
             "select_checkpoint",
         }
@@ -330,24 +332,92 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         match = self.namespace["get_closet_checkpoint_match"]
         target = match(self.files[1])
         self.assertIsNone(match(target.short_title))
-        source = ROOT / "modules/sd_samplers_common.py"
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        tree.body = [node for node in tree.body if getattr(node, "name", None) == "apply_refiner"]
-        change = Mock(return_value=False)
-        self.namespace.update(
-            torch=Mock(),
-            ORIGINAL_CHECKPOINT=None,
-            main_entry=SimpleNamespace(checkpoint_change=change),
-            opts=SimpleNamespace(refiner_use_steps=False, refiner_fast_sd=False),
-            sampling_cleanup=Mock(),
-        )
-        self.namespace["shared"].sd_model = Mock()
-        exec(compile(tree, str(source), "exec"), self.namespace)  # noqa: S102
-        params = SimpleNamespace(refiner_checkpoint_info=target, refiner_switch_at=0.85, extra_generation_params={})
-        self.namespace["apply_refiner"](SimpleNamespace(p=params), None, 0.5)
-        change.assert_called_once_with(target.filename, preset=None, save=False, refresh=False)
+        loaded, params = self.switch_refiner(self.files[0], self.selection(self.files[1]))
+        self.assertEqual(loaded, [target.filename])
         self.assertNotIn(str(self.root), params.extra_generation_params["Refiner"])
         self.assertIs(match(params.extra_generation_params["Refiner"]), target)
+
+    def selection(self, name):
+        return self.namespace["CheckpointSelection"](name)
+
+    def switch_refiner(self, initial, selection):
+        source = ROOT / "modules/sd_samplers_common.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        tree.body = [n for n in tree.body if getattr(n, "name", None) == "apply_refiner"]
+        opts = SimpleNamespace(sd_model_checkpoint=initial, refiner_use_steps=False, refiner_fast_sd=False)
+        model = Mock(sd_checkpoint_info=self.namespace["get_closet_checkpoint_match"](initial))
+        loaded = []
+
+        def reload_model(*, selection):
+            self.assertEqual(opts.sd_model_checkpoint, initial)
+            model.sd_checkpoint_info = selection.current()
+            loaded.append(model.sd_checkpoint_info.filename)
+            return model, True
+
+        env = dict(
+            opts=opts, shared=SimpleNamespace(opts=opts, sd_model=model), sd_models=SimpleNamespace(forge_model_reload=reload_model),
+            torch=Mock(), ORIGINAL_CHECKPOINT=None, sampling_cleanup=Mock(), sampling_prepare=Mock(), dynamic_args=SimpleNamespace(),
+        )
+        exec(compile(tree, str(source), "exec"), env)  # noqa: S102
+        params = SimpleNamespace(
+            refiner_checkpoint_info=selection.info, refiner_selection=selection, refiner_switch_at=0.85,
+            extra_generation_params={}, disable_extra_networks=True, setup_conds=Mock(),
+        )
+        cfg = SimpleNamespace(p=params, model_wrap=Mock(), update_inner_model=Mock())
+        self.assertTrue(env["apply_refiner"](cfg, None, 0.5))
+        self.assertFalse(env["apply_refiner"](cfg, None, 0.4))
+        env["sampling_cleanup"].assert_called_once()
+        self.assertFalse(env["dynamic_args"].loading_refiner)
+        self.assertEqual(opts.sd_model_checkpoint, initial)
+        return loaded, params
+
+    def test_selection_survives_refresh_but_not_a_new_digest_on_the_same_object(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        self.hashes.sha256_from_cache = lambda *_: "a" * 64
+        self.list_models()
+        selection = self.selection("model [aaaaaaaaaa]")
+        self.list_models()
+        self.assertIsNot(selection.current(), selection.info)
+        self.assertTrue(selection.matches(selection.info))
+        latest = self.selection(path)
+        self.hashes.sha256 = lambda *_: "a" * 10 + "b" * 54
+        selection.current().calculate_shorthash()
+        for captured in (selection, latest):
+            with self.assertRaises(ValueError):
+                captured.current()
+
+    def test_refiner_rechecks_the_full_digest_when_the_selected_path_changes(self):
+        initial = str(self.make_file(self.models, "initial.ckpt"))
+        first = str(self.make_file(self.models))
+        moved = str(self.make_file(self.models / "archive"))
+        self.files = [initial, first]
+        hashes = {initial: "c" * 64, first: "a" * 64}
+        self.hashes.sha256_from_cache = lambda f, *_: hashes[f]
+        self.list_models()
+        target = self.selection(first)
+        hashes[moved], hashes[first] = hashes[first], "a" * 10 + "b" * 54
+        self.files.append(moved)
+        self.list_models()
+        self.assertEqual(self.switch_refiner(initial, target)[0], [moved])
+        self.files.remove(moved)
+        self.list_models()
+        with self.assertRaises(ValueError):
+            self.switch_refiner(initial, target)
+
+    def test_temporary_switch_and_restore_keep_registered_links(self):
+        initial = self.models / "initial.ckpt"
+        selected = self.models / "selected.ckpt"
+        try:
+            initial.symlink_to(self.make_file(self.root, "external.ckpt"))
+            selected.symlink_to(self.make_file(self.root, "blob"))
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        self.files = [str(initial), str(selected)]
+        self.list_models()
+        target = self.selection(str(selected))
+        self.assertEqual(self.switch_refiner(str(initial), target)[0], [str(selected)])
+        self.assertEqual([info.filename for info in self.namespace["checkpoints_list"].values()], self.files)
 
     def test_hires_reopens_a_unique_basename_after_the_first_hash_in_both_display_modes(self):
         from tools.tests.test_additional_module_identity import load_main_entry
@@ -360,6 +430,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         ui, opts, shared = load_main_entry()
         ui.sd_models.get_closet_checkpoint_match = match
         ui.sd_models.checkpoint_tiles = self.namespace["checkpoint_tiles"]
+        ui.sd_models.CheckpointSelection = self.namespace["CheckpointSelection"]
         shared.latent_upscale_modes = {}
         shared.latent_upscale_default_mode = "nearest"
         source = ROOT / "modules/processing.py"

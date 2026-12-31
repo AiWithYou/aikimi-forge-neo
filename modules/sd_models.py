@@ -1,4 +1,5 @@
 import gc
+import logging
 import math
 import os.path
 import threading
@@ -386,12 +387,45 @@ def match_checkpoint_to_name(name):
     return name
 
 
-def get_closet_checkpoint_match(search_string, *, from_infotext=False):
-    if not search_string:
-        return None
+class CheckpointSelection:
+    """Pin a deferred Hires or Refiner choice before a refresh can change its aliases."""
 
+    def __init__(self, name):
+        with _checkpoint_lock:
+            self.info = _match_checkpoint(name, checkpoint_aliases, checkpoints_list)
+            if self.info is None:
+                raise ValueError(f'Could not find checkpoint with name "{name}"')
+            self.path_key = self.info._path_key
+            self.sha256 = self.info.sha256
+
+    def matches(self, info):
+        return info._path_key == self.path_key and (not self.sha256 or info.sha256 == self.sha256)
+
+    def current(self):
+        with _checkpoint_lock:
+            current = checkpoint_aliases.get(self.path_key)
+            if current is not None and self.matches(current):
+                return current
+            if self.sha256:
+                basename = os.path.basename(self.path_key)
+                moved = [
+                    info for info in checkpoints_list.values()
+                    if info.sha256 == self.sha256 and os.path.basename(info._path_key) == basename
+                ]
+                if len(moved) == 1:
+                    return moved[0]
+        raise ValueError(f"The selected checkpoint changed or is no longer available: {self.info.name}")
+
+
+def get_closet_checkpoint_match(search_string, *, from_infotext=False):
     with _checkpoint_lock:
         aliases, listed = checkpoint_aliases, checkpoints_list
+    return _match_checkpoint(search_string, aliases, listed, from_infotext)
+
+
+def _match_checkpoint(search_string, aliases, listed, from_infotext=False):
+    if not search_string:
+        return None
     if from_infotext:
         # A pasted name has no directory context. A new file at the root must
         # not take precedence over the earlier file in a subdirectory.
@@ -624,32 +658,43 @@ def loading_file_identity(parameters):
 
 
 @torch.inference_mode()
-def forge_model_reload():
+def forge_model_reload(*, selection=None, additional_modules=None):
     model_data.forge_loading = True
     try:
         try:
-            checkpoint_info = select_checkpoint()
+            checkpoint_info = selection.current() if selection else select_checkpoint()
             if checkpoint_info is None:
                 raise ValueError("Failed to find available model...")
-            if not {"additional_modules", "unet_storage_dtype"} <= model_data.forge_loading_parameters.keys():
-                from modules_forge.main_entry import refresh_model_loading_parameters
+            configured = None
+            if selection is not None or additional_modules is not None:
+                from modules_forge.main_entry import model_loading_parameters
 
-                refresh_model_loading_parameters()
-            parameters = model_data.forge_loading_parameters
-            parameters["checkpoint_info"] = checkpoint_info
+                parameters = model_loading_parameters(checkpoint_info, additional_modules)
+            else:
+                if not {"additional_modules", "unet_storage_dtype"} <= model_data.forge_loading_parameters.keys():
+                    from modules_forge.main_entry import refresh_model_loading_parameters
+
+                    refresh_model_loading_parameters()
+                configured = model_data.forge_loading_parameters
+                parameters = dict(configured, checkpoint_info=checkpoint_info)
+                parameters["additional_modules"] = list(parameters["additional_modules"])
             parameters["file_identity"] = loading_file_identity(parameters)
+            if configured is not None:
+                configured.update(parameters)
         except Exception:
-            model_data.forge_loading_parameters = {}
-            model_data.forge_hash = ""
+            if selection is None and additional_modules is None:
+                model_data.forge_loading_parameters = {}
+                model_data.forge_hash = ""
             raise
         current_hash = str(parameters)
+        dynamic_args.online_lora = parameters.get("online_lora", False)
 
         if model_data.forge_hash == current_hash:
             return model_data.sd_model, False
 
         model_data.last_load_seconds = None
         model_data.last_load_error = None
-        return _forge_model_reload(current_hash)
+        return _forge_model_reload(current_hash, parameters, selection)
     except Exception as exc:
         model_data.last_load_error = f"{type(exc).__name__}: {exc}"
         raise
@@ -657,8 +702,8 @@ def forge_model_reload():
         model_data.forge_loading = False
 
 
-def _forge_model_reload(current_hash):
-    print("Loading Model: " + str(model_data.forge_loading_parameters))
+def _forge_model_reload(current_hash, parameters, selection):
+    logging.getLogger("ui_models").info("Loading model %s", os.path.basename(parameters["checkpoint_info"].filename))
 
     timer = Timer()
 
@@ -674,21 +719,20 @@ def _forge_model_reload(current_hash):
 
     timer.record("unload existing model")
 
-    try:
-        checkpoint_info = model_data.forge_loading_parameters["checkpoint_info"]
-        assert checkpoint_info is not None
-    except Exception:
-        raise ValueError("Failed to find available model...") from None
-
+    checkpoint_info = parameters["checkpoint_info"]
     state_dict = checkpoint_info.filename
-    additional_state_dicts = model_data.forge_loading_parameters.get("additional_modules", [])
+    additional_state_dicts = parameters["additional_modules"]
 
-    dynamic_args.forge_unet_storage_dtype = model_data.forge_loading_parameters.get("unet_storage_dtype", None)
+    dynamic_args.forge_unet_storage_dtype = parameters["unet_storage_dtype"]
     dynamic_args.embedding_dir = cmd_opts.embeddings_dir
 
     try:
         from backend.loader import forge_loader
 
+        if selection is not None:
+            # Unloading can yield to a rescan. Never read another file under the old cache key.
+            if selection.current()._path_key != checkpoint_info._path_key or loading_file_identity(parameters) != parameters["file_identity"]:
+                raise ValueError("The selected checkpoint changed during loading.")
         sd_model = forge_loader(state_dict, additional_state_dicts=additional_state_dicts)
     except Exception:
         model_data.sd_model = FakeInitialModel()

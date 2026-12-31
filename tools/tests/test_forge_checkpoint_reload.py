@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ast
+import logging
 import os
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from modules_forge import local_assets
 from tools.tests.test_additional_module_identity import load_main_entry, stub_modules
@@ -45,6 +46,8 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             "_checkpoint_index",
             "_strip_checkpoint_checksum",
             "get_closet_checkpoint_match",
+            "_match_checkpoint",
+            "CheckpointSelection",
             "model_hash",
             "select_checkpoint",
             "loading_file_identity",
@@ -53,6 +56,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         nodes = [node for node in tree.body if getattr(node, "name", None) in names]
         self.namespace = {
             "os": os,
+            "logging": logging,
             "cmd_opts": SimpleNamespace(ckpt_dirs=[]),
             "model_path": str(self.root),
             "hashes": SimpleNamespace(sha256_from_cache=lambda *_args: None),
@@ -64,6 +68,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             "model_data": self.data,
             "torch": SimpleNamespace(inference_mode=lambda: lambda fn: fn),
             "_forge_model_reload": self.fake_load,
+            "dynamic_args": SimpleNamespace(),
         }
         exec(  # noqa: S102 - exercise repository loader entry with a CPU-only model loader
             compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / "modules/sd_models.py"), "exec"),
@@ -82,7 +87,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             setattr(self.sd_models, name, value)
         self.ui.sd_models = self.sd_models
 
-    def fake_load(self, key):
+    def fake_load(self, key, parameters, selection):
         self.calls.append(key)
         self.data.sd_model = SimpleNamespace(load_number=len(self.calls))
         self.data.forge_hash = key
@@ -97,7 +102,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         self.assertEqual(path.stat().st_size, before.st_size)
         self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
 
-    def reload(self):
+    def reload(self, **kwargs):
         modules = ModuleType("modules")
         modules.sd_models = self.sd_models
         with (
@@ -106,7 +111,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             ),
             patch.object(self.ui, "print_json"),
         ):
-            return self.namespace["forge_model_reload"]()
+            return self.namespace["forge_model_reload"](**kwargs)
 
     def configure_encoder(self):
         component = self.root / "encoder.ckpt"
@@ -148,6 +153,55 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             patch.object(self.ui, "print_json"),
         ):
             return scope["refresh_model_list"]()
+
+    def install_loader(self, release):
+        loader = ModuleType("backend.loader")
+        loader.forge_loader = Mock(side_effect=RuntimeError("stop before loading weights"))
+        path = ROOT / "modules/sd_models.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if getattr(node, "name", None) == "_forge_model_reload"]
+        self.namespace.update(
+            Timer=Mock(), dynamic_args=SimpleNamespace(), memory_management=Mock(), FakeInitialModel=Mock(),
+            _release_checkpoint=release,
+        )
+        self.namespace["cmd_opts"].embeddings_dir = ""
+        exec(compile(tree, str(path), "exec"), self.namespace)  # noqa: S102
+        return loader
+
+    def test_changing_ui_parameters_during_unload_cannot_redirect_the_in_progress_load(self):
+        component, dtype = self.configure_encoder()
+        other = self.root / "other.ckpt"
+        other.touch()
+        updated = {"checkpoint_info": self.namespace["CheckpointInfo"](str(other)), "additional_modules": [], "unet_storage_dtype": None}
+        loader = self.install_loader(lambda: setattr(self.data, "forge_loading_parameters", updated))
+        with stub_modules({"backend.loader": loader}), self.assertRaisesRegex(RuntimeError, "stop before loading weights"):
+            self.reload()
+        loader.forge_loader.assert_called_once_with(str(self.source), additional_state_dicts=[str(component)])
+        self.assertIs(self.namespace["dynamic_args"].forge_unet_storage_dtype, dtype)
+        self.assertIs(self.data.forge_loading_parameters, updated)
+
+    def test_temporary_load_does_not_rewrite_the_ui_parameters_or_lose_the_gguf_mode(self):
+        checkpoint = self.root / "alternate.gguf"
+        checkpoint.touch()
+        self.namespace["CheckpointInfo"](str(checkpoint)).register()
+        selection = self.namespace["CheckpointSelection"](str(checkpoint))
+        ui_parameters = self.data.forge_loading_parameters.copy()
+        self.reload(selection=selection, additional_modules=[])
+        self.assertEqual(self.data.forge_loading_parameters, ui_parameters)
+        self.assertEqual(self.opts.sd_model_checkpoint, str(self.source))
+        self.assertTrue(self.namespace["dynamic_args"].online_lora)
+        self.assertIn("alternate.gguf", self.calls[-1])
+        self.reload()
+        self.assertFalse(self.namespace["dynamic_args"].online_lora)
+        self.assertEqual(self.data.forge_hash, str(self.data.forge_loading_parameters))
+
+    def test_temporary_file_replaced_while_unloading_is_rejected_before_loading(self):
+        selection = self.namespace["CheckpointSelection"](str(self.source))
+        loader = self.install_loader(lambda: self.rewrite_outside_legacy_hash(self.source))
+        with stub_modules({"backend.loader": loader}), self.assertRaisesRegex(ValueError, "changed during loading"):
+            self.reload(selection=selection)
+        loader.forge_loader.assert_not_called()
+        self.assertEqual(self.data.forge_hash, "")
 
     def test_unchanged_file_reuses_the_loaded_model(self):
         loaded, first = self.reload()

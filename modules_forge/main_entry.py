@@ -548,6 +548,15 @@ def refresh_models() -> tuple[list[os.PathLike], list[str | tuple[str, str]]]:
     return sorted(ckpt_list), module_dropdown_choices()
 
 
+def model_loading_parameters(checkpoint_info, additional_modules=None):
+    dtype, online_lora = forge_unet_storage_dtype_options.get(shared.opts.forge_unet_storage_dtype, (None, False))
+    modules = shared.opts.forge_additional_modules if additional_modules is None else additional_modules
+    return dict(
+        checkpoint_info=checkpoint_info, additional_modules=list(modules), unet_storage_dtype=dtype,
+        online_lora=online_lora or checkpoint_info.filename.lower().endswith(".gguf"),
+    )
+
+
 def refresh_model_loading_parameters(*, refresh: bool = True):
     if not refresh:
         return
@@ -568,24 +577,22 @@ def refresh_model_loading_parameters(*, refresh: bool = True):
         logger.critical('You do not have any model... Please download models to "models/Stable-diffusion"')
         return
 
-    unet_storage_dtype, lora_fp16 = forge_unet_storage_dtype_options.get(shared.opts.forge_unet_storage_dtype, (None, False))
-
-    model_data.forge_loading_parameters = dict(checkpoint_info=checkpoint_info, additional_modules=shared.opts.forge_additional_modules, unet_storage_dtype=unet_storage_dtype)
-
+    parameters = model_loading_parameters(checkpoint_info)
+    model_data.forge_loading_parameters = parameters
     ckpt: str = checkpoint_info.filename
-    modules: list[str] = [os.path.basename(x) for x in shared.opts.forge_additional_modules]
-    dtype = str(unet_storage_dtype or [torch.float16, torch.bfloat16])
+    modules: list[str] = [os.path.basename(x) for x in parameters["additional_modules"]]
+    dtype = str(parameters["unet_storage_dtype"] or [torch.float16, torch.bfloat16])
 
     logger.info("Model Selected:")
     print_json(data=dict(checkpoint=os.path.basename(ckpt), modules=modules, dtype=dtype))
 
-    if ckpt.endswith(("gguf", "GGUF")) and not lora_fp16:
+    lora_fp16 = parameters["online_lora"]
+    if ckpt.lower().endswith(".gguf") and not forge_unet_storage_dtype_options.get(shared.opts.forge_unet_storage_dtype, (None, False))[1]:
         logger.warning("GGUF requires fp16 LoRA ; overriding option")
-        lora_fp16 = True
 
     dynamic_args.online_lora = lora_fp16
     logger.info(f"Patch LoRAs on-the-fly: {lora_fp16}")
-    if not ckpt.endswith(("gguf", "GGUF")) and lora_fp16:
+    if not ckpt.lower().endswith(".gguf") and lora_fp16:
         logger.warning("on-the-fly WILL be slower ; enable only if you know what you are doing")
 
     processing.need_global_unload = True
@@ -637,8 +644,7 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
     return active_changed or preset_changed
 
 
-def modules_change(module_values: list, preset: str, save=True, refresh=True) -> bool:
-    """Resolve every selector before atomically updating the active and preset module paths."""
+def resolve_loading_modules(module_values: list) -> list:
     from modules_forge.local_assets import local_path, remember
 
     module_values = [value.strip().strip('"') if isinstance(value, str) else value for value in module_values or []]
@@ -648,7 +654,12 @@ def modules_change(module_values: list, preset: str, save=True, refresh=True) ->
     if external:
         remember("forge_module", external)
         _rebuild_module_registry(_ordered_module_roots())
-    modules = resolve_module_values(module_values)
+    return resolve_module_values(module_values)
+
+
+def modules_change(module_values: list, preset: str, save=True, refresh=True) -> bool:
+    """Resolve every selector before atomically updating the active and preset module paths."""
+    modules = resolve_loading_modules(module_values)
     current_modules = getattr(shared.opts, "forge_additional_modules", [])
     active_changed = modules != current_modules
     preset_name = f"forge_additional_modules_{preset}" if preset is not None else None

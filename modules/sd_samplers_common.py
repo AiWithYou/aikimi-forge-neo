@@ -267,6 +267,11 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
         print("\n\n[Error]Refiner does not support Hires. fix\n\n")
         return False
 
+    selection = cfg_denoiser.p.refiner_selection
+    refiner_checkpoint_info = selection.current()
+    if selection.matches(shared.sd_model.sd_checkpoint_info):
+        return False
+
     cfg_denoiser.p.extra_generation_params["Refiner"] = refiner_checkpoint_info.infotext_title()
     cfg_denoiser.p.extra_generation_params["Refiner switch at"] = refiner_switch_at
 
@@ -334,20 +339,13 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
     sampling_cleanup(shared.sd_model.forge_objects.unet)
 
-    original_checkpoint = getattr(shared.opts, "sd_model_checkpoint")
-    checkpoint_changed = main_entry.checkpoint_change(refiner_checkpoint_info.filename, preset=None, save=False, refresh=False)
-    if not checkpoint_changed:
-        return False
-
     del cfg_denoiser.model_wrap
-
     try:
         dynamic_args.loading_refiner = True
-        main_entry.refresh_model_loading_parameters()
-        loaded, _ = sd_models.forge_model_reload()
+        loaded, _ = sd_models.forge_model_reload(selection=selection)
+        cfg_denoiser.p.refiner_checkpoint_info = loaded.sd_checkpoint_info
         cfg_denoiser.p.extra_generation_params["Refiner"] = loaded.sd_checkpoint_info.infotext_title()
     finally:
-        main_entry.checkpoint_change(original_checkpoint, preset=None, save=False, refresh=True)
         dynamic_args.loading_refiner = False
 
     if not cfg_denoiser.p.disable_extra_networks:
