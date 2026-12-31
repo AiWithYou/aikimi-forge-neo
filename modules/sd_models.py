@@ -244,7 +244,9 @@ class CheckpointInfo:
     def tile(self, use_short=False):
         aliases = checkpoint_aliases
         if use_short and aliases.get(self.short_title) is self:
-            return self.short_title
+            # A bare stem can look exactly like a checksum or a retired title.
+            if self.shorthash or _CheckpointList.checksum_base(self.short_title) is None:
+                return self.short_title
         if self.shorthash and aliases.get(self.title) is self:
             return self.title
         return self.name if aliases.get(self.name) is self else self.filename
@@ -445,10 +447,35 @@ class CheckpointSelection:
             info for info in checkpoints_list.values()
             if info.sha256 == self.sha256 and os.path.basename(info._path_key) == basename
         ]
-        return moved[0] if len(moved) == 1 else None
+        if moved:
+            return moved[0] if len(moved) == 1 else None
+        # A scan can finish just before the old entry learns its first digest.
+        if current is not None and current is not self._resolved and not current.sha256:
+            return current
+        return None
 
     def _bind(self, info, expected, observed, name=None):
         version = info.file_version()
+        if name is not None:
+            query = name.rstrip()
+            base = _CheckpointList.checksum_base(query)
+            if base is not None:
+                checksum = (query[len(base) + 2:-1] if base else query).lower()
+                if len(checksum) == 8:
+                    # A stale registry entry cannot vouch for the bytes at this path.
+                    if (
+                        checksum != self._legacy or version[-1] is None
+                        or model_hash(info.filename) != checksum or info.file_version() != version
+                    ):
+                        raise ValueError("The selected checkpoint changed before its hash was known.")
+                elif not expected or not expected.startswith(checksum):
+                    raise ValueError("The selected checkpoint does not match the requested hash.")
+
+        rebind = expected and not observed
+        if rebind and (
+            version[-1] is None or self._version != version or self._resolved.hash_version(expected) != version
+        ):
+            raise ValueError("The selected checkpoint changed during refresh.")
         while True:
             with _checkpoint_lock:
                 # A scan can publish while we inspect the file. Check the original
@@ -458,14 +485,16 @@ class CheckpointSelection:
                     latest is None or latest._path_key != info._path_key
                     or (latest._path_key == self.path_key and latest.hash != self._legacy)
                     or (observed and latest.sha256 != observed)
-                    or (self.sha256 and latest.sha256 != self.sha256)
+                    or (self.sha256 and latest.sha256 != self.sha256 and not (rebind and not latest.sha256))
                     or (self._resolved is not None and self._resolved._path_key == info._path_key and self._version != version)
                 ):
                     raise ValueError("The selected checkpoint changed during refresh.")
                 if not expected and version[-1] is None and (latest is not info or self._resolved not in (None, latest)):
                     raise ValueError("The selected checkpoint changed before its hash was known.")
                 if expected or not latest.sha256:
-                    if not latest.sha256:
+                    if rebind:
+                        self._confirmed = expected
+                    elif not latest.sha256:
                         if latest._selected_version not in (None, version):
                             latest._digest = [None]
                         latest._selected_version = version
@@ -512,15 +541,19 @@ class CheckpointSelection:
     def current(self):
         with _checkpoint_lock:
             current = self._resolved
+            # A first digest can appear in place, without replacing the list.
+            unchanged = current._digest is self._digest and (
+                not self._confirmed or not current.sha256 or current.sha256 == self._confirmed
+            )
             if (
-                (current._path_key == self.path_key or self._revision is checkpoints_list.revision)
-                and checkpoint_aliases.get(current._path_key) is current and current._digest is self._digest
+                unchanged and (current._path_key == self.path_key or self._revision is checkpoints_list.revision)
+                and checkpoint_aliases.get(current._path_key) is current
             ):
                 return current
             current = self._candidate()
             if current is None:
                 raise ValueError(f"The selected checkpoint changed or is no longer available: {self.info.name}")
-            if current is self._resolved and current._digest is self._digest:
+            if current is self._resolved and unchanged:
                 self._revision = checkpoints_list.revision
                 return current
             expected, observed = self.sha256, current.sha256

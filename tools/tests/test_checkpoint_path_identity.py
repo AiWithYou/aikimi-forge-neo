@@ -26,6 +26,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         names = {
             "CheckpointInfo",
             "CheckpointSelection",
+            "model_hash",
             "checkpoint_tiles",
             "_CheckpointList",
             "_checkpoint_index",
@@ -53,7 +54,6 @@ class CheckpointPathIdentityTests(unittest.TestCase):
             "os": os,
             "cmd_opts": self.cmd_opts,
             "model_path": str(self.models),
-            "model_hash": lambda _filename: "fixture-hash",
             "hashes": self.hashes,
             "checkpoint_roots": lambda: [self.models],
             "modelloader": self.loader,
@@ -67,6 +67,8 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         exec(  # noqa: S102 - exercise real checkpoint definitions without importing the GPU application
             compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), self.namespace
         )
+        self.model_hash = self.namespace["model_hash"]
+        self.namespace["model_hash"] = lambda _filename: "fixture-hash"
         self.checkpoint_info = self.namespace["CheckpointInfo"]
         self.list_models = self.namespace["list_models"]
 
@@ -446,6 +448,110 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         with patch.object(initial, "file_version", side_effect=replace):
             with self.assertRaisesRegex(ValueError, "changed"):
                 self.selection("11111111")
+
+    def test_explicit_legacy_hash_must_match_the_actual_file_without_a_rescan(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+
+        def read(filename):
+            self.assertFalse(self.namespace["_checkpoint_lock"].locked())
+            return self.model_hash(filename)
+
+        self.namespace["model_hash"] = Mock(side_effect=read)
+        path.write_bytes(bytes(0x100000) + b"A" * 0x10000)
+        self.list_models()
+        recorded = self.model_hash(path)
+        self.namespace["model_hash"].reset_mock()
+        self.selection(path.name)
+        self.namespace["model_hash"].assert_not_called()
+        labels = (recorded, f"model [{recorded}]", f"{path.name} [{recorded}]")
+        for name in labels:
+            choice = self.selection(name)
+            for _ in range(10):
+                choice.current()
+        self.assertEqual(self.namespace["model_hash"].call_count, len(labels))
+        path.write_bytes(bytes(0x100000) + b"B" * 0x10000)
+        self.assertNotEqual(recorded, self.model_hash(path))
+        for name in (*labels, f"{path.name} [{self.model_hash(path)}]"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.selection(name)
+
+    def test_legacy_hash_is_discarded_when_the_file_changes_while_reading_it(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.namespace["model_hash"] = lambda _: "11111111"
+        self.list_models()
+
+        def change(_):
+            path.write_bytes(b"changed during read")
+            return "11111111"
+
+        self.namespace["model_hash"] = change
+        with self.assertRaises(ValueError):
+            self.selection("11111111")
+
+    def test_deferred_selection_cannot_drop_the_requested_checksum(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        self.hashes.sha256_from_cache = lambda *_: "a" * 64
+        self.list_models()
+        original = self.selection(path).info
+        self.hashes.sha256_from_cache = lambda *_: None
+        Path(path).write_bytes(b"new file")
+        self.list_models()
+        for name in (original.title, original.short_title):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.selection(name)
+        for stem in ("deadbeef", original.title, original.short_title):
+            path = self.make_file(self.models, stem + ".ckpt")
+            self.files = [str(path)]
+            self.list_models()
+            with self.subTest(stem=stem):
+                tile = self.namespace["checkpoint_tiles"](True)[0]
+                self.assertEqual(tile, path.name)
+                self.assertEqual(self.selection(tile).info.filename, str(path))
+                with self.assertRaises(ValueError):
+                    self.selection(stem)
+
+    def test_late_first_digest_survives_rescan_only_for_the_same_verified_file(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        self.list_models()
+        target = self.selection(path)
+        version = target.info.file_version()
+        self.list_models()
+        fresh = self.namespace["get_closet_checkpoint_match"](path)
+        self.hash_cache.get.return_value = {"file_identity": version, "sha256": "a" * 64}
+        target.info.calculate_shorthash()
+        self.assertIsNone(fresh.sha256)
+        self.assertEqual(target.sha256, "a" * 64)
+        self.hash_cache.get.reset_mock()
+        self.assertIs(target.current(), fresh)
+        self.hash_cache.get.assert_called_once()
+        self.assertEqual(target.sha256, "a" * 64)
+        self.hash_cache.get.reset_mock()
+        with patch.object(fresh, "file_version", side_effect=AssertionError):
+            for _ in range(100):
+                self.assertIs(target.current(), fresh)
+        self.hash_cache.get.assert_not_called()
+        other = self.selection(path)
+        self.hashes.sha256 = lambda *_: "b" * 64
+        self.hash_cache.get.return_value = {"file_identity": version, "sha256": "b" * 64}
+        fresh.calculate_shorthash()
+        self.assertIs(other.current(), fresh)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.current()
+
+    def test_missing_digest_after_rescan_requires_the_recorded_version(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        self.hashes.sha256_from_cache = lambda *_: "a" * 64
+        self.list_models()
+        target = self.selection(path)
+        self.hashes.sha256_from_cache = lambda *_: None
+        self.list_models()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.current()
 
     def test_a_moved_checkpoint_must_still_be_unique_after_reading_the_version(self):
         path = self.make_file(self.models)
@@ -908,14 +1014,17 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         literal = str(self.make_file(self.models, "model [aaaaaaaaaa].ckpt"))
         self.files = [literal]
         self.list_models()
-        previous = tiles(True)[0]
-        self.assertEqual(previous, "model [aaaaaaaaaa]")
+        literal_tile = tiles(True)[0]
+        self.assertEqual(literal_tile, "model [aaaaaaaaaa].ckpt")
+        previous = "model [aaaaaaaaaa]"
         base = str(self.make_file(self.models))
         self.files.append(base)
         self.hashes.sha256_from_cache = lambda f, *_: "a" * 64 if f == base else None
         self.list_models()
         for default in ("Use same checkpoint", "None"):
-            self.assertEqual(ui.refresh_checkpoint_selection(previous, [default, *tiles(True)])["value"], default)
+            choices = [default, *tiles(True)]
+            self.assertEqual(ui.refresh_checkpoint_selection(literal_tile, choices)["value"], literal_tile)
+            self.assertEqual(ui.refresh_checkpoint_selection(previous, choices)["value"], default)
             self.assertEqual(ui.checkpoint_from_infotext(previous, default), default)
 
     def test_refresh_keeps_an_exact_registered_name_after_the_first_hash(self):
