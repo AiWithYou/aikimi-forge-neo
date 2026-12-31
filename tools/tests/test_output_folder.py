@@ -9,6 +9,7 @@ import unittest
 from contextlib import closing
 from functools import wraps
 from pathlib import Path
+from queue import SimpleQueue
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -81,7 +82,7 @@ class OutputFolderTests(unittest.TestCase):
         callback("output-root", None, None)
         util.open_folder.assert_not_called()
 
-    def panel_factory(self, directory, bindings):
+    def panel_factory(self, directory, bindings, save_files=None):
         callback, namespace, util = self.callback()
         shared = namespace["shared"]
         shared.opts.gallery_height = 0
@@ -109,12 +110,13 @@ class OutputFolderTests(unittest.TestCase):
         panel_namespace = {
             "modules": SimpleNamespace(scripts=scripts),
             "gr": gr,
+            "json": json,
             "shared": shared,
             "OutputPanel": SimpleNamespace,
             "ToolButton": tool_button,
             "folder_symbol": "folder",
             "open_folder": callback,
-            "save_files": lambda *args: args,
+            "save_files": save_files or (lambda *args: args),
             "call_queue": SimpleNamespace(wrap_gradio_call_no_job=lambda fn: fn),
             "parameters_copypaste": SimpleNamespace(
                 ParamBinding=param_binding,
@@ -196,9 +198,25 @@ class OutputFolderTests(unittest.TestCase):
             Image.new("RGB", (16, 16), color).save(path)
             paths.append(str(path))
 
-        create_panel, _, _ = self.panel_factory(directory, [])
+        saves = SimpleQueue()
+
+        def record_save(info, images, make_zip, index):
+            saves.put((json.loads(info)["infotexts"], len(images), make_zip, index))
+            return gr.skip(), ""
+
+        create_panel, _, _ = self.panel_factory(directory, [], record_save)
         with gr.Blocks(analytics_enabled=False) as app:
-            panel = create_panel("txt2img", directory)
+            with gr.Tabs(elem_id="tabs"):
+                with gr.Tab("txt2img", elem_id="tab_txt2img"):
+                    gr.Gallery(paths, elem_id="other_gallery", preview=True, selected_index=0, interactive=False)
+                    panel = create_panel("txt2img", directory)
+                with gr.Tab("img2img", elem_id="tab_img2img"):
+                    img_panel = create_panel("img2img", directory)
+                    gr.Button("Generate", elem_id="generate_img2img").click(
+                        lambda: (gr.update(value=paths, selected_index=0), '{"infotexts":["one","two"]}'),
+                        outputs=[img_panel.gallery, img_panel.generation_info],
+                        queue=False,
+                    )
             self.assertIsInstance(panel.gallery.select, EventWrapper)
             self.assertIsInstance(panel.generation_info.change, EventWrapper)
             outputs = [panel.gallery, panel.generation_info, panel.infotext]
@@ -236,10 +254,24 @@ class OutputFolderTests(unittest.TestCase):
             )
             page.evaluate("document.querySelectorAll('#txt2img_gallery .thumbnail-item')[1].click()")
             self.assertTrue(page.wait_for(info, "element.textContent === 'second'"))
+            self.assertTrue(page.wait_for("#other_gallery .thumbnail-item.selected", "true"))
             page.evaluate("document.querySelector('#replace').click()")
             self.assertTrue(page.wait_for(info, "element.textContent === 'B'"))
             page.evaluate("document.querySelector('#info_only').click()")
             self.assertTrue(page.wait_for(info, "element.textContent === 'D'"))
+
+            def check_saves(tab, texts, index):
+                for prefix, make_zip in (("save", False), ("save_zip", True)):
+                    with self.subTest(tab=tab, button=prefix):
+                        page.evaluate(f"document.querySelector('#{prefix}_{tab}').click()")
+                        self.assertEqual(saves.get(timeout=10), (texts, len(texts), make_zip, index))
+
+            check_saves("txt2img", ["C", "D"], 1)
+            page.evaluate("get_uiTopTabButton('tab_img2img').click()")
+            self.assertTrue(page.wait_for("#generate_img2img", "element.offsetParent"))
+            page.evaluate("document.querySelector('#generate_img2img').click()")
+            self.assertTrue(page.wait_for("#img2img_gallery", "selected_gallery_index_id(element.id) === 0"))
+            check_saves("img2img", ["one", "two"], 0)
             self.assertEqual(page.exceptions, [])
 
     def gradio_stage(self, app, method, *args):

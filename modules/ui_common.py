@@ -236,7 +236,7 @@ def create_output_panel(tabname, outdir, toprow=None):
 
                     save.click(
                         fn=call_queue.wrap_gradio_call_no_job(save_files),
-                        _js="(x, y, z, w) => [x, y, false, selected_gallery_index()]",
+                        _js=f"(x, y, z, w) => [x, y, false, selected_gallery_index_id({json.dumps(res.gallery.elem_id)})]",
                         inputs=[
                             res.generation_info,
                             res.gallery,
@@ -252,7 +252,7 @@ def create_output_panel(tabname, outdir, toprow=None):
 
                     save_zip.click(
                         fn=call_queue.wrap_gradio_call_no_job(save_files),
-                        _js="(x, y, z, w) => [x, y, true, selected_gallery_index()]",
+                        _js=f"(x, y, z, w) => [x, y, true, selected_gallery_index_id({json.dumps(res.gallery.elem_id)})]",
                         inputs=[
                             res.generation_info,
                             res.gallery,
