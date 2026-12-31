@@ -33,7 +33,7 @@ class RefinerLoraCacheTests(unittest.TestCase):
             __name__=__name__, dataclass=dataclass, field=field, re=re, lru_cache=lru_cache,
             opts=self.opts, shared=self.data, dynamic_args=dynamic_args, args=SimpleNamespace(dynamic_args=dynamic_args),
             sd_models=SimpleNamespace(
-                model_data=self.data, forge_model_reload=lambda: setattr(self.data, "forge_hash", "refiner"),
+                model_data=self.data, forge_model_reload=self.load_refiner,
             ),
             extra_networks=SimpleNamespace(
                 parse_prompts=parse_prompts, ExtraNetworkParams=ExtraNetworkParams, activate=self.activate,
@@ -52,6 +52,11 @@ class RefinerLoraCacheTests(unittest.TestCase):
             "_parse_replacements", "apply_lora_for_refiner", "_activate_refiner_extra_networks", "apply_refiner",
         }, self.scope)
 
+    def load_refiner(self, *, selection):
+        self.assertIs(selection, self.p.refiner_selection)
+        self.data.forge_hash = "refiner"
+        return SimpleNamespace(sd_checkpoint_info=selection.current()), True
+
     def names(self):
         return tuple(lora.items[0] for lora in self.p.extra_network_data.get("lora", []))
 
@@ -62,7 +67,10 @@ class RefinerLoraCacheTests(unittest.TestCase):
         self.data.forge_hash = "base"
         self.scope["ORIGINAL_CHECKPOINT"] = None
         self.p = self.scope["StableDiffusionProcessing"](steps=20, refiner_switch_at=0.5)
-        self.p.refiner_checkpoint_info = SimpleNamespace(filename="refiner", short_title="refiner")
+        target = self.p.refiner_checkpoint_info = SimpleNamespace(filename="refiner", infotext_title=lambda: "refiner")
+        self.p.refiner_selection = SimpleNamespace(
+            current=lambda: target, is_loaded=lambda model: False, verify_file=lambda info: self.assertIs(info, target)
+        )
         self.p.prompts, self.p.negative_prompts = ["positive" + tags], ["negative"]
         self.p.parse_extra_network_prompts()
         self.p.setup_conds()
