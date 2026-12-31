@@ -222,7 +222,7 @@ class CheckpointSelectorUiTests(unittest.TestCase):
             refresh.assert_called_once()
 
     def test_only_checkpoint_input_imports_a_new_file_and_reselection_uses_the_registered_path(self):
-        ui, opts, _ = load_main_entry()
+        ui, opts, _ = load_main_entry(case=self)
         path = str(tensor_file(self.root / "outside/draft.safetensors").resolve())
         registered = dict(ui.sd_models.checkpoints_list)
         ui.sd_models.get_closet_checkpoint_match = registered.get

@@ -212,6 +212,40 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.assertNotIn(digest, self.namespace["checkpoint_aliases"])
         self.hashes.sha256_from_cache.assert_not_called()
 
+    def test_selection_during_first_digest_validation_uses_only_the_verified_file(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        digest = "b" * 64
+        other = file_identity.cache_file_identity(self.make_file(self.models, "other.ckpt"))
+        for mismatch in (None, "before", "during"):
+            with self.subTest(mismatch=mismatch):
+                self.list_models()
+                old = self.namespace["checkpoint_aliases"][path]
+                self.list_models()
+                fresh = self.namespace["checkpoint_aliases"][path]
+                stamp = fresh.file_version()
+                picks = []
+                if mismatch == "before":
+                    with patch.object(fresh, "file_version", return_value=other):
+                        self.selection(path)
+
+                def select(*_args, fresh=fresh, mismatch=mismatch, stamp=stamp, picks=picks):
+                    with patch.object(fresh, "file_version", return_value=other if mismatch == "during" else stamp):
+                        picks.append(self.selection(path))
+                    return digest
+
+                self.hash_cache.get.return_value = {"sha256": digest, "file_identity": stamp}
+                with (
+                    patch.object(self.hashes, "sha256", return_value=digest),
+                    patch.object(self.hashes, "sha256_from_cache", side_effect=select),
+                ):
+                    self.assertEqual(old.calculate_shorthash(), digest[:10])
+                self.assertEqual(len(picks), 1)
+                expected = None if mismatch else digest
+                self.assertEqual(fresh.sha256, expected)
+                self.assertEqual(picks[0].sha256, expected)
+                self.assertIs(self.namespace["checkpoint_aliases"].get(digest), None if mismatch else fresh)
+
     def test_late_digest_must_still_match_the_current_file_and_registration(self):
         match = self.namespace["get_closet_checkpoint_match"]
         path = self.make_file(self.models)

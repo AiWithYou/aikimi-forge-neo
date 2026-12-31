@@ -244,7 +244,7 @@ class CheckpointInfo:
                 or request != self._hash_request or current._hash_request
             ):
                 return self.shorthash
-            pending = current._hash_request, current._hash_applied, current._selected_version
+            selected_version = current._selected_version
 
         # A scan finished before the first digest reached the cache. Update only
         # its still-unhashed entry, never put the old instance back in the list.
@@ -265,7 +265,7 @@ class CheckpointInfo:
             if (
                 checkpoint_aliases.get(self._path_key) is current and current.sha256 is None
                 and request == self._hash_applied == self._hash_request
-                and pending == (current._hash_request, current._hash_applied, current._selected_version)
+                and current._hash_request == 0 and selected_version in (None, stamp)
                 and current._selected_version in (None, stamp)
             ):
                 old_ids = current.ids
