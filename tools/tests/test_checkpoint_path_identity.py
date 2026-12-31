@@ -8,7 +8,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, contextmanager
+from contextlib import ExitStack, chdir, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -169,6 +169,48 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.checkpoint_info(str(self.make_file(self.models, "detail.gguf"))).register()
         self.assertEqual(old.infotext_title(), f"detail.ckpt [{digest[:10]}]")
         self.assertIs(match(old.infotext_title(), from_infotext=True), fresh)
+
+    def test_overlapping_first_digests_update_the_new_registration_only_once(self):
+        match = self.namespace["get_closet_checkpoint_match"]
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        digest = "a" * 64
+        self.list_models()
+        old = match(path)
+        with ExitStack() as first:
+            first.enter_context(self.paused_call(old.calculate_shorthash, self.hashes, "sha256", digest))
+            with self.paused_call(old.calculate_shorthash, self.hashes, "sha256", digest):
+                self.list_models()
+                fresh = match(path)
+                self.hash_cache.get.return_value = {"file_identity": fresh.file_version(), "sha256": digest}
+                self.hashes.sha256_from_cache = Mock(return_value=digest)
+                first.close()
+                self.assertIsNone(fresh.sha256)
+                original_ids = old.ids
+
+        self.assertIs(match(digest), fresh)
+        self.assertEqual(fresh.sha256, digest)
+        self.assertIsNot(old, fresh)
+        self.assertIs(old.ids, original_ids)
+        self.hashes.sha256_from_cache.assert_called_once()
+
+    def test_old_calculation_cannot_undo_explicit_invalidation_on_a_new_registration(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        digest = "a" * 64
+        self.list_models()
+        old = self.namespace["get_closet_checkpoint_match"](path)
+        with self.paused_call(old.calculate_shorthash, self.hashes, "sha256", digest):
+            self.list_models()
+            fresh = self.namespace["get_closet_checkpoint_match"](path)
+            self.hashes.sha256 = Mock(return_value=None)
+            self.assertIsNone(fresh.calculate_shorthash())
+            self.hash_cache.get.return_value = {"file_identity": fresh.file_version(), "sha256": digest}
+            self.hashes.sha256_from_cache = Mock(return_value=digest)
+
+        self.assertIsNone(fresh.sha256)
+        self.assertNotIn(digest, self.namespace["checkpoint_aliases"])
+        self.hashes.sha256_from_cache.assert_not_called()
 
     def test_late_digest_must_still_match_the_current_file_and_registration(self):
         match = self.namespace["get_closet_checkpoint_match"]

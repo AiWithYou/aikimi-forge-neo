@@ -230,16 +230,19 @@ class CheckpointInfo:
             if _pending_registrations is not None and (current is self or (current and not current.sha256 and sha256)):
                 # The scan may have read a previous cache entry, even for an identical digest.
                 _pending_registrations.setdefault(self._path_key, None)
-            if sha256 == self.sha256:
-                return self.shorthash
-            old_ids = self.ids
-            self._set_hash(sha256, version=version)
-            if current is self:
-                checkpoints_list, checkpoint_aliases = _checkpoint_index(
-                    checkpoints_list.values(), changed=self, old_ids=old_ids
-                )
-                return self.shorthash
-            if not sha256 or current is None or current.sha256 or current.hash != self.hash:
+            if sha256 != self.sha256:
+                old_ids = self.ids
+                self._set_hash(sha256, version=version)
+                if current is self:
+                    checkpoints_list, checkpoint_aliases = _checkpoint_index(
+                        checkpoints_list.values(), changed=self, old_ids=old_ids
+                    )
+            # The newest of two identical results may be the first one able to
+            # update a rescan. A request on the new entry always takes priority.
+            if (
+                current is self or current is None or not sha256 or current.sha256 or current.hash != self.hash
+                or request != self._hash_request or current._hash_request
+            ):
                 return self.shorthash
             pending = current._hash_request, current._hash_applied, current._selected_version
 
