@@ -348,34 +348,47 @@ class ForgeLoraUITests(unittest.TestCase):
         self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
         self.assertEqual(processing.prompt, "portrait <lora:first:1> <lora:prefix:1>")
 
-    def test_reassigned_name_cannot_overwrite_an_earlier_selection(self):
-        first, second, other = [self.create(f"Lora/{i}.safetensors") for i in range(3)]
+    def test_reassigned_name_stops_before_registering_either_selection(self):
+        first, second = [self.create(f"Lora/{i}.safetensors") for i in range(2)]
         read_header = local_assets.read_header
+        self.networks.available_networks["first"] = SimpleNamespace(filename=first)
 
         def replace(path):
-            if path == Path(first):
-                self.networks.available_networks["first"].filename = second
+            self.networks.available_networks["first"].filename = second
             return read_header(path)
 
-        self.networks.available_networks["first"] = SimpleNamespace(filename=first)
         processing = self.processing()
-        with patch.object(local_assets, "read_header", replace):
+        with (
+            patch.object(local_assets, "read_header", side_effect=replace) as read,
+            self.assertRaisesRegex(ValueError, "登録名.*重複"),
+        ):
             self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
-        fallback = self.network.NetworkOnDisk.call_args.args[0]
-        self.assertRegex(fallback, r"^local_[0-9a-f]{16}$")
-        self.assertEqual(processing.prompt, f"portrait <lora:first:1> <lora:{fallback}:1>")
-        self.assertEqual(self.networks.available_networks["first"].filename, first)
-        self.assertEqual(self.networks.available_networks[fallback].filename, second)
-
-        self.networks.available_networks = {"first": SimpleNamespace(filename=first)}
-        self.networks.available_network_aliases = {fallback: SimpleNamespace(filename=other)}
-        self.network.NetworkOnDisk.reset_mock()
-        processing = self.processing()
-        with patch.object(local_assets, "read_header", replace), self.assertRaises(ValueError):
-            self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
+        read.assert_called_once_with(Path(first))
         self.network.NetworkOnDisk.assert_not_called()
         self.assertEqual(processing, self.processing())
-        self.assertEqual(self.networks.available_network_aliases[fallback].filename, other)
+        self.assertFalse(self.networks.available_network_aliases)
+
+    def test_unregistered_file_keeps_its_generated_name_unless_taken(self):
+        first = self.create("Lora/first.safetensors")
+        other = self.create("Lora/other.safetensors")
+        processing = self.processing()
+        self.picker.apply_selections(processing, [first], [[first, 1]])
+        alias = self.network.NetworkOnDisk.call_args.args[0]
+        self.assertRegex(alias, r"^local_[0-9a-f]{16}$")
+        repeated = self.processing()
+        self.picker.apply_selections(repeated, [first], [[first, 1]])
+        self.assertEqual(processing.prompt, repeated.prompt)
+        self.assertEqual(repeated.prompt, f"portrait <lora:{alias}:1>")
+
+        self.networks.available_networks.clear()
+        self.networks.available_network_aliases[alias] = SimpleNamespace(filename=other)
+        self.network.NetworkOnDisk.reset_mock()
+        processing = self.processing()
+        with self.assertRaisesRegex(ValueError, "登録名.*重複"):
+            self.picker.apply_selections(processing, [first], [[first, 1]])
+        self.network.NetworkOnDisk.assert_not_called()
+        self.assertEqual(processing, self.processing())
+        self.assertEqual(self.networks.available_network_aliases[alias].filename, other)
 
     def test_filename_filter_preserves_platform_path_equality(self):
         alternate = self.create("Lora/\N{KELVIN SIGN}.safetensors")

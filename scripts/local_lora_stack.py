@@ -98,14 +98,12 @@ def apply_selections(processing, names, rows):
         if path in anima_paths:
             raise ValueError(f"Anima欄とLoRA選択欄に同じファイルがあります: {path.name}")
         alias = _registered_alias(networks.available_networks, path, len(settings) > 1)
+        if alias is None:
+            local_name = "local_" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
+            if local_name not in networks.available_networks and local_name not in networks.available_network_aliases:
+                alias = local_name
         if alias is None or alias in used_aliases:
-            alias = "local_" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
-            if (
-                alias in used_aliases
-                or alias in networks.available_networks
-                or alias in networks.available_network_aliases
-            ):
-                raise ValueError(f"LoRAの登録名が重複しています: {path.name}")
+            raise ValueError(f"LoRAの登録名が重複しています。選び直してください: {path.name}")
         used_aliases.add(alias)
         for tag in prompt_tags:
             known = networks.available_networks.get(tag) or networks.available_network_aliases.get(tag)
