@@ -212,6 +212,31 @@ class Krea2ReferenceConditioningCacheTests(unittest.TestCase):
         self.assertEqual(len(self.p.cached_c), 3)
         self.assertEqual(self.function.call_count, 1)
 
+    def test_switching_to_a_model_without_hooks_releases_the_previous_snapshot(self):
+        self.generate()
+        reference = weakref.ref(self.p.cached_c[3][0])
+        del self.model.get_conditioning_cache_state, self.model.restore_conditioning_cache_state
+        result = self.generate(image="image B")
+        self.assertIsNone(reference())
+        self.assertEqual(len(self.p.cached_c), 3)
+        self.assertIs(self.generate(image="image B"), result)
+
+    def test_two_slot_cache_stores_metadata_before_optional_state(self):
+        cache = [None, None]
+        self.dynamic.last_extra_generation_params["Emphasis"] = "Original"
+        first = self.generate(caches=[cache])
+        self.assertEqual(cache[2], {"Emphasis": "Original"})
+        self.assertEqual(cache[3][0].value, "image A")
+        self.dynamic.ref_latents.clear()
+        self.assertIs(self.generate(caches=[cache]), first)
+        self.assertEqual(self.dynamic.ref_latents[0].value, "image A")
+
+        del self.model.get_conditioning_cache_state, self.model.restore_conditioning_cache_state
+        plain = [None, None]
+        result = self.generate(caches=[plain])
+        self.assertEqual(len(plain), 2)
+        self.assertIs(self.generate(caches=[plain]), result)
+
     def test_highres_prompt_dimensions_invalidate_cache_with_unchanged_base_size(self):
         self.opts.sdxl_zero_neg = False
         self.model.text_processing_engine_l = lambda _prompt: torch.zeros(1, 1, 1)
