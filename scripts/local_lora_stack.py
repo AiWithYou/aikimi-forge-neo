@@ -64,7 +64,7 @@ def _unrelated_file(source, target_name):
         return False
     try:
         info = os.lstat(source)
-    except OSError:
+    except (OSError, ValueError):
         return False
     attributes = getattr(info, "st_file_attributes", None if os.name == "nt" else 0)
     return (

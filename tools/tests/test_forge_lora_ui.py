@@ -368,6 +368,17 @@ class ForgeLoraUITests(unittest.TestCase):
         self.picker.apply_selections(processing, [selected], [[selected, 1]])
         self.assertEqual(processing.prompt, "portrait <lora:first:1>")
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows path length limit")
+    def test_overlong_registered_path_does_not_hide_a_later_match(self):
+        selected = self.create("Lora/selected.safetensors")
+        self.networks.available_networks = {
+            "overlong": SimpleNamespace(filename=str(self.standard / ("a" * 32768 + ".safetensors"))),
+            "match": SimpleNamespace(filename=selected),
+        }
+        processing = self.processing()
+        self.picker.apply_selections(processing, [selected], [[selected, 1]])
+        self.assertEqual(processing.prompt, "portrait <lora:match:1>")
+
     def test_filename_filter_requires_reliable_attributes(self):
         source = Path(self.create("Lora/other.safetensors"))
         incomplete = [SimpleNamespace()]
