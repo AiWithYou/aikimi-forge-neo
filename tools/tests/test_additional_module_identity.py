@@ -255,15 +255,13 @@ class CheckpointManagerStartupTests(unittest.TestCase):
     def open_editor(self, editor):
         return editor.button_edit.click.call_args.kwargs["fn"]("model")[5]
 
-    def refresh_editor(self, editor, selected):
-        scan = editor.refresh.click
-        scan.call_args.kwargs["fn"]()
-        click = scan.return_value.success.call_args.kwargs
-        self.assertIs(click["inputs"], editor.select_vae)
-        self.assertIs(click["outputs"], editor.select_vae)
-        update = click["fn"](selected)
-        self.assertNotIn("value", update)
-        return {**update, "value": selected}
+    def refresh_editor(self, editor):
+        click = editor.refresh.click.call_args.kwargs
+        self.assertEqual(click["inputs"], [editor.edit_generation])
+        payload = click["fn"]("current")
+        self.assertEqual(payload["generation"], "current")
+        self.assertNotIn("value", payload)
+        return {"choices": payload["choices"], "value": None}
 
     def dropdown(self, update):
         with warnings.catch_warnings():
@@ -303,48 +301,33 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         with self.assertRaises(self.ui.ModuleResolutionError):
             self.ui.resolve_generation_module_values(view["value"])
 
-    def test_delayed_refresh_cannot_undo_new_selection_or_write_the_previous_card(self):
-        first = self.root / "models/VAE/first.safetensors"
-        second = first.with_name("second.safetensors")
-        first.parent.mkdir(parents=True)
-        first.touch()
-        second.touch()
-        editor = self.build_editor({"vae_te": [str(first)]})
-        opened = self.open_editor(editor)
-        second_id = self.dropdown(opened)[second.name]
-        scan = editor.refresh.click
-        self.assertEqual(scan.call_args.kwargs.get("inputs"), [])
-        scan.call_args.kwargs["fn"]()
-        rebuild = scan.return_value.success.call_args.kwargs
-        self.assertIs(rebuild["preprocess"], False)
-        callback = rebuild["fn"]
-        for action, latest in (("add", [*opened["value"], second_id]), ("switch", [second_id])):
-            with self.subTest(action=action):
-                reply = callback(opened["value"])
-                self.assertEqual(reply.get("value", latest), latest)
-                self.assertIn(second_id, dict(reply["choices"][1:]).values())
-
-    def test_opening_another_card_cancels_the_previous_dropdown_refresh(self):
+    def test_refresh_checks_the_current_opening_in_the_browser_without_a_second_request(self):
         editor = self.build_editor()
-        edit = editor.button_edit.click.call_args.kwargs
-        scan = editor.refresh.click.return_value
-        self.assertEqual(edit.get("cancels"), [scan, scan.success.return_value])
-
-    def test_late_refresh_uses_the_selection_after_the_scan(self):
-        vae = self.root / "models/VAE/old.safetensors"
-        vae.parent.mkdir(parents=True)
-        vae.touch()
-        editor = self.build_editor({"vae_te": [str(vae)]})
-        missing = self.open_editor(editor)["value"]
-        vae.unlink()
+        event = editor.button_edit.click.call_args.kwargs
         scan = editor.refresh.click
-        self.assertEqual(scan.call_args.kwargs.get("inputs"), [])
-        scan.call_args.kwargs["fn"]()
-        options = scan.return_value.success.call_args.kwargs["fn"](missing)
-        self.assertNotIn("value", options)
-        self.assertIn(missing[0], dict(options["choices"][1:]).values())
-        with self.assertRaises(self.ui.gr.Error):
-            editor.save_user_metadata("model", "edited", "", missing, "xl")
+        self.assertIs(event["outputs"][-1], editor.edit_generation)
+        first, second = (event["fn"]("model")[-1] for _ in range(2))
+        self.assertTrue(first)
+        self.assertNotEqual(first, second)
+        self.assertFalse(editor.edit_generation.visible)
+        self.assertFalse(editor.refresh_result.visible)
+        self.assertTrue(editor.edit_generation.do_not_save_to_config)
+        self.assertTrue(editor.refresh_result.do_not_save_to_config)
+        self.assertEqual(scan.call_args.kwargs["outputs"], [editor.refresh_result])
+        self.assertEqual(scan.call_args.kwargs["fn"](first)["generation"], first)
+        apply = scan.return_value.success.call_args.kwargs
+        self.assertIsNone(apply["fn"])
+        self.assertEqual(apply["js"], "checkpointModuleChoices")
+        self.assertEqual(apply["inputs"], [editor.refresh_result, editor.edit_generation, editor.select_vae])
+        self.assertEqual(apply["outputs"], [editor.select_vae])
+
+    def test_checkpoint_save_validates_dynamic_choices_and_radio_without_stale_preprocessing(self):
+        editor = self.build_editor()
+        save = editor.button_save.click.call_args.kwargs
+        self.assertIs(save["preprocess"], False)
+        for selected, arch in (([{}], "xl"), ({"unknown": True}, "xl"), (42, "xl"), ([], "unregistered"), ([], ["xl"])):
+            with self.subTest(selected=selected, arch=arch), self.assertRaises(self.ui.gr.Error):
+                save["fn"]("model", "edited", "", selected, arch)
         editor.write_user_metadata.assert_not_called()
 
     def test_editor_refresh_rescans_only_modules_and_keeps_missing_preset_choices(self):
@@ -364,7 +347,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
             mock.patch.object(self.ui, "_rebuild_module_registry", wraps=self.ui._rebuild_module_registry) as rebuild,
             mock.patch.object(self.ui, "refresh_model_loading_parameters") as update_loading,
         ):
-            result = self.refresh_editor(editor, selected)
+            result = self.refresh_editor(editor)
 
         self.ui.sd_models.list_models.assert_not_called()
         self.ui.shared_items.list_checkpoint_tiles.assert_not_called()
@@ -372,8 +355,9 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         rebuild.assert_called_once()
         options = self.dropdown(result)
         self.assertEqual(list(options)[:3], ["Built in", added.name, external.name])
-        self.assertEqual(result["value"], selected)
-        self.assertIn("missing", next(label for label, value in options.items() if value == selected[0]))
+        self.assertNotIn(selected[0], options.values())
+        with self.assertRaises(self.ui.gr.Error):
+            editor.save_user_metadata("model", "edited", "", selected, "xl")
         self.assertIn(f"{removed.name} (missing; reselect)", repr(self.ui.module_dropdown_choices()))
         self.assertNotIn(str(self.root), repr(result))
 
@@ -389,9 +373,9 @@ class CheckpointManagerStartupTests(unittest.TestCase):
 
         encoder.parent.mkdir()
         encoder.touch()
-        update = self.refresh_editor(editor, selected)
+        update = self.refresh_editor(editor)
         options = self.dropdown(update)
-        self.assertEqual(update["value"], selected)
+        self.assertIn(selected[0], options.values())
         self.assertEqual(len(set(options.values())), 3)
         self.assertNotIn(vae.name, options)
         with self.assertRaises(self.ui.ModuleResolutionError):
@@ -404,9 +388,9 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(vae.resolve())])
 
         encoder.unlink()
-        restored = self.refresh_editor(editor, selected)
+        restored = self.refresh_editor(editor)
         self.assertEqual(self.dropdown(restored), original)
-        self.assertEqual(restored["value"], selected)
+        self.assertEqual(self.dropdown(restored)[vae.name], selected[0])
         self.assertEqual(self.ui.resolve_module_value(vae.name), str(vae.resolve()))
 
     def test_same_name_replacement_cannot_be_saved_after_another_tab_refreshes(self):
@@ -431,11 +415,10 @@ class CheckpointManagerStartupTests(unittest.TestCase):
             self.assertEqual(metadata, before)
 
         reject_stale_selection()
-        refreshed = self.refresh_editor(editor, selected)
+        refreshed = self.refresh_editor(editor)
         options = self.dropdown(refreshed)
-        self.assertEqual(refreshed["value"], selected)
+        self.assertNotIn(selected[0], options.values())
         self.assertNotEqual(options[original.name], selected[0])
-        self.assertIn("missing", next(label for label, value in options.items() if value == selected[0]))
         reject_stale_selection()
         editor.save_user_metadata("model", "edited", "edited", [options[original.name]], "xl")
         self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(replacement.resolve())])
@@ -456,8 +439,8 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertEqual(self.ui.resolve_module_value(old_label), str(second.resolve()))
         editor.save_user_metadata("model", "edited", "notes", selected, "xl")
         self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(first.resolve())])
-        refreshed = self.refresh_editor(editor, selected)
-        self.assertEqual(refreshed["value"], selected)
+        refreshed = self.refresh_editor(editor)
+        self.assertIn(selected[0], self.dropdown(refreshed).values())
         self.assertNotEqual(self.dropdown(refreshed)[old_label], selected[0])
 
     def test_legacy_missing_ambiguous_and_mixed_built_in_require_reselection(self):
@@ -484,7 +467,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertNotIn("description", metadata)
         editor.write_user_metadata.assert_not_called()
         for selected in (["Built in"], []):
-            self.assertEqual(self.refresh_editor(editor, selected)["value"], selected)
+            self.assertIn("Built in", self.dropdown(self.refresh_editor(editor)))
             editor.save_user_metadata("model", "edited", "edited", selected, "xl")
             self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], selected)
             self.assertEqual(self.open_editor(editor)["value"], selected)
@@ -519,6 +502,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         editor.setup_save_handler(button, mock.Mock(), [])
         button.click.return_value.then.assert_called_once()
         button.click.return_value.success.assert_not_called()
+        self.assertIs(button.click.call_args.kwargs.get("preprocess", True), True)
 
     def test_header_reuses_checkpoints_and_restores_selected_model_and_modules(self):
         self.opts.sd_model_checkpoint = "other.safetensors"

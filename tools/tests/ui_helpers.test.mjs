@@ -69,6 +69,31 @@ test('settings comments preserve globals and insert both before and after hints'
     assert.deepEqual(parent.children.filter(child => child.className === 'settings-comment').map(child => child.innerHTML), ['before', 'after']);
 });
 
+test('checkpoint refresh discards a delayed reply after another edit or reopening the same card', () => {
+    const {checkpointModuleChoices} = load('extraNetworks.js', {window: {addEventListener() {}}, onUiUpdate() {}});
+    const pending = {generation: 'A1', choices: [['Built in', 'Built in'], ['Beta', 'beta']]};
+    for (const opened of ['B', 'A2', '']) {
+        const update = checkpointModuleChoices(pending, opened, ['missing', 'beta']);
+        assert.equal(update.__type__, 'update');
+        assert.equal('value' in update, false);
+        assert.equal('choices' in update, false);
+    }
+});
+
+test('checkpoint refresh retains additions made during a scan, including missing IDs', () => {
+    const {checkpointModuleChoices} = load('extraNetworks.js', {window: {addEventListener() {}}, onUiUpdate() {}});
+    const pending = {generation: 'A', choices: [['Built in', 'Built in'], ['Alpha', 'a'], ['Gamma', 'g']]};
+    const selected = ['a', 'z', 'g', 'z'];
+    const update = checkpointModuleChoices(pending, 'A', selected);
+    assert.equal(update.__type__, 'update');
+    assert.equal('value' in update, false);
+    assert.deepEqual(Array.from(update.choices, entry => entry[1]), ['Built in', 'a', 'g', 'z']);
+    assert.match(update.choices[3][0], /missing/);
+    assert.equal(pending.choices.length, 3);
+    assert.equal(checkpointModuleChoices(pending, 'A', null).choices.length, 3);
+    assert.deepEqual(selected, ['a', 'z', 'g', 'z']);
+});
+
 test('metadata hierarchy preserves false-like values and prototype-named keys', () => {
     const context = load('extraNetworks.js', {
         window: {addEventListener() {}}, onUiLoaded() {}, onUiUpdate() {},
