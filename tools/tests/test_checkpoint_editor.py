@@ -1,6 +1,8 @@
 """Exercise the wired checkpoint editor callbacks with temporary models and previews."""
 
 import json
+import os
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,10 +33,11 @@ class CheckpointEditorTests(unittest.TestCase):
         self.show(self.a)
         self.before = self.files()
         main = SimpleNamespace(
-            sd_models=SimpleNamespace(checkpoints_list=self.registry),
+            sd_models=SimpleNamespace(checkpoints_list=self.registry, _checkpoint_lock=threading.Lock()),
             PresetArch=SimpleNamespace(choices=lambda: ["xl"]),
             checkpoint_module_snapshot=lambda _: ({}, [], {}),
         )
+        self.models = main.sd_models
         ns = load_boundaries()
         self.ui = ns["ui_extra_networks"]
         self.ui.allowed_preview_extensions = lambda: {"png"}
@@ -218,6 +221,99 @@ class CheckpointEditorTests(unittest.TestCase):
             self.assertEqual(self.files(), self.before)
             self.assertNotIn("user_metadata", original)
             self.page.lister.update_file_entry.assert_not_called()
+
+    def test_preview_checks_current_directories_before_encoding_and_before_replacement(self):
+        form = self.open(self.a)
+        encode = self.images.save_image_with_geninfo
+        for allowed_calls in (1, 2):
+            with self.subTest(allowed_calls=allowed_calls):
+                self.page.allowed_directories_for_previews = Mock(side_effect=[[str(self.root)]] * allowed_calls + [[]])
+                with patch.object(self.images, "save_image_with_geninfo", wraps=encode) as writer:
+                    with self.assertRaises(gr.Error):
+                        self.submit(self.preview, form, self.a)
+                    self.assertEqual(writer.call_count, allowed_calls - 1)
+                self.assertEqual(self.files(), self.before)
+                self.page.lister.update_file_entry.assert_not_called()
+
+    def test_preview_keeps_dotted_model_names_and_extension_spelling(self):
+        model = self.a.with_name("sample.v2.safetensors")
+        self.register(model)
+        self.show(model)
+        preview = model.with_suffix(".PNG")
+        self.item["local_preview"] = str(preview)
+        form = self.open(model, model.stem)
+        self.editor.save_preview(0, [Image.new("RGB", (3, 3), "red")], model.stem, str(model), form[self.editor.loaded_id])
+        self.assertIn(preview.name, [f.name for f in model.parent.iterdir()])
+        with Image.open(preview) as image:
+            self.assertEqual(image.size, (3, 3))
+        self.assertFalse(model.with_name("sample.PNG").exists())
+
+    def test_form_rejects_a_missing_change_stamp(self):
+        with patch("modules.file_identity.cache_file_identity", return_value=("unknown", None)), self.assertRaises(gr.Error):
+            self.open(self.a)
+
+    def test_in_place_change_with_the_same_size_and_mtime_invalidates_the_form(self):
+        self.a.write_bytes(b"AAAA")
+        stamp = self.a.stat()
+        form = self.open(self.a)
+        self.a.write_bytes(b"BBBB")
+        os.utime(self.a, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(self.a.stat().st_mtime_ns, stamp.st_mtime_ns)
+        self.assert_blocked(form, self.a)
+
+    def test_preview_does_not_replace_the_other_models_alternate_image(self):
+        model = self.a.with_name("same.preview.safetensors")
+        self.register(model)
+        self.show(model)
+        preview = model.with_suffix(".png")
+        Image.new("RGB", (2, 2), "blue").save(preview)
+        form = self.open(model, model.stem)
+        with self.assertRaises(gr.Error):
+            self.editor.save_preview(0, [Image.new("RGB", (3, 3), "red")], model.stem, str(model), form[self.editor.loaded_id])
+        with Image.open(preview) as image:
+            self.assertEqual(image.size, (2, 2))
+        self.editor.save_user_metadata(model.stem, "new", "", [], "xl", str(model), form[self.editor.loaded_id])
+        self.assertEqual(json.loads(model.with_suffix(".json").read_text(encoding="utf-8"))["description"], "new")
+
+    def test_same_path_rebuilt_during_json_flush_cannot_leave_the_editor_stale(self):
+        form = self.open(self.a)
+        with patch("modules.atomic_file.os.fsync", lambda _: self.show(self.a)), self.assertRaises(gr.Error):
+            self.submit(self.save, form, self.a)
+        self.assertEqual(self.files(), self.before)
+        self.page.lister.update_file_entry.assert_not_called()
+
+    def test_registry_published_during_final_file_check_stops_the_write(self):
+        form = self.open(self.a)
+        editor = self.editor
+        read_target = editor._target
+        ready = False
+        encode = self.images.save_image_with_geninfo
+
+        def mark_temporary(*_args):
+            nonlocal ready
+            ready = True
+
+        def finish_image(*args):
+            encode(*args)
+            mark_temporary()
+
+        def swap_registry(*args, **kwargs):
+            result = read_target(*args, **kwargs)
+            if ready:
+                self.models.checkpoints_list = {self.b: self.registry[self.b]}
+            return result
+
+        for event, change in (
+            (self.save, patch("modules.atomic_file.os.fsync", mark_temporary)),
+            (self.preview, patch.object(self.images, "save_image_with_geninfo", finish_image)),
+        ):
+            self.models.checkpoints_list = self.registry
+            ready = False
+            with self.subTest(action=event["fn"].__name__), patch.object(editor, "_target", swap_registry):
+                with change, self.assertRaises(gr.Error):
+                    self.submit(event, form, self.a)
+                self.assertEqual(self.files(), self.before)
+                self.page.lister.update_file_entry.assert_not_called()
 
     def test_image_failure_cannot_truncate_the_previous_preview(self):
         def interrupted(_image, _info, filename, *args, **kwargs):

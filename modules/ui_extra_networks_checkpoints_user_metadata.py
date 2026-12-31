@@ -56,7 +56,9 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         self.select_vae = None
         self.sd_version = 'Unknown'
 
-    def _target(self, name, path, loaded_id=...):
+    def _target(self, name, path, loaded_id=..., *, preview=False):
+        from modules.file_identity import cache_file_identity
+
         # The browser identifies the displayed row. Only the current registered item supplies paths.
         item = self.page.items.get(name) if isinstance(name, str) else None
         filename = item and item.get("filename")
@@ -68,66 +70,90 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             raise gr.Error(stale)
 
         # page.items collapses equal stems, including .ckpt and .safetensors sharing a sidecar.
-        registered = False
+        registered = None
         stem = os.path.normcase(name)
-        for checkpoint in tuple(sd_models.checkpoints_list.values()):
+        stems = {stem}
+        if preview and stem.endswith(".preview"):
+            stems.add(stem.removesuffix(".preview"))
+        for checkpoint in sd_models.checkpoints_list.values():
             other = checkpoint.filename
             if other == filename:
-                registered = True
-            elif os.path.splitext(os.path.normcase(other))[0].rpartition(os.sep)[2] == stem:
+                registered = other
+            elif os.path.splitext(os.path.normcase(other))[0].rpartition(os.sep)[2] in stems:
                 if Path(other).parent.resolve() == model.parent.resolve():
                     raise gr.Error("Multiple checkpoints share the same metadata and preview. Use separate names or folders.")
         if not registered:
             raise gr.Error(stale)
         try:
-            info = model.stat()
+            if not stat.S_ISREG(model.stat().st_mode):
+                raise gr.Error(stale)
+            stamp = cache_file_identity(filename)
         except OSError as exc:
             raise gr.Error(stale) from exc
-        if not stat.S_ISREG(info.st_mode) or self.page.items.get(name) is not item or item.get("filename") != filename:
+        if stamp[-1] is None or self.page.items.get(name) is not item or item.get("filename") != filename:
             raise gr.Error(stale)
-        identity = json.dumps([filename, item.get("local_preview"), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns])
+        identity = json.dumps([filename, item.get("local_preview"), stamp])
         if loaded_id is not ... and identity != loaded_id:
             raise gr.Error(stale)
-        return item, identity
+        return item, identity, registered
 
-    def _check_output(self, name, path, loaded_id, expected, destination):
+    def _check_output(self, name, path, loaded_id, expected, destination, *, preview=False):
         if expected.is_symlink() or expected.resolve() != Path(destination):
             raise gr.Error("The checkpoint output path changed or is a symbolic link.")
-        self._target(name, path, loaded_id)
+        registry = sd_models.checkpoints_list
+        self._target(name, path, loaded_id, preview=preview)
+        return registry
+
+    def _replace(self, name, item, registry, temporary, destination):
+        # File inspection and encoding run outside the checkpoint publication lock.
+        with sd_models._checkpoint_lock:
+            if registry is not sd_models.checkpoints_list or self.page.items.get(name) is not item:
+                raise gr.Error("The checkpoint list changed. Reopen the editor.")
+            os.replace(temporary, destination)
 
     def save_user_metadata(self, name, desc, notes, vae, sd_version, path, loaded_id):
         if not all(isinstance(value, str) for value in (name, desc, notes)) or sd_version not in ("Unknown", *presets.PresetArch.choices()):
             raise gr.Error("Invalid checkpoint metadata.")
-        item, _ = self._target(name, path, loaded_id)
-        filename = item["filename"]
+        item, _, filename = self._target(name, path, loaded_id)
         paths = _selected_paths(vae)
         metadata = item.get("user_metadata")
         if metadata is not None and not isinstance(metadata, dict):
             raise gr.Error("Invalid checkpoint metadata.")
         updated = dict(metadata or {}, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
 
-        def check(destination):
-            self._check_output(name, path, loaded_id, Path(filename).with_suffix(".json"), destination)
+        def replace(temporary, destination):
+            registry = self._check_output(name, path, loaded_id, Path(filename).with_suffix(".json"), destination)
+            self._replace(name, item, registry, temporary, destination)
 
-        self.write_user_metadata(name, updated, filename=filename, before_replace=check)
+        self.write_user_metadata(name, updated, filename=filename, replace=replace)
         if metadata is None:
             item["user_metadata"] = updated
         else:
             metadata.update(updated)
 
     def save_preview(self, index, gallery, name, path, loaded_id):
-        item, _ = self._target(name, path, loaded_id)
+        item, _, filename = self._target(name, path, loaded_id, preview=True)
         preview = item.get("local_preview") or ""
         base, extension = os.path.splitext(preview)
-        if base != os.path.splitext(item["filename"])[0] or extension[1:].lower() not in ui_extra_networks.allowed_preview_extensions():
+        if base != os.path.splitext(filename)[0] or extension[1:].lower() not in ui_extra_networks.allowed_preview_extensions():
             raise gr.Error("Invalid checkpoint preview path.")
+        model = Path(filename)
+        output = model.parent.resolve() / model.with_suffix(extension).name
+
+        def check(destination):
+            if output != Path(destination) or not any(
+                ui_extra_networks.path_is_parent(directory, output) for directory in self.page.allowed_directories_for_previews()
+            ):
+                raise gr.Error("The preview folder changed. Reopen the editor.")
+            return self._check_output(name, path, loaded_id, Path(preview), output, preview=True)
 
         def write_image(image, geninfo, destination):
-            with tempfile.TemporaryDirectory(dir=os.path.dirname(destination)) as folder:
+            check(destination)
+            with tempfile.TemporaryDirectory(dir=output.parent) as folder:
                 temporary = os.path.join(folder, "preview" + extension)
                 images.save_image_with_geninfo(image, geninfo, temporary)
-                self._check_output(name, path, loaded_id, Path(preview), destination)
-                os.replace(temporary, destination)
+                registry = check(destination)
+                self._replace(name, item, registry, temporary, output)
 
         return super().save_preview(index, gallery, name, item=item, write_image=write_image)
 
@@ -135,7 +161,7 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         super().setup_ui(gallery, extra_inputs=[self.edit_path, self.loaded_id], refresh_on_success_only=True)
 
     def put_values_into_components(self, name, path):
-        item, identity = self._target(name, path)
+        item, identity, _ = self._target(name, path)
         user_metadata = dict(item.get("user_metadata") or {})
         values = super().put_values_into_components(name, item=dict(item, user_metadata=user_metadata))
 

@@ -17,7 +17,7 @@ _write_lock = RLock()
 
 
 def atomic_write_text(
-    filename: str | os.PathLike[str], text: str, *, before_replace: Callable[[Path], None] | None = None
+    filename: str | os.PathLike[str], text: str, *, replace: Callable[[Path, Path], None] | None = None
 ) -> None:
     """Replace a file only after its complete UTF-8 contents have been flushed.
 
@@ -44,16 +44,14 @@ def atomic_write_text(
                 os.fsync(file.fileno())
             if mode is not None:
                 os.chmod(temporary, mode)
-            if before_replace is not None:
-                before_replace(target)
-            os.replace(temporary, target)
+            (replace or os.replace)(temporary, target)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
 
 def atomic_write_json(
-    filename: str | os.PathLike[str], value: Any, *, before_replace: Callable[[Path], None] | None = None
+    filename: str | os.PathLike[str], value: Any, *, replace: Callable[[Path, Path], None] | None = None
 ) -> None:
     """Serialize before touching the destination, preserving the existing format."""
-    atomic_write_text(filename, json.dumps(value, indent=4, ensure_ascii=False), before_replace=before_replace)
+    atomic_write_text(filename, json.dumps(value, indent=4, ensure_ascii=False), replace=replace)
