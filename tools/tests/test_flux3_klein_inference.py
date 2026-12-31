@@ -1,13 +1,15 @@
+import hashlib
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from PIL import Image
+from PIL import Image, PngImagePlugin, UnidentifiedImageError
 
+from modules_forge.flux3_klein import conditioning
 from modules_forge.flux3_klein.conditioning import pup_request
 from modules_forge.flux3_klein.inference import (
     Cancelled,
@@ -122,6 +124,63 @@ class InferenceTests(unittest.TestCase):
             with Image.open(result["image_path"]) as image:
                 self.assertEqual(image.size, (64, 80))
                 self.assertEqual(json.loads(image.info["flux3_klein"])["model"], "base")
+
+    def test_reference_pixels_metadata_and_hashes_come_from_one_read_per_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = [root / f"reference-{index}.png" for index in range(2)]
+            originals = []
+            for index, path in enumerate(paths):
+                image = Image.new("RGBA", (64, 80), (12, 34, 56, index * 128))
+                image.putpixel((1, 2), (78, 90, 12, 255))
+                metadata = PngImagePlugin.PngInfo()
+                metadata.add_text("label", path.stem)
+                image.save(path, pnginfo=metadata)
+                originals.append(image)
+            hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
+            original_open = open
+            reads = []
+
+            def track_open(file, *args, **kwargs):
+                stream = original_open(file, *args, **kwargs)
+                if isinstance(file, (str, Path)) and Path(file) in paths:
+                    stream.read = Mock(wraps=stream.read)
+                    reads.append((Path(file), stream.read))
+                return stream
+
+            with (
+                patch("modules_forge.flux3_klein.inference.model_paths", return_value=self.make_paths(root)),
+                patch("builtins.open", track_open),
+                patch("io.open", track_open),
+                patch.object(conditioning, "prepare_images", wraps=conditioning.prepare_images) as prepare,
+            ):
+                result = Runner(root, runtime=FakeRuntime()).run(root / "job", {"images": [str(p) for p in paths]})
+
+            self.assertEqual([path for path, _ in reads], paths)
+            for _, read in reads:
+                read.assert_called_once_with()
+            for path, original, actual in zip(paths, originals, prepare.call_args.args[0], strict=True):
+                self.assertEqual(actual.mode, original.mode)
+                self.assertEqual(actual.size, original.size)
+                self.assertEqual(actual.tobytes(), original.tobytes())
+                self.assertEqual(actual.info, {"label": path.stem})
+            self.assertEqual(result["reference_hashes"], hashes)
+            self.assertEqual(
+                result["references"],
+                [{"index": i, "name": path.name, "sha256": hashes[i]} for i, path in enumerate(paths)],
+            )
+
+    def test_unidentified_reference_error_names_the_original_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "broken.png"
+            path.write_bytes(b"not an image")
+            with (
+                patch("modules_forge.flux3_klein.inference.model_paths", return_value=self.make_paths(root)),
+                self.assertRaises(UnidentifiedImageError) as error,
+            ):
+                Runner(root, runtime=FakeRuntime()).run(root / "job", {"images": [str(path)]})
+            self.assertEqual(str(error.exception), f"cannot identify image file {str(path)!r}")
 
     def test_pup_runs_before_text_and_user_boxes_are_preserved(self):
         with tempfile.TemporaryDirectory() as temp:
