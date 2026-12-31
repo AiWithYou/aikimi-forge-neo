@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os.path
+import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -61,6 +62,8 @@ _module_selector_to_infotext: dict[str, str] = {}
 _module_basename_to_selectors: dict[str, tuple[str, ...]] = {}
 _module_infotext_to_selectors: dict[str, tuple[str, ...]] = {}
 _unresolved_module_choices: dict[str, str] = {}
+_module_registry_lock = threading.Lock()
+_module_scan_lock = threading.Lock()
 _module_registry_initialized = False
 _legacy_module_migration_complete = False
 
@@ -145,7 +148,11 @@ def _duplicate_module_selector(basename: str, root_label: str, identity: str, us
 
 
 def _rebuild_module_registry(module_roots: list[tuple[str, str]], extensions=MODULE_FILE_EXTENSIONS) -> None:
-    global _module_registry_initialized
+    with _module_scan_lock:
+        _scan_module_registry(module_roots, extensions)
+
+
+def _scan_module_registry(module_roots: list[tuple[str, str]], extensions) -> None:
     candidates: list[tuple[str, str, str, str]] = []
     seen_paths = set()
     for root_index, (root_label, root) in enumerate(module_roots):
@@ -169,6 +176,12 @@ def _rebuild_module_registry(module_roots: list[tuple[str, str]], extensions=MOD
             candidates.append(("Local", full_path, normalized, normalized))
             seen_paths.add(normalized)
     candidates.sort(key=lambda candidate: (portable_module_basename(candidate[1]).casefold(), candidate[0].casefold(), candidate[2]))
+    with _module_registry_lock:
+        _index_module_candidates(candidates)
+
+
+def _index_module_candidates(candidates: list[tuple[str, str, str, str]]) -> None:
+    global _module_registry_initialized
     basename_counts = Counter(portable_module_basename(path).casefold() for _, path, _, _ in candidates)
 
     module_list.clear()
@@ -268,13 +281,13 @@ def resolve_generation_module_values(values) -> list[str]:
     return resolve_module_values(values)
 
 
-def _register_unresolved_module_choice(value: object, reason: str) -> str:
+def _register_unresolved_module_choice(value: object, reason: str, choices: dict[str, str]) -> str:
     text = str(value or "")
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
     token = f"{_UNRESOLVED_MODULE_PREFIX}{digest}"
     basename = portable_module_basename(text) or "module"
     label = f"{basename} ({'ambiguous' if reason == 'ambiguous' else 'missing'}; reselect)"
-    _unresolved_module_choices[token] = label
+    choices[token] = label
     return token
 
 
@@ -289,10 +302,40 @@ def module_values_to_ui_selectors(values) -> list[str]:
         try:
             resolved = resolve_module_value(value)
         except ModuleResolutionError as error:
-            selectors.append(_register_unresolved_module_choice(value, error.reason))
+            selectors.append(_register_unresolved_module_choice(value, error.reason, _unresolved_module_choices))
         else:
             selectors.append(_module_path_to_selector[_normalize_module_path(resolved)])
     return selectors
+
+
+def _checkpoint_module_id(normalized: str) -> str:
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+
+
+def checkpoint_module_snapshot(saved_values=()) -> tuple[dict[str, tuple[str, str]], list[str], dict[str, str]]:
+    """Capture the editor's ID-to-(label, path) map, saved IDs and unavailable labels together."""
+    ensure_module_registry()
+    selected = []
+    missing = {}
+    with _module_registry_lock:
+        # Only persisted metadata can contain paths or legacy labels. Live selections are already IDs.
+        for value in saved_values:
+            if value == "Built in":
+                selected.append(value)
+                continue
+            try:
+                path = resolve_module_value(value)
+            except ModuleResolutionError as error:
+                selected.append(_register_unresolved_module_choice(value, error.reason, missing))
+            else:
+                selected.append(_checkpoint_module_id(os.path.normcase(path)))
+        entries = [(key, label, os.fspath(module_list[label])) for key, label in _module_path_to_selector.items()]
+
+    # Names and root order may change on refresh. Hash the existing normalized paths outside the lock.
+    modules = {_checkpoint_module_id(key): (label, path) for key, label, path in entries}
+    if len(modules) != len(entries):
+        raise RuntimeError("Duplicate checkpoint module ID")
+    return modules, selected, missing
 
 
 def module_dropdown_choices() -> list[str | tuple[str, str]]:
@@ -517,9 +560,13 @@ def make_checkpoint_manager_ui():
     ui_forge_unet_dtype.input(dtype_change, inputs=[ui_forge_unet_dtype, ui_forge_preset], queue=False, show_progress=False)
 
 
-def refresh_module_choices() -> list[str | tuple[str, str]]:
+def refresh_module_registry() -> None:
     _rebuild_module_registry(_ordered_module_roots())
     initialize_module_options()
+
+
+def refresh_module_choices() -> list[str | tuple[str, str]]:
+    refresh_module_registry()
     return module_dropdown_choices()
 
 

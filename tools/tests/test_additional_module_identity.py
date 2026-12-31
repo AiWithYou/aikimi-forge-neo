@@ -6,9 +6,11 @@ import os
 import sys
 import unittest
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
@@ -176,30 +178,23 @@ def load_infotext_module_helper(main_entry, opts):
     return namespace["_resolve_additional_module_parameters"]
 
 
-def load_checkpoint_metadata_method(main_entry, name):
-    tree = ast.parse(CHECKPOINT_METADATA.read_text(encoding="utf-8"))
-    editor = next(
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "CheckpointUserMetadataEditor"
-    )
-    method = next(
-        node for node in editor.body if isinstance(node, ast.FunctionDef) and node.name == name
-    )
-    namespace = {
-        "main_entry": main_entry,
-        "gr": main_entry.gr,
-        "presets": main_entry,
-        "ToolButton": mock.Mock(),
-        "refresh_symbol": "Refresh",
+def load_checkpoint_editor(main_entry):
+    def load(path):
+        spec = importlib.util.spec_from_file_location(f"_test_{path.stem}", path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module
+
+    modules = SimpleNamespace(errors=None, images=None, infotext_utils=None, sysinfo=None, ui_extra_networks=None)
+    stubs = {
+        "modules": modules,
+        "modules.ui_components": SimpleNamespace(ToolButton=lambda *_: mock.Mock()),
+        "modules_forge": SimpleNamespace(main_entry=main_entry, presets=main_entry),
     }
-    exec(  # noqa: S102 - execute only the extracted repository method in isolation
-        compile(
-            ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
-            filename=str(CHECKPOINT_METADATA),
-            mode="exec",
-        ),
-        namespace,
-    )
-    return namespace[name]
+    with stub_modules(stubs):
+        modules.ui_extra_networks_user_metadata = load(CHECKPOINT_METADATA.with_name("ui_extra_networks_user_metadata.py"))
+        return load(CHECKPOINT_METADATA).CheckpointUserMetadataEditor
 
 
 class ModuleStubIsolationTests(unittest.TestCase):
@@ -241,38 +236,109 @@ class CheckpointManagerStartupTests(unittest.TestCase):
             self.ui.make_checkpoint_manager_ui()
         self.addCleanup(block.close)
 
-    def test_empty_module_editors_share_one_scan_without_listing_checkpoints(self):
-        self.opts.data["forge_additional_modules_xl"] = ["gone.safetensors"]
-        create_editor = load_checkpoint_metadata_method(self.ui, "create_editor")
+    def build_editor(self, metadata=None, tab="txt2img"):
+        page = SimpleNamespace(
+            name="checkpoints",
+            extra_networks_tabname="checkpoints",
+            items={"model": {"user_metadata": metadata if metadata is not None else {"description": "old"}}},
+        )
+        editor = load_checkpoint_editor(self.ui)(None, tab, page)
+        editor.get_metadata_table = mock.Mock(return_value=[])
+        editor.get_card_html = mock.Mock(return_value="")
+        editor.write_user_metadata = mock.Mock()
+        editor.button_edit = mock.Mock()
+        editor.button_save = mock.Mock()
+        editor.create_default_buttons = mock.Mock()
+        with self.ui.gr.Blocks() as block:
+            editor.create_editor()
+        self.addCleanup(block.close)
+        return editor
+
+    def open_editor(self, editor):
+        return editor.button_edit.click.call_args.kwargs["fn"]("model")[5]
+
+    def refresh_editor(self, editor):
+        click = editor.refresh.click.call_args.kwargs
+        self.assertEqual(click["inputs"], [editor.edit_generation])
+        payload = click["fn"]("current")
+        self.assertEqual(payload["generation"], "current")
+        self.assertNotIn("value", payload)
+        return {"choices": payload["choices"], "value": None}
+
+    def dropdown(self, update):
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message=".*value.*not in the list of choices.*")
+            dropdown = self.ui.gr.Dropdown(choices=update["choices"], value=update["value"], multiselect=True)
+        self.assertEqual(dropdown.preprocess(update["value"]), update["value"])
+        return dict(dropdown.choices)
+
+    def test_editors_build_no_choices_until_open_and_share_the_first_scan(self):
+        vae = self.root / "models/VAE/selected.safetensors"
+        vae.parent.mkdir(parents=True)
+        vae.touch()
         with (
             mock.patch.object(self.ui, "_rebuild_module_registry", wraps=self.ui._rebuild_module_registry) as rebuild,
-            self.ui.gr.Blocks() as block,
+            mock.patch.object(self.ui, "initialize_module_options", wraps=self.ui.initialize_module_options) as initialize,
+            mock.patch.object(self.ui, "module_dropdown_choices", wraps=self.ui.module_dropdown_choices) as choices,
         ):
-            for _ in range(2):
-                editor = mock.MagicMock()
-                create_editor(editor)
-                self.assertEqual(
-                    [label for label, _ in editor.select_vae.choices],
-                    ["Built in", "gone.safetensors (missing; reselect)"],
-                )
-        self.addCleanup(block.close)
+            first = self.build_editor({"vae": vae.name})
+            second = self.build_editor({"vae_te": [str(vae)]}, tab="img2img")
+            for editor in (first, second):
+                self.assertEqual(editor.select_vae.choices, [])
+                self.assertFalse(editor.select_vae.value)
+                self.assertTrue(getattr(editor.select_vae, "do_not_save_to_config", False))
+            rebuild.assert_not_called()
+            initialize.assert_not_called()
+            choices.assert_not_called()
+            view = self.open_editor(first)
+            self.assertEqual(view, self.open_editor(second))
+            self.assertEqual(self.build_editor().select_vae.choices, [])
+            rebuild.assert_called_once()
         self.ui.sd_models.list_models.assert_not_called()
-        rebuild.assert_called_once()
+        options = self.dropdown(view)
+        self.assertEqual(list(options), ["Built in", vae.name])
+        self.assertEqual(view["value"], [options[vae.name]])
+        self.assertNotEqual(options[vae.name], vae.name)
+        self.assertNotIn(str(self.root), repr(view))
+        with self.assertRaises(self.ui.ModuleResolutionError):
+            self.ui.resolve_generation_module_values(view["value"])
 
-    def build_editor_refresh(self):
-        editor = mock.MagicMock()
-        with self.ui.gr.Blocks() as block:
-            load_checkpoint_metadata_method(self.ui, "create_editor")(editor)
-        self.addCleanup(block.close)
-        return editor.refresh.click.call_args.kwargs["fn"]
+    def test_refresh_checks_the_current_opening_in_the_browser_without_a_second_request(self):
+        editor = self.build_editor()
+        event = editor.button_edit.click.call_args.kwargs
+        scan = editor.refresh.click
+        self.assertIs(event["outputs"][-1], editor.edit_generation)
+        first, second = (event["fn"]("model")[-1] for _ in range(2))
+        self.assertTrue(first)
+        self.assertNotEqual(first, second)
+        self.assertFalse(editor.edit_generation.visible)
+        self.assertFalse(editor.refresh_result.visible)
+        self.assertTrue(editor.edit_generation.do_not_save_to_config)
+        self.assertTrue(editor.refresh_result.do_not_save_to_config)
+        self.assertEqual(scan.call_args.kwargs["outputs"], [editor.refresh_result])
+        self.assertEqual(scan.call_args.kwargs["fn"](first)["generation"], first)
+        apply = scan.return_value.success.call_args.kwargs
+        self.assertIsNone(apply["fn"])
+        self.assertEqual(apply["js"], "checkpointModuleChoices")
+        self.assertEqual(apply["inputs"], [editor.refresh_result, editor.edit_generation, editor.select_vae])
+        self.assertEqual(apply["outputs"], [editor.select_vae])
+
+    def test_checkpoint_save_validates_dynamic_choices_and_radio_without_stale_preprocessing(self):
+        editor = self.build_editor()
+        save = editor.button_save.click.call_args.kwargs
+        self.assertIs(save["preprocess"], False)
+        for selected, arch in (([{}], "xl"), ({"unknown": True}, "xl"), (42, "xl"), ([], "unregistered"), ([], ["xl"])):
+            with self.subTest(selected=selected, arch=arch), self.assertRaises(self.ui.gr.Error):
+                save["fn"]("model", "edited", "", selected, arch)
+        editor.write_user_metadata.assert_not_called()
 
     def test_editor_refresh_rescans_only_modules_and_keeps_missing_preset_choices(self):
         removed = self.root / "models/VAE/removed.safetensors"
         removed.parent.mkdir(parents=True)
         removed.touch()
         self.opts.data["forge_additional_modules_xl"] = [str(removed)]
-        refresh = self.build_editor_refresh()
-
+        editor = self.build_editor()
+        selected = [self.dropdown(self.open_editor(editor))[removed.name]]
         removed.unlink()
         added = removed.with_name("added.safetensors")
         added.touch()
@@ -283,40 +349,222 @@ class CheckpointManagerStartupTests(unittest.TestCase):
             mock.patch.object(self.ui, "_rebuild_module_registry", wraps=self.ui._rebuild_module_registry) as rebuild,
             mock.patch.object(self.ui, "refresh_model_loading_parameters") as update_loading,
         ):
-            result = refresh()
+            result = self.refresh_editor(editor)
 
         self.ui.sd_models.list_models.assert_not_called()
         self.ui.shared_items.list_checkpoint_tiles.assert_not_called()
         update_loading.assert_not_called()
         rebuild.assert_called_once()
-        self.assertEqual(
-            result,
-            self.ui.gr.update(
-                choices=["Built in", added.name, external.name, (f"{removed.name} (missing; reselect)", mock.ANY)]
-            ),
-        )
+        options = self.dropdown(result)
+        self.assertEqual(list(options)[:3], ["Built in", added.name, external.name])
+        self.assertNotIn(selected[0], options.values())
+        with self.assertRaises(self.ui.gr.Error):
+            editor.save_user_metadata("model", "edited", "", selected, "xl")
+        self.assertIn(f"{removed.name} (missing; reselect)", repr(self.ui.module_dropdown_choices()))
+        self.assertNotIn(str(self.root), repr(result))
 
-    def test_editor_refresh_disambiguates_new_external_encoder_and_restores_unique_name(self):
+    def test_unsaved_id_survives_new_duplicate_and_return_to_unique_label(self):
         vae = self.root / "models/VAE/shared.safetensors"
         encoder = self.root / "encoders" / vae.name
         vae.parent.mkdir(parents=True)
         vae.touch()
         self.ui.shared.cmd_opts.text_encoder_dirs = [str(encoder.parent)]
-        refresh = self.build_editor_refresh()
+        editor = self.build_editor()
+        original = self.dropdown(self.open_editor(editor))
+        selected = [original[vae.name]]
 
         encoder.parent.mkdir()
         encoder.touch()
-        built_in, first, second = refresh()["choices"]
-        self.assertEqual(built_in, "Built in")
-        self.assertCountEqual(
-            self.ui.resolve_module_values([first, second]), [str(vae.resolve()), str(encoder.resolve())]
-        )
+        update = self.refresh_editor(editor)
+        options = self.dropdown(update)
+        self.assertIn(selected[0], options.values())
+        self.assertEqual(len(set(options.values())), 3)
+        self.assertNotIn(vae.name, options)
         with self.assertRaises(self.ui.ModuleResolutionError):
             self.ui.resolve_module_value(vae.name)
+        with (
+            mock.patch.object(self.ui, "resolve_module_value", side_effect=AssertionError("selector lookup")),
+            mock.patch.object(self.ui, "_canonical_module_path", side_effect=AssertionError("repeated realpath")),
+        ):
+            editor.save_user_metadata("model", "edited", "notes", selected, "xl")
+        self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(vae.resolve())])
 
         encoder.unlink()
-        self.assertEqual(refresh()["choices"], ["Built in", vae.name])
+        restored = self.refresh_editor(editor)
+        self.assertEqual(self.dropdown(restored), original)
+        self.assertEqual(self.dropdown(restored)[vae.name], selected[0])
         self.assertEqual(self.ui.resolve_module_value(vae.name), str(vae.resolve()))
+
+    def test_module_deleted_without_a_refresh_cannot_be_saved(self):
+        old = self.root / "models/VAE/old.safetensors"
+        old.parent.mkdir(parents=True)
+        old.touch()
+        editor = self.build_editor({"vae_te": [str(old)]})
+        selected = self.open_editor(editor)["value"]
+        old.unlink()
+        with self.assertRaises(self.ui.gr.Error):
+            editor.save_user_metadata("model", "edited", "", selected, "xl")
+        editor.write_user_metadata.assert_not_called()
+
+    def test_late_scan_cannot_replace_the_newer_editors_module_registry(self):
+        # The model scan expands temporary-directory aliases such as RUNNER~1 on Windows.
+        vae_root = self.root.resolve() / "models/VAE"
+        first = vae_root / "a/shared.safetensors"
+        second = vae_root / "b/shared.safetensors"
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir(parents=True)
+        first.touch()
+        editor = self.build_editor({"vae_te": [str(first)]})
+        selected = self.open_editor(editor)["value"]
+        scan = self.ui.find_files_with_extensions
+        enumerated, queued, resume = Event(), Event(), Event()
+
+        def pause_first(root, extensions):
+            files = scan(root, extensions)
+            if str(first) in files:
+                enumerated.set()
+                self.assertTrue(resume.wait(10))
+            return files
+
+        def refresh_second():
+            queued.set()
+            self.ui.refresh_module_registry()
+
+        with mock.patch.object(self.ui, "find_files_with_extensions", pause_first), ThreadPoolExecutor(max_workers=2) as pool:
+            previous = pool.submit(self.ui.refresh_module_registry)
+            try:
+                self.assertTrue(enumerated.wait(5))
+                first.unlink()
+                second.touch()
+                later = pool.submit(refresh_second)
+                self.assertTrue(queued.wait(5))
+                # Readers keep the prior list while only the two filesystem scans serialize.
+                self.assertTrue(self.ui._module_scan_lock.locked())
+                self.assertFalse(later.done())
+                self.assertIn(selected[0], self.ui.checkpoint_module_snapshot()[0])
+            finally:
+                resume.set()
+            previous.result(timeout=5)
+            later.result(timeout=5)
+
+        current = self.ui.checkpoint_module_snapshot()[0]
+        self.assertEqual({path for _, path in current.values()}, {str(second)})
+        with self.assertRaises(self.ui.gr.Error):
+            editor.save_user_metadata("model", "edited", "", selected, "xl")
+        editor.write_user_metadata.assert_not_called()
+        editor.save_user_metadata("model", "edited", "", list(current), "xl")
+        self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(second)])
+
+    def test_same_name_replacement_cannot_be_saved_after_another_tab_refreshes(self):
+        original = self.root / "models/VAE/first/shared.safetensors"
+        replacement = self.root / "models/VAE/second" / original.name
+        original.parent.mkdir(parents=True)
+        original.touch()
+        metadata = {"description": "original", "notes": "original", "sd_arch": "Unknown"}
+        before = metadata.copy()
+        editor = self.build_editor(metadata)
+        selected = [self.dropdown(self.open_editor(editor))[original.name]]
+        original.unlink()
+        replacement.parent.mkdir()
+        replacement.touch()
+        self.ui.refresh_module_choices()
+        self.assertEqual(self.ui.resolve_module_value(original.name), str(replacement.resolve()))
+
+        def reject_stale_selection():
+            with self.assertRaises(self.ui.gr.Error):
+                editor.save_user_metadata("model", "edited", "edited", selected, "xl")
+            editor.write_user_metadata.assert_not_called()
+            self.assertEqual(metadata, before)
+
+        reject_stale_selection()
+        refreshed = self.refresh_editor(editor)
+        options = self.dropdown(refreshed)
+        self.assertNotIn(selected[0], options.values())
+        self.assertNotEqual(options[original.name], selected[0])
+        reject_stale_selection()
+        editor.save_user_metadata("model", "edited", "edited", [options[original.name]], "xl")
+        self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(replacement.resolve())])
+
+    def test_external_root_order_can_swap_labels_but_not_the_saved_path(self):
+        first = self.root / "first/same.safetensors"
+        second = self.root / "second/same.safetensors"
+        for file in (first, second):
+            file.parent.mkdir()
+            file.touch()
+        self.ui.shared.cmd_opts.vae_dirs = [str(first.parent), str(second.parent)]
+        editor = self.build_editor({"vae_te": str(first)})
+        opened = self.open_editor(editor)
+        selected = opened["value"]
+        old_label = next(label for label, key in opened["choices"][1:] if key == selected[0])
+        self.ui.shared.cmd_opts.vae_dirs.reverse()
+        self.ui.refresh_module_choices()
+        self.assertEqual(self.ui.resolve_module_value(old_label), str(second.resolve()))
+        editor.save_user_metadata("model", "edited", "notes", selected, "xl")
+        self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(first.resolve())])
+        refreshed = self.refresh_editor(editor)
+        self.assertIn(selected[0], self.dropdown(refreshed).values())
+        self.assertNotEqual(self.dropdown(refreshed)[old_label], selected[0])
+
+    def test_legacy_missing_ambiguous_and_mixed_built_in_require_reselection(self):
+        vae = self.root / "models/VAE/shared.safetensors"
+        encoder = self.root / "models/text_encoder" / vae.name
+        for file in (vae, encoder):
+            file.parent.mkdir(parents=True)
+            file.touch()
+        metadata = {"vae_te": [vae.name, str(vae.with_name("removed.safetensors"))], "notes": "original"}
+        editor = self.build_editor(metadata)
+        self.ui.ensure_module_registry()
+        header_choices = self.ui.module_dropdown_choices()
+        view = self.open_editor(editor)
+        options = self.dropdown(view)
+        self.assertEqual(self.ui.module_dropdown_choices(), header_choices)
+        self.assertIn("ambiguous", repr(view))
+        self.assertIn("missing", repr(view))
+        self.assertNotIn(str(self.root), repr(view))
+        valid = next(value for label, value in options.items() if "[VAE:" in label)
+        for selected in (view["value"], ["Built in", valid], ["Built in", "Built in"], [str(vae)], [vae.name]):
+            with self.subTest(selected=selected), self.assertRaises(self.ui.gr.Error):
+                editor.save_user_metadata("model", "edited", "edited", selected, "xl")
+        self.assertEqual(metadata["notes"], "original")
+        self.assertNotIn("description", metadata)
+        editor.write_user_metadata.assert_not_called()
+        for selected in (["Built in"], []):
+            self.assertIn("Built in", self.dropdown(self.refresh_editor(editor)))
+            editor.save_user_metadata("model", "edited", "edited", selected, "xl")
+            self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], selected)
+            self.assertEqual(self.open_editor(editor)["value"], selected)
+
+    def test_existing_paths_round_trip_and_only_checkpoint_success_closes_popup(self):
+        vae = self.root / "models/VAE/shared.safetensors"
+        encoder = self.root / "models/text_encoder" / vae.name
+        for file in (vae, encoder):
+            file.parent.mkdir(parents=True)
+            file.touch()
+        metadata = {"vae_te": [str(vae), str(encoder)], "extra": "retained"}
+        editor = self.build_editor(metadata)
+        selected = self.open_editor(editor)["value"]
+        self.assertEqual(len(set(selected)), 2)
+        save = editor.button_save.click
+        save.return_value.success.assert_called_once()
+        save.return_value.then.assert_not_called()
+        save.call_args.kwargs["fn"]("model", "edited", "notes", selected + selected, "xl")
+        expected = sorted([str(vae.resolve()), str(encoder.resolve())], key=os.path.normcase)
+        self.assertEqual(
+            metadata,
+            {"vae_te": expected, "description": "edited", "notes": "notes", "sd_arch": "xl", "extra": "retained"},
+        )
+        editor.write_user_metadata.assert_called_once_with("model", metadata)
+        before = metadata.copy()
+        editor.write_user_metadata.side_effect = OSError("cannot write metadata")
+        with self.assertRaises(OSError):
+            editor.save_user_metadata("model", "lost", "lost", [], "Unknown")
+        self.assertEqual(metadata, before)
+
+        button = mock.Mock()
+        editor.setup_save_handler(button, mock.Mock(), [])
+        button.click.return_value.then.assert_called_once()
+        button.click.return_value.success.assert_not_called()
+        self.assertIs(button.click.call_args.kwargs.get("preprocess", True), True)
 
     def test_header_reuses_checkpoints_and_restores_selected_model_and_modules(self):
         self.opts.sd_model_checkpoint = "other.safetensors"
@@ -1007,43 +1255,6 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
             source.count("main_entry.module_infotext_reference(m)"),
             2,
         )
-
-    def test_downstream_selectors_preserve_module_kind_and_metadata_paths(self):
-        metadata_source = CHECKPOINT_METADATA.read_text(encoding="utf-8")
-
-        self.assertIn("main_entry.resolve_module_values(vae)", metadata_source)
-        self.assertIn("main_entry.module_values_to_ui_selectors(vae)", metadata_source)
-        self.assertIn("main_entry.module_dropdown_choices()", metadata_source)
-
-    def test_checkpoint_metadata_saves_the_exact_selected_module_path(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            vae = root / "vae"
-            encoder = root / "encoder"
-            vae.mkdir()
-            encoder.mkdir()
-            vae_module = vae / "shared.safetensors"
-            vae_module.touch()
-            (encoder / "shared.safetensors").touch()
-            self.build_registry(vae, encoder)
-            selector = self.main_entry.module_values_to_ui_selectors([str(vae_module)])[0]
-            metadata = {}
-
-            class Editor:
-                def get_user_metadata(self, _name):
-                    return metadata
-
-                def write_user_metadata(self, _name, _metadata):
-                    self.written = _metadata
-
-            editor = Editor()
-            save_metadata = load_checkpoint_metadata_method(self.main_entry, "save_user_metadata")
-            save_metadata(editor, "checkpoint", "", "", [selector], "Unknown")
-
-            self.assertEqual(
-                editor.written["vae_te"],
-                [str(vae_module.resolve())],
-            )
 
 
 if __name__ == "__main__":
