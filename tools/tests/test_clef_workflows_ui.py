@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import io
 import json
 import os
 from collections import OrderedDict
@@ -16,6 +17,7 @@ from gradio.state_holder import SessionState
 from modules_forge import local_assets
 from modules_forge.clef import ui
 from modules_forge.clef import workspace_ui as workspace
+from modules_forge.clef.collection import scan_files
 from modules_forge.clef.core import ClefError, atomic_json
 from modules_forge.clef.ui import build_conditions, gallery_token, selected_token, table_view
 
@@ -117,6 +119,99 @@ def test_selected_item_cannot_survive_outside_the_visible_results():
     assert visible_selection(data, ["run-1", "0"], ["1"])["id"] == "1"
     assert visible_selection(data, ["run-1", "0"], []) is None
     assert visible_selection(data, ["old", "1"], ["0", "1"])["id"] == "0"
+
+
+def _save_metadata_image(path, seed=42):
+    from PIL import Image, PngImagePlugin
+
+    info = PngImagePlugin.PngInfo()
+    info.add_text("workflow", json.dumps({"nodes": [{"id": 12}]}))
+    info.add_text("prompt", json.dumps({"12": {"inputs": {"seed": seed, "steps": 20}}}))
+    Image.new("RGB", (640, 320), "blue").save(path, pnginfo=info)
+
+
+@pytest.fixture
+def metadata_tab(tmp_path):
+    path = tmp_path / "settings.png"
+    _save_metadata_image(path)
+    with gr.Blocks() as app:
+        workspace.metadata_tab(gr.State({}), tmp_path / "outputs")
+    callbacks = {fn.fn.__name__: fn.fn for fn in app.fns.values() if fn.fn}
+    event = gr.SelectData(None, {"index": [0, 0], "value": "1", "row_value": ["1"]})
+    return path, scan_files([path]), callbacks["inspect"], callbacks["choose"], event
+
+
+@pytest.mark.parametrize("action", ["inspect", "choose", "fallback", "saved"])
+def test_metadata_reads_the_source_once_per_action(metadata_tab, tmp_path, action):
+    path, source, inspect, choose, event = metadata_tab
+    items, directory, rows, _ = inspect(source)
+    assert rows[0][2:5] == ["workflow + prompt", "42", "20"]
+    opened = []
+    original_open = io.open
+
+    def track_open(file, mode="r", *args, **kwargs):
+        if mode == "rb" and Path(file) == path:
+            opened.append(Path(file))
+        return original_open(file, mode, *args, **kwargs)
+
+    with patch("io.open", track_open), patch("builtins.open", track_open):
+        if action == "inspect":
+            assert inspect(source)[0] == items
+        elif action == "saved":
+            args = (str(path), str(tmp_path / "saved"), "0", items[0]["sha256"])
+            text, files = workspace.saved_metadata(*args)
+            assert workspace.saved_metadata(*args) == (text, files)
+            assert text == "seed: 42\nsteps: 20"
+            assert set(files) == {"workflow", "prompt"}
+        else:
+            chosen = source["items"] if action == "fallback" else items
+            image, text, workflow, prompt = choose(chosen, directory, event)
+            assert image["value"].size == (300, 150)
+            assert text == "seed: 42\nsteps: 20"
+            assert workflow["interactive"] and prompt["interactive"]
+    assert opened == [path]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_metadata_reselection_reuses_extracted_settings_and_json(metadata_tab, fallback):
+    _, source, inspect, choose, event = metadata_tab
+    items, directory, _, _ = inspect(source)
+    chosen = source["items"] if fallback else items
+    with (
+        patch.object(workspace, "generation_metadata", wraps=workspace.generation_metadata) as extract,
+        patch.object(workspace, "atomic_json", wraps=atomic_json) as write,
+    ):
+        first = choose(chosen, directory, event)
+        again = choose(chosen, directory, event)
+    if not fallback:
+        extract.assert_not_called()
+    assert first[1:] == again[1:]
+    assert write.call_count == 2
+    for kind, download in zip(("workflow", "prompt"), first[2:], strict=True):
+        assert json.loads(Path(download["value"]).read_bytes()) == items[0]["metadata"][kind]
+
+
+@pytest.mark.parametrize("problem", ["same_size", "oversized"])
+def test_metadata_rechecks_source_even_after_selection(metadata_tab, problem):
+    path, source, inspect, choose, event = metadata_tab
+    items, directory, _, _ = inspect(source)
+    choose(items, directory, event)
+    if problem == "same_size":
+        before = path.stat()
+        _save_metadata_image(path, seed=43)
+        assert path.stat().st_size == before.st_size
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        error = "画像が変更"
+    else:
+        with path.open("ab") as stream:
+            stream.truncate(32 * 1024**2 + 1)
+        error = "32MiB"
+    with pytest.raises(gr.Error, match=error):
+        choose(items, directory, event)
+    with pytest.raises(gr.Error, match=error):
+        inspect(source)
+    with pytest.raises(ClefError, match=error):
+        workspace.saved_metadata(str(path), directory, "0", items[0]["sha256"])
 
 
 def test_app_has_working_use_case_tabs_and_all_session_values_are_excluded(tmp_path, monkeypatch):
