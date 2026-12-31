@@ -48,11 +48,27 @@ def _reset_rows(_params):
     return gr.update(value=[], visible="hidden")
 
 
+def _registered_alias(available_networks, path, resolved_paths):
+    for name, entry in available_networks.items():
+        filename = os.fspath(entry.filename)
+        resolved = resolved_paths.get(filename) if resolved_paths is not None else None
+        if resolved is None:
+            source = Path(filename)
+            resolved = source.resolve()
+            # Links may be retargeted between selections. Only reuse direct absolute paths.
+            if resolved_paths is not None and source == resolved:
+                resolved_paths[filename] = resolved
+        if resolved == path:
+            return name
+    return None
+
+
 def apply_selections(processing, names, rows):
     import network
     import networks
 
-    settings = local_assets.lora_settings(names, rows)
+    settings = [item for item in local_assets.lora_settings(names, rows) if item["strength"] != 0]
+    resolved_paths = {} if len(settings) > 1 else None
     prompts = processing.prompt if isinstance(processing.prompt, list) else [processing.prompt]
     prompts = [*prompts, *processing.all_prompts]
     prompt_tags = re.findall(r"<lora:\s*([^:>]+?)\s*:", "\n".join(prompts))
@@ -60,18 +76,13 @@ def apply_selections(processing, names, rows):
     active = []
     seen = set()
     for item in settings:
-        if item["strength"] == 0:
-            continue
         path = local_assets.local_path(item["name"], suffixes=(".safetensors",))
         if path in seen:
             raise ValueError("同じ実ファイルのLoRAを二重に選択できません。")
         seen.add(path)
         if path in anima_paths:
             raise ValueError(f"Anima欄とLoRA選択欄に同じファイルがあります: {path.name}")
-        alias = next(
-            (name for name, entry in networks.available_networks.items() if Path(entry.filename).resolve() == path),
-            None,
-        )
+        alias = _registered_alias(networks.available_networks, path, resolved_paths)
         if alias is None:
             alias = "local_" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
         for tag in prompt_tags:

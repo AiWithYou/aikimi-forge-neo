@@ -219,6 +219,81 @@ class ForgeLoraUITests(unittest.TestCase):
         self.assertTrue(all(prompt.count("<lora:") == 2 for prompt in processing.all_prompts))
         self.assertEqual({entry.filename for entry in self.networks.available_networks.values()}, {first, second})
 
+    def test_alias_lookup_resolves_only_reached_filenames_once_per_generation(self):
+        prefix = self.create("Lora/prefix.safetensors")
+        first = self.create("Lora/first.safetensors")
+        second = self.create("Lora/second.safetensors")
+        tail = self.create("Lora/tail.safetensors")
+        self.networks.available_networks = {
+            "prefix": SimpleNamespace(filename=prefix),
+            "alternate": SimpleNamespace(filename=prefix),
+            "first": SimpleNamespace(filename=first),
+            "second": SimpleNamespace(filename=second),
+            "tail": SimpleNamespace(filename=tail),
+        }
+        with patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+            for _ in range(2):
+                processing = self.processing()
+                self.picker.apply_selections(processing, [first, second], [[first, 1], [second, -0.5]])
+                self.assertEqual(processing.prompt, "portrait <lora:first:1> <lora:second:-0.5>")
+        resolved = [call.args[0] for call in resolve.call_args_list]
+        self.assertEqual(resolved.count(Path(prefix)), 2)
+        self.assertNotIn(Path(tail), resolved)
+
+    def test_alias_lookup_uses_current_registry_order_names_and_filenames(self):
+        first, second, third = [self.create(f"Lora/{i}.safetensors") for i in range(3)]
+        registry = self.networks.available_networks
+        registry["old"] = SimpleNamespace(filename=second)
+        registry["first"] = SimpleNamespace(filename=first)
+        read_header = local_assets.read_header
+
+        def refresh(path):
+            if path == Path(first):
+                registry["old"].filename = third
+                registry["new"] = SimpleNamespace(filename=second)
+                registry["alternate"] = SimpleNamespace(filename=second)
+            elif path == Path(second):
+                self.networks.available_networks = {"replacement": registry["old"]}
+            return read_header(path)
+
+        processing = self.processing()
+        names = [first, second, third]
+        with patch.object(local_assets, "read_header", refresh):
+            self.picker.apply_selections(processing, names, [[name, 1] for name in names])
+        self.assertEqual(processing.prompt, "portrait <lora:first:1> <lora:new:1> <lora:replacement:1>")
+
+    def test_alias_lookup_follows_retargeted_link_between_selections(self):
+        first = self.create("Lora/first.safetensors")
+        second = self.create("Lora/second.safetensors")
+        link = self.standard / "link.safetensors"
+        self.networks.available_networks = {
+            "link": SimpleNamespace(filename=str(link)),
+            "first": SimpleNamespace(filename=first),
+            "fallback": SimpleNamespace(filename=second),
+        }
+        targets = iter([Path(self.create("Lora/other.safetensors")), Path(second)])
+        resolve = Path.resolve
+
+        def retarget(path):
+            return next(targets) if path == link else resolve(path)
+
+        processing = self.processing()
+        with patch.object(Path, "resolve", retarget):
+            self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
+        self.assertEqual(processing.prompt, "portrait <lora:first:1> <lora:link:1>")
+
+    def test_late_duplicate_or_invalid_header_leaves_stack_unapplied(self):
+        first = self.create("Lora/first.safetensors")
+        invalid = self.create("Lora/invalid.safetensors")
+        Path(invalid).write_bytes(bytes(8))
+        for second, error in ((f'"{first}"', "同じ実ファイル"), (invalid, "ヘッダーが不正")):
+            with self.subTest(error=error):
+                processing = self.processing()
+                with self.assertRaisesRegex(ValueError, error):
+                    self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
+                self.network.NetworkOnDisk.assert_not_called()
+                self.assertEqual(processing, self.processing())
+
     def test_zero_skips_missing_weights_and_old_job_does_not_overwrite_latest_selection(self):
         current = self.create("Lora/current.safetensors")
         self.save((current, 0.7))
