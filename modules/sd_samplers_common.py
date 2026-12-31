@@ -224,7 +224,7 @@ def apply_lora_for_refiner(loras: list[extra_networks.ExtraNetworkParams]) -> li
 
     result = []
     for lora in loras:
-        items: list[str, float] = lora.items
+        items = list(lora.items)
         assert isinstance(items[0], str)
 
         if any(key in items[0] for key in _remove):
@@ -239,6 +239,15 @@ def apply_lora_for_refiner(loras: list[extra_networks.ExtraNetworkParams]) -> li
         result.append(extra_networks.ExtraNetworkParams([name, weight]))
 
     return result
+
+
+def _activate_refiner_extra_networks(p):
+    # The base conditioning cache still references the original network data.
+    data = p.extra_network_data.copy()
+    loras = data.pop("lora", None)
+    data["lora"] = apply_lora_for_refiner(loras)
+    p.extra_network_data = data
+    extra_networks.activate(p, data)
 
 
 ORIGINAL_CHECKPOINT: str = None
@@ -320,9 +329,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
         # 2. parse the LoRA to update ModelPatcher patches
         if not cfg_denoiser.p.disable_extra_networks:
-            loras = cfg_denoiser.p.extra_network_data.pop("lora", None)
-            cfg_denoiser.p.extra_network_data["lora"] = apply_lora_for_refiner(loras)
-            extra_networks.activate(cfg_denoiser.p, cfg_denoiser.p.extra_network_data)
+            _activate_refiner_extra_networks(cfg_denoiser.p)
 
         # 3. reload the LoRA
         sampling_prepare(shared.sd_model.forge_objects.unet, x=x)
@@ -350,9 +357,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
         dynamic_args.loading_refiner = False
 
     if not cfg_denoiser.p.disable_extra_networks:
-        loras = cfg_denoiser.p.extra_network_data.pop("lora", None)
-        cfg_denoiser.p.extra_network_data["lora"] = apply_lora_for_refiner(loras)
-        extra_networks.activate(cfg_denoiser.p, cfg_denoiser.p.extra_network_data)
+        _activate_refiner_extra_networks(cfg_denoiser.p)
 
     cfg_denoiser.p.setup_conds()
     cfg_denoiser.update_inner_model()
