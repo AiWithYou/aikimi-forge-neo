@@ -65,12 +65,9 @@ def read_header(path: Path) -> dict:
     return header
 
 
-def file_version(path: Path | int, *, wait: bool = True) -> tuple:
-    if isinstance(path, int):
-        stat, changed = file_stamp(path, wait=wait)
-    else:
-        with Path(path).open("rb") as stream:
-            stat, changed = file_stamp(stream.fileno(), wait=wait)
+def file_version(path: Path) -> tuple:
+    with Path(path).open("rb") as stream:
+        stat, changed = file_stamp(stream.fileno())
     return stat.st_size, stat.st_mtime_ns, changed, stat.st_ino
 
 

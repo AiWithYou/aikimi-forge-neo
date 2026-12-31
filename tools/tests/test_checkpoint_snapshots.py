@@ -96,10 +96,25 @@ class SingleCheckpointChangeTime(unittest.TestCase):
             with self.subTest(field=field), patch.object(local_assets, "file_version", return_value=tuple(changed)) as version:
                 with self.assertRaisesRegex(ValueError, "変更"):
                     studio_checkpoints.verify_snapshot(snapshot)
-                version.side_effect = [tuple(snapshot["versions"][""])] + [tuple(changed)] * 4
+                # Start with an uncertain stamp. The real file handle has a different, now known version.
+                changed[2] = None
+                version.return_value = tuple(changed)
+                self.changed.return_value = 100
                 with self.assertRaisesRegex(ValueError, "変更"):
                     self.snapshot()
         self.read.assert_not_called()
+
+    def test_snapshot_rehashes_without_reliable_change_counter(self):
+        snapshot = self.snapshot()
+        original = self.path.stat()
+        self.path.write_bytes(b"other")
+        os.utime(self.path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(list(local_assets.file_version(self.path)), snapshot["versions"][""])
+        self.read.reset_mock()
+        with self.assertRaisesRegex(ValueError, "変更"):
+            studio_checkpoints.verify_snapshot(snapshot)
+        self.read.assert_called_once()
+        self.assertFalse(local_assets.HASH_CACHE.exists())
 
     def test_recovered_read_remains_cancellable(self):
         self.path.write_bytes(b"a" * (2 * 1024 * 1024))
@@ -328,16 +343,6 @@ class CheckpointSnapshots(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "変更"):
                 studio_checkpoints.verify_snapshot(snapshot)
             self.assertEqual(snapshot["identity"], original)
-
-    def test_snapshot_rehashes_without_reliable_change_counter(self):
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "selected.safetensors"
-            path.write_bytes(b"first")
-            with patch.object(local_assets, "file_version", return_value=(5, 0, None, 1)):
-                snapshot = studio_checkpoints.snapshot_checkpoint(str(path))
-                path.write_bytes(b"other")
-                with self.assertRaisesRegex(ValueError, "変更"):
-                    studio_checkpoints.verify_snapshot(snapshot)
 
     def test_yue_worker_uses_supervisor_entry_and_snapshot(self):
         from dataclasses import asdict

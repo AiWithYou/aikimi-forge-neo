@@ -10,6 +10,7 @@ import struct
 from pathlib import Path
 
 from modules_forge import local_assets
+from modules_forge.file_stamp import file_stamp
 
 
 def h3_variant(checkpoint: str, *, lora_targets=()) -> str:
@@ -243,21 +244,27 @@ def _without_change_time(version) -> list:
     return [size, modified, None, inode]
 
 
+def _stream_version(stream) -> list:
+    stat, changed = file_stamp(stream.fileno(), wait=False)
+    return [stat.st_size, stat.st_mtime_ns, changed, stat.st_ino]
+
+
 def _read_uncached_checkpoint(path: Path, observed: list, *, check_cancel=None) -> tuple[dict, dict]:
     # Only the initial probe may wait. ChangeTime can recover up to the start of the read.
     with path.open("rb") as stream:
-        before = list(local_assets.file_version(stream.fileno(), wait=False))
+        before = _stream_version(stream)
         if observed != before and observed != _without_change_time(before):
             raise ValueError(_CHECKPOINT_CHANGED)
         if check_cancel is not None:
             check_cancel()
         digest = local_assets.read_sha256(stream, check_cancel=check_cancel)
-        if before != list(local_assets.file_version(stream.fileno(), wait=False)):
+        if before != _stream_version(stream):
             raise ValueError(_CHECKPOINT_CHANGED)
     if check_cancel is not None:
         check_cancel()
-    if before != list(local_assets.file_version(path, wait=False)):
-        raise ValueError(_CHECKPOINT_CHANGED)
+    with path.open("rb") as current:
+        if before != _stream_version(current):
+            raise ValueError(_CHECKPOINT_CHANGED)
     return {"path": str(path), "size": before[0], "sha256": digest}, {"": before}
 
 
