@@ -430,6 +430,93 @@ class CheckpointPathIdentityTests(unittest.TestCase):
                 self.assertIs(target.current(), active)
             stamp.assert_not_called()
 
+    def test_the_legacy_hash_must_still_identify_the_initial_selection_after_a_refresh(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.namespace["model_hash"] = lambda _: "11111111"
+        self.list_models()
+        initial = self.namespace["get_closet_checkpoint_match"]("11111111")
+
+        def replace():
+            path.write_bytes(b"replacement")
+            self.namespace["model_hash"] = lambda _: "22222222"
+            self.list_models()
+            return file_identity.cache_file_identity(path)
+
+        with patch.object(initial, "file_version", side_effect=replace):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.selection("11111111")
+
+    def test_a_moved_checkpoint_must_still_be_unique_after_reading_the_version(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.hashes.sha256_from_cache = lambda *_: "a" * 64
+        self.list_models()
+        target = self.selection(str(path))
+        moved = self.make_file(self.models / "moved")
+        self.files = [str(moved)]
+        self.list_models()
+        entry = self.namespace["get_closet_checkpoint_match"](str(moved))
+
+        def duplicate():
+            self.files.append(str(self.make_file(self.models / "duplicate")))
+            self.list_models()
+            return file_identity.cache_file_identity(moved)
+
+        with patch.object(entry, "file_version", side_effect=duplicate):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                target.current()
+
+    def test_a_new_registration_can_make_a_previously_unique_move_ambiguous(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.hashes.sha256_from_cache = lambda *_: "a" * 64
+        self.list_models()
+        target = self.selection(str(path))
+        moved = self.make_file(self.models / "moved")
+        self.files = [str(moved)]
+        self.list_models()
+        self.assertEqual(target.current().filename, str(moved))
+        self.checkpoint_info(str(self.make_file(self.models / "duplicate"))).register()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.current()
+
+    def test_a_delayed_refresh_with_a_different_legacy_hash_rejects_the_initial_selection(self):
+        self.files = [str(self.make_file(self.models))]
+        self.namespace["model_hash"] = lambda _: "11111111"
+        self.list_models()
+        target = self.selection("11111111")
+        self.namespace["model_hash"] = lambda _: "22222222"
+        self.list_models()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.current()
+
+    def test_first_hash_published_while_rebinding_the_same_version_can_complete(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.list_models()
+        target = self.selection(str(path))
+        self.list_models()
+        current = self.namespace["get_closet_checkpoint_match"](str(path))
+        version = file_identity.cache_file_identity(path)
+        self.hash_cache.get.return_value = {"sha256": "a" * 64, "file_identity": version}
+        lock = self.namespace["_checkpoint_lock"]
+
+        @contextmanager
+        def publish():
+            self.namespace["_checkpoint_lock"] = lock
+            current.calculate_shorthash()
+            with lock:
+                yield
+
+        def read():
+            self.namespace["_checkpoint_lock"] = publish()
+            return version
+
+        with patch.object(current, "file_version", side_effect=read):
+            self.assertIs(target.current(), current)
+        self.assertEqual(target.sha256, "a" * 64)
+
     def test_a_refresh_cannot_pair_an_old_hash_with_replacement_file_attributes(self):
         path = self.make_file(self.models)
         self.files = [str(path)]

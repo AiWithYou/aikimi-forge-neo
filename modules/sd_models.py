@@ -102,6 +102,7 @@ def _checkpoint_index(infos, *, changed=None, old_ids=()):
             if aliases.setdefault(alias, info) is not info:
                 aliases[alias] = None
     listed = _CheckpointList(listed)
+    listed.revision = object()
     listed.protect_names(aliases, checkpoints_list, changed)
     return listed, aliases
 
@@ -420,45 +421,65 @@ class CheckpointSelection:
 
     def __init__(self, name):
         with _checkpoint_lock:
-            self.info = _match_checkpoint(name, checkpoint_aliases, checkpoints_list)
-            if self.info is None:
+            info = _match_checkpoint(name, checkpoint_aliases, checkpoints_list)
+            if info is None:
                 raise ValueError(f'Could not find checkpoint with name "{name}"')
-            self.path_key = self.info._path_key
-            self._digest = self.info._digest
+            self.path_key = info._path_key
+            self._legacy = info.hash
+            self._digest = info._digest
+            expected = info.sha256
         self._confirmed = None
         self._resolved = None
-        self.info = self._bind(self.info)
+        self.info = self._bind(info, expected, expected, name)
 
     @property
     def sha256(self):
         return self._confirmed or self._digest[0]
 
-    def _bind(self, info):
-        expected = self.sha256
+    def _candidate(self):
+        current = checkpoint_aliases.get(self.path_key)
+        if not self.sha256 or (current and self.matches(current)):
+            return current
+        basename = os.path.basename(self.path_key)
+        moved = [
+            info for info in checkpoints_list.values()
+            if info.sha256 == self.sha256 and os.path.basename(info._path_key) == basename
+        ]
+        return moved[0] if len(moved) == 1 else None
+
+    def _bind(self, info, expected, observed, name=None):
         version = info.file_version()
-        digest = info.sha256
-        if not expected and digest and info.hash_version(digest) != version:
-            raise ValueError("The selected checkpoint changed before its hash was known.")
-        with _checkpoint_lock:
-            latest = checkpoint_aliases.get(info._path_key)
-            if latest is None or latest._path_key != info._path_key or latest.sha256 != digest:
-                raise ValueError("The selected checkpoint changed during refresh.")
-            if self._resolved is not None and self._resolved._path_key == info._path_key and self._version != version:
-                raise ValueError("The selected checkpoint changed during refresh.")
-            if self.sha256 and self.sha256 != digest:
-                raise ValueError("The selected checkpoint changed during refresh.")
-            if not self.sha256 and version[-1] is None and (latest is not info or self._resolved not in (None, latest)):
+        while True:
+            with _checkpoint_lock:
+                # A scan can publish while we inspect the file. Check the original
+                # choice or the uniqueness of the move against that publication.
+                latest = _match_checkpoint(name, checkpoint_aliases, checkpoints_list) if name is not None else self._candidate()
+                if (
+                    latest is None or latest._path_key != info._path_key
+                    or (latest._path_key == self.path_key and latest.hash != self._legacy)
+                    or (observed and latest.sha256 != observed)
+                    or (self.sha256 and latest.sha256 != self.sha256)
+                    or (self._resolved is not None and self._resolved._path_key == info._path_key and self._version != version)
+                ):
+                    raise ValueError("The selected checkpoint changed during refresh.")
+                if not expected and version[-1] is None and (latest is not info or self._resolved not in (None, latest)):
+                    raise ValueError("The selected checkpoint changed before its hash was known.")
+                if expected or not latest.sha256:
+                    if not latest.sha256:
+                        if latest._selected_version not in (None, version):
+                            latest._digest = [None]
+                        latest._selected_version = version
+                    self._resolved = latest
+                    self._digest = latest._digest
+                    self._version = version
+                    self._revision = checkpoints_list.revision
+                    return latest
+                # The first digest appeared during selection. Verify it once outside
+                # the lock, then accept only this digest when reacquiring the lock.
+                observed = latest.sha256
+            if latest.hash_version(observed) != version:
                 raise ValueError("The selected checkpoint changed before its hash was known.")
-            info = latest
-            if not info.sha256:
-                # Only share the first hash with selections made on this file version.
-                if info._selected_version not in (None, version):
-                    info._digest = [None]
-                info._selected_version = version
-            self._resolved = info
-            self._digest = info._digest
-            self._version = version
-        return info
+            expected = observed
 
     def verify_switch(self, info):
         # Fast Refiner bypasses the loader that normally verifies the full digest.
@@ -490,19 +511,20 @@ class CheckpointSelection:
 
     def current(self):
         with _checkpoint_lock:
-            if checkpoint_aliases.get(self._resolved._path_key) is self._resolved and self._resolved._digest is self._digest:
-                return self._resolved
-            current = checkpoint_aliases.get(self.path_key)
-            if self.sha256 and (current is None or not self.matches(current)):
-                basename = os.path.basename(self.path_key)
-                moved = [
-                    info for info in checkpoints_list.values()
-                    if info.sha256 == self.sha256 and os.path.basename(info._path_key) == basename
-                ]
-                current = moved[0] if len(moved) == 1 else None
-        if current is None:
-            raise ValueError(f"The selected checkpoint changed or is no longer available: {self.info.name}")
-        return self._bind(current)
+            current = self._resolved
+            if (
+                (current._path_key == self.path_key or self._revision is checkpoints_list.revision)
+                and checkpoint_aliases.get(current._path_key) is current and current._digest is self._digest
+            ):
+                return current
+            current = self._candidate()
+            if current is None:
+                raise ValueError(f"The selected checkpoint changed or is no longer available: {self.info.name}")
+            if current is self._resolved and current._digest is self._digest:
+                self._revision = checkpoints_list.revision
+                return current
+            expected, observed = self.sha256, current.sha256
+        return self._bind(current, expected, observed)
 
 
 def get_closet_checkpoint_match(search_string, *, from_infotext=False):
