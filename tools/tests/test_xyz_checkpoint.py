@@ -28,8 +28,8 @@ class XYZCheckpointTests(unittest.TestCase):
         home, extra = self.root / "home", self.root / "extra"
         self.enterContext(patch.object(sd_models, "model_path", str(home)))
         self.enterContext(patch.object(sd_models.cmd_opts, "ckpt_dirs", [str(extra)]))
-        self.enterContext(patch.dict(sd_models.checkpoints_list, clear=True))
-        self.enterContext(patch.dict(sd_models.checkpoint_aliases, clear=True))
+        self.enterContext(patch.object(sd_models, "checkpoints_list", {}))
+        self.enterContext(patch.object(sd_models, "checkpoint_aliases", {}))
         self.a = self.register(home, "a" * 64)
         self.b = self.register(extra, "b" * 64)
 
@@ -118,6 +118,50 @@ class XYZCheckpointTests(unittest.TestCase):
         self.assertEqual(self.selected, [self.b, self.a])
         self.assertEqual(self.overrides, [self.b.filename, None])
         self.assertEqual(shared.opts.sd_model_checkpoint, self.a.filename)
+
+    def test_registered_links_use_the_listed_filename_and_do_not_add_the_target_to_the_axes(self):
+        for target_name in ("weights", "external.ckpt"):
+            with self.subTest(target=target_name):
+                target = self.root / target_name
+                target.touch()
+                link = Path(self.a.filename).with_name(target_name + "-alias.ckpt")
+                try:
+                    link.symlink_to(target)
+                except OSError as exc:
+                    self.skipTest(f"Symlinks unavailable: {exc}")
+                with patch.object(sd_models.hashes, "sha256_from_cache", return_value="c" * 64):
+                    model = sd_models.CheckpointInfo(str(link))
+                model.register()
+                choices = self.script.current_axis_options[self.checkpoint].choices
+                before = list(choices())
+                self.selected.clear()
+                result = self.grid("X", [model.title])
+                self.assertEqual(self.selected, [model])
+                self.assertEqual(list(choices()), before)
+                self.assertIsNone(sd_models.get_closet_checkpoint_match(str(target)))
+                self.assertTrue(all(self.root.name not in text for text in result.infotexts))
+                self.assertEqual(shared.opts.sd_model_checkpoint, self.a.filename)
+
+    def test_duplicate_names_can_select_a_registered_link_without_registering_its_target(self):
+        target = self.root / "payload"
+        target.touch()
+        link = Path(self.b.filename)
+        link.unlink()
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        result = self.grid("X", [self.b.title, self.a.title, self.b.title])
+        self.assertEqual(self.selected, [self.b, self.a, self.b])
+        self.assertTrue(all(self.root.name not in text for text in result.infotexts))
+        self.assertEqual(shared.opts.sd_model_checkpoint, self.a.filename)
+
+    def test_missing_after_confirmation_stops_before_changing_the_override(self):
+        xyz_grid.confirm_checkpoints(self.p, [self.b.title])
+        with patch.object(sd_models, "get_closet_checkpoint_match", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "Unknown Checkpoint"):
+                xyz_grid.apply_checkpoint(self.p, self.b.title, [])
+        self.assertEqual(self.p.override_settings, {})
 
     def test_ambiguous_name_is_rejected_before_generation(self):
         with self.assertRaisesRegex(RuntimeError, "Unknown Checkpoint"):

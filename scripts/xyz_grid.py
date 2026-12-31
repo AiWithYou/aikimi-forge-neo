@@ -101,7 +101,18 @@ def apply_size(p: StableDiffusionProcessing, x: str, _):
 
 
 def apply_checkpoint(p: StableDiffusionProcessing, x: str, _):
-    p.override_settings["sd_model_checkpoint"] = modules.sd_models.get_closet_checkpoint_match(x).filename
+    info = sd_models.get_closet_checkpoint_match(x)
+    if info is None:
+        raise RuntimeError(f'Unknown Checkpoint: "{x}"')
+
+    aliases = sd_models.checkpoint_aliases
+    name, title = info.name, info.title
+    if aliases.get(name) is not info:
+        name = info.filename
+        # An absolute path would register the link target as another checkpoint.
+        if aliases.get(title) is info and os.path.realpath(name) != os.path.abspath(name):
+            name = title
+    p.override_settings["sd_model_checkpoint"] = name
 
 
 def apply_vae_fast(p: StableDiffusionProcessing, x: str, _):
