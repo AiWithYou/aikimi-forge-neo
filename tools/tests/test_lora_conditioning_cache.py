@@ -1,0 +1,84 @@
+"""Check applied LoRA revisions through both txt2img conditioning passes on CPU."""
+
+import unittest
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from modules.extra_networks import parse_prompts
+from tools.tests.test_runtime_efficiency import load_definitions
+
+
+class LoraConditioningCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.opts = Mock(CLIP_stop_at_last_layers=1, hires_fix_use_firstpass_conds=False)
+        self.model = SimpleNamespace(current_lora_hash="A1", extra_generation_params={}, set_clip_skip=Mock())
+        self.versions = {"A": "A1", "B": "B1"}
+        self.encode = Mock(side_effect=lambda model, prompts, *_: (prompts[0], model.current_lora_hash))
+        parser = load_definitions("modules/prompt_parser.py", {"SdConditioning"}, {})
+        scope = load_definitions("modules/processing.py", {"StableDiffusionProcessing", "StableDiffusionProcessingTxt2Img"}, {
+            "__name__": __name__, "dataclass": dataclass, "field": field, "logger": Mock(),
+            "shared": SimpleNamespace(sd_model=self.model, opts=self.opts), "opts": self.opts,
+            "sd_models": SimpleNamespace(model_data=SimpleNamespace(forge_loading_parameters={})),
+            "args": SimpleNamespace(dynamic_args=SimpleNamespace(last_extra_generation_params={})),
+            "sd_samplers": SimpleNamespace(find_sampler_config=lambda _: None),
+            "devices": SimpleNamespace(autocast=nullcontext),
+            "extra_networks": SimpleNamespace(activate=self.activate),
+            "prompt_parser": SimpleNamespace(
+                SdConditioning=parser["SdConditioning"], get_learned_conditioning=self.encode,
+                get_multicond_learned_conditioning=self.encode,
+            ),
+            "uses_prompt_only_conditioning_cache": lambda _: False, "StableDiffusionProcessingImg2Img": type(None),
+        })
+        self.p = scope["StableDiffusionProcessingTxt2Img"](enable_hr=True, hr_cfg=7)
+        self.p.prompts, self.p.extra_network_data = parse_prompts(["base<lora:A:1>"])
+        self.p.hr_prompts, self.p.hr_extra_network_data = parse_prompts(["hires<lora:B:1>"])
+        self.p.negative_prompts = self.p.hr_negative_prompts = ["negative"]
+
+    def activate(self, p, data):
+        self.model.current_lora_hash = self.versions[data["lora"][0].items[0]]
+
+    def hires(self):
+        if not self.p.disable_extra_networks:
+            self.activate(self.p, self.p.hr_extra_network_data)
+        self.p.calculate_hr_conds()
+        return self.p.hr_c, self.p.hr_uc
+
+    def test_same_tags_refresh_only_the_changed_pass_across_batches(self):
+        for base, hires, encodes in [("A1", "B1", 4), ("A2", "B1", 6), ("A2", "B2", 8), ("A2", "B2", 8)]:
+            with self.subTest(base=base, hires=hires):
+                self.versions.update(A=base, B=hires)
+                self.activate(self.p, self.p.extra_network_data)
+                self.p.setup_conds()
+                self.assertEqual(self.p.get_conds(), (("base", base), ("negative", base)))
+                self.assertEqual(self.hires(), (("hires", hires), ("negative", hires)))
+                self.assertEqual(self.encode.call_count, encodes)
+
+    def test_hires_recovers_from_skipped_lora_during_precomputation(self):
+        self.versions["B"] = "no LoRA"
+        self.p.setup_conds()
+        self.assertEqual(self.p.hr_c, ("hires", "no LoRA"))
+        self.versions["B"] = "B1"
+        self.assertEqual(self.hires(), (("hires", "B1"), ("negative", "B1")))
+        self.assertEqual(self.encode.call_count, 6)
+
+    def test_replacement_after_precomputation_with_cfg_one(self):
+        self.p.hr_cfg = 1
+        self.p.setup_conds()
+        self.versions["B"] = "B2"
+        self.assertEqual(self.hires(), (("hires", "B2"), None))
+        self.assertEqual(self.encode.call_count, 4)
+
+    def test_hires_keeps_first_pass_networks_when_requested(self):
+        self.opts.hires_fix_use_firstpass_conds = True
+        self.p.setup_conds()
+        self.assertEqual(self.hires(), (("hires", "A1"), ("negative", "A1")))
+        self.assertEqual(self.encode.call_count, 4)
+
+    def test_no_reactivation_keeps_precomputed_conditions(self):
+        self.p.disable_extra_networks = True
+        self.p.setup_conds()
+        prepared = self.p.hr_c, self.p.hr_uc
+        self.assertEqual(self.hires(), prepared)
+        self.assertEqual(self.encode.call_count, 4)
