@@ -818,6 +818,23 @@ function extraNetworksRequestMetadata(event, extraPage) {
 
 let extraPageUserMetadataEditors = {};
 
+function checkpointModuleChoices(snapshot, generation, selected) {
+    const update = {__type__: "update"};
+    if (!generation || snapshot?.generation !== generation) return update;
+
+    const choices = snapshot.choices.slice();
+    const listed = new Set(choices.map(([, id]) => id));
+    for (const [i, id] of (selected || []).entries()) {
+        if (!listed.has(id)) {
+            choices.push([`Module ${i + 1} (missing; reselect)`, id]);
+            listed.add(id);
+        }
+    }
+    // Gradio keeps the current value when only the choices are updated.
+    update.choices = choices;
+    return update;
+}
+
 function extraNetworksEditUserMetadata(event, tabname, extraPage) {
     let id = tabname + "_" + extraPage + "_edit_user_metadata";
 

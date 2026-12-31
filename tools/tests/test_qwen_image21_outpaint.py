@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import io
 import json
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gradio as gr
+from gradio.state_holder import SessionState
 from PIL import Image
 
 from modules_forge.qwen_image21.outpaint import (
@@ -305,7 +307,7 @@ class UIContractTests(unittest.TestCase):
         self.assertEqual(prompt, settings["prompt"])
         binding, _, button = self.ui.generated_status(state, padded, False)
         self.assertTrue(button["interactive"])
-        result = self.ui.restore_original(state, padded, 0, binding, False)
+        result = self.ui.restore_original(state, padded, 0, binding, False, state.original, 32, 0, 0, 0, "v2", "room")
         self.assertEqual(result.crop(state.plan.box).tobytes(), state.original.tobytes())
 
     def test_no_lora_needs_no_download_and_external_recipe_disables_adapter(self):
@@ -560,9 +562,13 @@ class UIContractTests(unittest.TestCase):
         self.assertEqual(renderers[0].targets, [(source._id, "change")])
         self.assertEqual(renderers[0].inputs, [source])
         local = [fn for fn in tab.fns.values() if fn.js and fn.fn is None and fn.inputs == margins]
+        commit = next(fn for fn in tab.fns.values() if fn.fn is self.ui.commit_canvas)
+        rollback = next(fn for fn in local if fn.targets == [(None, "failure")])
+        self.assertEqual(rollback.trigger_after, commit._id)
+        self.assertIn("qwen21OutpaintMargins", rollback.js)
         self.assertEqual(
             {target for fn in local for target in fn.targets},
-            {(control._id, "change") for control in [source, *margins]},
+            {(control._id, "change") for control in [source, *margins]} | {(None, "failure")},
         )
         for fn in local:
             if any(target[0] != source._id for target in fn.targets):
@@ -776,8 +782,10 @@ class UIContractTests(unittest.TestCase):
         self.assertIsNone(final["value"])
 
     def test_finish_saves_final_image_and_changes_clear_it(self):
-        state, padded, *_ = self.ui.prepare_canvas(Image.new("RGB", (256, 256), "red"), 32, 0, 0, 0, "v2", "")
-        result, download = self.ui.finish_for_ui(state, padded, 0, state.token, False)
+        inputs = (Image.new("RGB", (256, 256), "red"), 32, 0, 0, 0, "v2", "")
+        state, padded, *_ = self.ui.prepare_canvas(*inputs)
+        result, download, status = self.ui.finish_for_ui(state, padded, 0, state.token, False, *inputs)
+        self.assertIn("作成しました", status)
         self.assertTrue(download["value"].endswith("qwen-outpaint-288x256.png"))
         with Image.open(download["value"]) as saved:
             self.assertEqual(saved.tobytes(), result.tobytes())
@@ -785,6 +793,102 @@ class UIContractTests(unittest.TestCase):
             self.assertIsNone(restored["value"])
             self.assertIsNone(cleared["value"])
             self.assertFalse(cleared["interactive"])
+
+    def test_finish_rechecks_the_current_image_despite_a_late_clean_draft(self):
+        source = Image.new("RGBA", (256, 320), (1, 2, 3, 0))
+        source.getexif()[274] = 6
+        source.putpixel((0, 0), (4, 5, 6, 255))
+        state, padded, *_ = self.ui.prepare_canvas(source, 128, 0, 0, 0, "none", "forest")
+        current = normalize_image(source)
+        args = (state, padded, 0, state.token, False)
+        settings = (128.0, 0, 0, 0, "none", "  forest\n")
+        result = self.ui.restore_original(*args, current.copy(), *settings)
+        self.assertEqual(result.crop(state.plan.box).tobytes(), current.tobytes())
+        current.putpixel((0, 0), (11, 2, 3, 0))
+        with patch.object(self.ui, "stitch") as stitch_mock, patch.object(self.ui, "save_png") as save:
+            for image in (current, None, Image.new("CMYK", current.size)):
+                with self.subTest(image=image):
+                    restored, download, status = self.ui.finish_for_ui(*args, image, *settings)
+                    self.assertEqual((restored, download), (gr.skip(), gr.skip()))
+                    self.assertTrue(status)
+            stitch_mock.assert_not_called()
+            save.assert_not_called()
+
+    def test_finish_rejects_changed_or_invalid_settings_before_reading_pixels(self):
+        source = Image.new("RGB", (256, 256))
+        settings = (1, 128, 32, 0, "v2", "")
+        state, padded, *_ = self.ui.prepare_canvas(source, *settings)
+        changes = (
+            (True, "1", -1, 4097, 10**400, 2),
+            (128.5, "128", None, math.nan, math.inf, 127),
+            (33,),
+            (1, False),
+            ("v1", "none", "unknown", []),
+            (None, 0, " " * 10001, "sea"),
+        )
+        with (
+            patch.object(self.ui, "input_signature") as signature,
+            patch.object(self.ui, "stitch") as stitch_mock,
+            patch.object(self.ui, "save_png") as save,
+        ):
+            for index, values in enumerate(changes):
+                for value in values:
+                    with self.subTest(index=index, value=str(value)[:16]):
+                        current = list(settings)
+                        current[index] = value
+                        restored, download, status = self.ui.finish_for_ui(
+                            state, padded, 0, state.token, False, source, *current
+                        )
+                        self.assertEqual((restored, download), (gr.skip(), gr.skip()))
+                        self.assertTrue(status)
+            signature.assert_not_called()
+            stitch_mock.assert_not_called()
+            save.assert_not_called()
+
+    def test_manual_click_uses_gradio_values_and_keeps_previous_outputs_on_error(self):
+        tab = self.ui.on_ui_tabs()[0][0]
+        self.addCleanup(tab.close)
+        controls = {getattr(item, "elem_id", None): item for item in tab.blocks.values()}
+        button = controls["qwen21-outpaint-stitch"]
+        finish = next(fn for fn in tab.fns.values() if (button._id, "click") in fn.targets)
+        prepare_fn = next(fn for fn in tab.fns.values() if fn.fn is self.ui.prepare_for_ui)
+        source = Image.new("RGB", (256, 256), "red")
+        settings = (128, 128, 128, 128, "v2", "")
+        state, padded, *_ = self.ui.prepare_canvas(source, *settings)
+        session = SessionState(tab)
+        session[prepare_fn.outputs[0]._id] = state
+        session[prepare_fn.outputs[5]._id] = False
+        session[prepare_fn.outputs[6]._id] = state.token
+
+        def upload(image, name):
+            path = self.ui.save_png(image, name)
+            return {"path": path, "orig_name": f"{name}.png", "meta": {"_type": "gradio.FileData"}}
+
+        red, blue = upload(source, "red"), upload(Image.new("RGB", source.size, "blue"), "blue")
+        generated = upload(padded, "generated")
+
+        def click(image, left=128, output=generated):
+            values = [None, output, 0, None, None, image, left, *settings[1:]]
+            return asyncio.run(tab.process_api(finish, values, state=session, explicit_call=True))["data"]
+
+        with patch.object(gr.Image, "preprocess", lambda *_: self.fail("No pixels for changed margins")):
+            self.assertIn("未反映", click(red, 129)[2])
+        with patch.object(self.ui, "stitch") as stitch_mock, patch.object(self.ui, "save_png") as save:
+            for args, reason in (((blue,), "未反映"), ((red, 4097), "余白")):
+                with self.subTest(reason=reason):
+                    data = click(*args)
+                    self.assertEqual(data[:2], [gr.skip(), gr.skip()])
+                    self.assertIn(reason, data[2])
+            stitch_mock.assert_not_called()
+            save.assert_not_called()
+        wrong_size = click(red, output=red)
+        self.assertEqual(wrong_size[:2], [gr.skip(), gr.skip()])
+        self.assertIn("512×512", wrong_size[2])
+        self.assertEqual(finish.inputs[5:], prepare_fn.inputs[:7])
+        self.assertEqual(finish.outputs[2], controls["qwen21-outpaint-validation"])
+        result, download, _ = click(red)
+        self.assertTrue(result["path"].endswith(".png"))
+        self.assertTrue(download["value"]["path"].endswith("qwen-outpaint-512x512.png"))
 
     def test_draft_change_keeps_snapshot_but_blocks_stale_restore(self):
         source = Image.new("RGB", (256, 256), "red")
@@ -817,7 +921,7 @@ class UIContractTests(unittest.TestCase):
         self.assertNotIn("value", result)  # Preserve the previous result for download.
         self.assertEqual(state.original.tobytes(), source.tobytes())
         with self.assertRaisesRegex(ValueError, "未反映"):
-            self.ui.restore_original(state, padded, 0, state.token, dirty)
+            self.ui.restore_original(state, padded, 0, state.token, dirty, source, 32, 0, 0, 0, "v2", "")
 
     def test_draft_skips_pixels_without_a_reference_or_with_changed_settings(self):
         source = Image.new("RGB", (256, 256))
@@ -875,7 +979,9 @@ class UIContractTests(unittest.TestCase):
         first, padded, *_ = self.ui.prepare_canvas(source, 32, 0, 0, 0, "v2", "")
         second, *_ = self.ui.prepare_canvas(source, 32, 0, 0, 0, "v1", "different scene")
         with self.assertRaisesRegex(ValueError, "選び直して"):
-            self.ui.restore_original(second, padded, 0, first.token, False)
+            self.ui.restore_original(
+                second, padded, 0, first.token, False, source, 32, 0, 0, 0, "v1", "different scene"
+            )
 
     def test_wrong_size_is_explained_before_restore(self):
         state, *_ = self.ui.prepare_canvas(Image.new("RGB", (256, 256)), 32, 0, 0, 0, "v2", "")
@@ -896,7 +1002,9 @@ class UIContractTests(unittest.TestCase):
         state, padded = outputs[0], outputs[1]["value"]
         feather = outputs[9]
         self.assertEqual(feather["maximum"], 15)
-        result = self.ui.restore_original(state, padded, feather["value"], state.token, False)
+        result = self.ui.restore_original(
+            state, padded, feather["value"], state.token, False, state.original, 128, 128, 128, 128, "v2", ""
+        )
         self.assertEqual(result.size, padded.size)
 
     def test_native_feather_matches_source_limit_and_preserves_valid_choice(self):
@@ -956,7 +1064,7 @@ class UIContractTests(unittest.TestCase):
         self.assertNotEqual(state.token, changed_pixels.token)
         for new_state in (changed_prompt, changed_pixels):
             with self.assertRaisesRegex(ValueError, "選び直して"):
-                self.ui.restore_original(new_state, padded, 0, state.token, False)
+                self.ui.restore_original(new_state, padded, 0, state.token, False, source, 32, 0, 0, 0, "v2", "forest")
 
     def test_binding_does_not_override_wrong_image_dimensions(self):
         source = Image.new("RGB", (256, 256))
@@ -975,7 +1083,7 @@ class UIContractTests(unittest.TestCase):
 
     def test_missing_snapshot_is_actionable(self):
         with self.assertRaises(ValueError):
-            self.ui.restore_original(None, Image.new("RGB", (256, 256)), 0, None, False)
+            self.ui.restore_original(None, Image.new("RGB", (256, 256)), 0, None, False, None, 32, 0, 0, 0, "v2", "")
 
 
 if __name__ == "__main__":

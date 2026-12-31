@@ -479,7 +479,7 @@ class StableDiffusionProcessing:
             None if prompt_only_conditioning else (getattr(required_prompts, "height", None) or self.height),
             self.distilled_cfg_scale if prompt_guidance is None else prompt_guidance,
             getattr(self, "hr_distilled_cfg", None),
-            str(sd_models.model_data.forge_loading_parameters),
+            (str(sd_models.model_data.forge_loading_parameters), getattr(sd_models.model_data, "forge_hash", "") or ""),
             opts.CLIP_stop_at_last_layers,
             opts.sdxl_crop_left,
             opts.sdxl_crop_top,

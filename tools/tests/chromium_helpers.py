@@ -372,7 +372,9 @@ def cdp_page(
         websocket = None
         page = None
         try:
-            startup_deadline = deadline if deadline is not None else time.monotonic() + 10
+            startup_deadline = deadline
+            if startup_deadline is None:
+                startup_deadline = time.monotonic() + (30 if os.name == "nt" else 10)
             while True:
                 try:
                     request = Request(  # noqa: S310 - fixed loopback debugging endpoint

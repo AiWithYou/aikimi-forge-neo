@@ -16,6 +16,7 @@ modules/cache.py text eol=lf
 *.sh text eol=lf
 Dockerfile text eol=lf
 *.bat text eol=crlf
+modules_forge/clef/official_joint_schema_model.py.txt text eol=lf
 modules_forge/minimax_h3_handoff_store.py text eol=lf
 extensions-builtin/minimax-h3-studio/comfyui_nodes/Aikimi-H3-WorkflowBridge/__init__.py text eol=lf
 extensions-builtin/minimax-h3-studio/comfyui_nodes/Aikimi-H3-WorkflowBridge/web/handoff-core.js text eol=lf

@@ -7,7 +7,7 @@ const script = fs.readFileSync(new URL('../../extensions-builtin/qwen-image21-st
 
 // Exercise the shipped event handlers without launching a browser or a model.
 function editor(pads = [128, 128, 128, 128]) {
-    const events = {}, hooks = {}, input = {}, output = {textContent: ''};
+    const events = {}, capture = {}, hooks = {}, input = {}, output = {textContent: ''};
     const classes = {toggle() {}, add() {}, remove() {}, contains() {return false;}};
     const ratio = {dataset: {ratio: '1'}, setAttribute() {}};
     const frame = {style: {}}, picture = {style: {}}, view = {clientWidth: 1208, clientHeight: 824};
@@ -25,20 +25,98 @@ function editor(pads = [128, 128, 128, 128]) {
     const app = {querySelectorAll: () => root.isConnected ? [root] : [], querySelector: () => input};
     const window = {addEventListener: (name, fn) => {hooks[name] = fn;}};
     vm.runInNewContext(script, {
-        console, document: {activeElement: null, addEventListener: (name, fn) => {events[name] = fn;}},
+        console, document: {activeElement: null, addEventListener: (name, fn, early) => {(early ? capture : events)[name] = fn;}},
         window,
         ResizeObserver: class {observe() {} disconnect() {}}, MutationObserver: class {observe() {}},
         gradioApp: () => app, updateInput() {}, onUiLoaded: fn => {hooks.load = fn;}, onAfterUiUpdate: fn => {hooks.update = fn;},
     });
     window.qwen21OutpaintMargins(pads, true);
     hooks.load();
-    const pointer = (name, x = 0, y = 0) => events[name]({target, button: 0, pointerId: 1, clientX: x, clientY: y, preventDefault() {}});
+    const pointer = (name, x = 0, y = 0, pointerId = 1) => events[name]({target, button: 0, pointerId, clientX: x, clientY: y, preventDefault() {}});
     return {pointer, output, input, root, hooks, control, frame,
+        reset() {
+            const button = {dataset: {action: 'reset'}, classList: classes, closest: () => root};
+            events.click({target: {closest: () => button}});
+        },
+        canClick(id = '#qwen21-outpaint-stitch') {
+            let allowed = true;
+            capture.click?.({target: {closest: selector => selector === id}, preventDefault() {}, stopImmediatePropagation() {allowed = false;}});
+            return allowed;
+        },
         sync: (values, sourceChanged = false) => window.qwen21OutpaintMargins(values, sourceChanged),
         pads: () => JSON.parse(input.value).pads,
         key: (key, focused = true) => events.keydown({target: {closest: () => focused ? control : null}, key, shiftKey: false, preventDefault() {}}),
     };
 }
+
+test('a second pointer cannot take over the drag or change what cancel restores', () => {
+    const e = editor();
+    e.control.dataset.h = 'e';
+    const before = e.output.textContent;
+    e.pointer('pointerdown'); e.pointer('pointermove', 96);
+    assert.notEqual(e.output.textContent, before);
+    delete e.control.dataset.h; // A second finger starts moving the picture.
+    e.pointer('pointerdown', 0, 0, 2); e.pointer('pointercancel', 0, 0, 2);
+    assert.ok(!e.canClick());
+    e.pointer('pointercancel');
+    assert.equal(e.input.value, undefined);
+    assert.equal(e.output.textContent, before);
+    assert.ok(e.canClick());
+});
+
+test('a keyboard edit during a drag cannot submit a margin that Escape then rolls back', () => {
+    const e = editor([128, 128, 96, 128]);
+    const before = e.output.textContent;
+    e.control.dataset.h = 'e';
+    e.pointer('pointerdown');
+    e.key('ArrowRight'); e.key('Escape'); e.pointer('pointerup');
+    assert.equal(e.input.value, undefined);
+    assert.equal(e.output.textContent, before);
+    assert.ok(e.canClick());
+    e.key('ArrowRight');
+    assert.deepEqual(e.pads(), [128, 128, 128, 128]);
+    assert.ok(!e.canClick());
+});
+
+test('a canvas preset cannot commit a pending drag before it is cancelled', () => {
+    const e = editor();
+    const before = e.output.textContent;
+    e.pointer('pointerdown'); e.pointer('pointermove', 64);
+    e.reset();
+    assert.equal(e.input.value, undefined);
+    e.pointer('pointercancel');
+    assert.equal(e.output.textContent, before);
+    e.reset();
+    assert.deepEqual(e.pads(), [0, 0, 0, 0]);
+});
+
+test('manual finish waits for the drawn margins to reach Gradio, including during a drag', () => {
+    const e = editor();
+    assert.ok(e.canClick());
+    e.pointer('pointerdown'); e.pointer('pointermove', 64, 0);
+    assert.ok(!e.canClick());
+    assert.ok(e.canClick('#qwen21-outpaint-generate'));
+    e.pointer('pointercancel');
+    assert.ok(e.canClick());
+    e.pointer('pointerdown'); e.pointer('pointermove', 64, 0); e.pointer('pointerup');
+    assert.ok(!e.canClick());
+    e.sync(e.pads());
+    assert.ok(e.canClick());
+});
+
+test('failed keyboard commits and numeric, preset or source changes release manual finish', () => {
+    for (const [pads, sourceChanged] of [
+        [[128, 128, 128, 128], false], [[13, 40, 96, 0], false],
+        [[128, 0, 128, 0], false], [[128, 128, 128, 128], true],
+    ]) {
+        const e = editor();
+        e.key('ArrowLeft');
+        assert.ok(!e.canClick());
+        e.sync(pads, sourceChanged);
+        assert.ok(e.canClick());
+        assert.notDeepEqual(e.pads(), pads); // The hidden commit still contains the old request.
+    }
+});
 
 test('half-pixel source movement cannot enlarge the output by one grid cell', () => {
     const e = editor(); // fitted scale is exactly 1 px per source pixel

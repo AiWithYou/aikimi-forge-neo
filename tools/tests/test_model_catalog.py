@@ -161,6 +161,71 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertTrue(all(str(self.root) not in label for label, _ in choices))
         self.assertEqual({value for _, value in choices}, {str(first), str(second)})
 
+    def test_duplicate_relative_labels_share_one_depth_and_keep_missing_current(self):
+        roots = (self.root / "a/checkpoints", self.root / "b/checkpoints", self.root / "c/別")
+        first = self.touch("a/checkpoints/FT/夜景.gguf")
+        second = self.touch("b/checkpoints/ft/夜景.GGUF")
+        other = self.touch("a/checkpoints/other/夜景.gguf")
+        missing = roots[2] / "FT/夜景.gguf"
+        checks = []
+        exists = Path.exists
+
+        def record_check(path):
+            checks.append(path)
+            return exists(path)
+
+        with patch.object(Path, "exists", record_check):
+            choices = model_catalog.choice_labels((second, other, first, second), roots, current=str(missing))
+        self.assertEqual(checks, [second, other, first, missing])
+        self.assertEqual(choices, [
+            ("FT/夜景.gguf · a/checkpoints", str(first)),
+            ("ft/夜景.GGUF · b/checkpoints", str(second)),
+            ("FT/夜景.gguf · c/別 (見つかりません)", str(missing)),
+            ("other/夜景.gguf", str(other)),
+        ])
+
+    def test_parent_suffixes_are_case_sensitive_even_when_labels_are_not(self):
+        first = self.touch("one/Cp/model.gguf")
+        second = self.touch("two/cp/MODEL.gguf")
+        self.assertEqual(model_catalog.choice_labels((second, first)), [
+            ("model.gguf · Cp", str(first)),
+            ("MODEL.gguf · cp", str(second)),
+        ])
+
+    def test_identical_parents_keep_full_suffixes_even_with_a_shallower_peer(self):
+        shallow = self.touch("same/strasse.dat")
+        first = self.touch("deep/same/STRASSE.dat")
+        second = self.touch("deep/same/Straße.dat")
+        deep_parent = "/".join(first.parent.parts)
+        shallow_parent = "/".join(shallow.parent.parts)
+        self.assertEqual(model_catalog.choice_labels((shallow, second, first)), [
+            (f"STRASSE.dat · {deep_parent}", str(first)),
+            (f"Straße.dat · {deep_parent}", str(second)),
+            (f"strasse.dat · {shallow_parent}", str(shallow)),
+        ])
+
+    def test_doubling_duplicate_pairs_at_most_doubles_label_folding(self):
+        class CountedName(str):
+            def casefold(self):
+                nonlocal folds
+                folds += 1
+                return super().casefold()
+
+        class CountedPath(Path):
+            @property
+            def name(self):
+                return CountedName(super().name)
+
+        paths = [self.touch(f"{root}/{index}.gguf") for index in range(8) for root in ("one", "two")]
+        with patch.object(model_catalog, "Path", CountedPath):
+            folds = 0
+            model_catalog.choice_labels(paths[:8])
+            half = folds
+            folds = 0
+            model_catalog.choice_labels(paths)
+        self.assertGreater(half, 0)
+        self.assertLessEqual(folds, 2 * half)
+
     def test_missing_current_is_kept_without_writing_or_substituting(self):
         missing = self.root / "deleted/body.safetensors"
         choices = model_catalog.choice_labels((), (self.root,), current=str(missing))

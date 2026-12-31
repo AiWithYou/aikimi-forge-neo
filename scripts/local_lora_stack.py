@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
+from contextlib import ExitStack
 from pathlib import Path
 
 import gradio as gr
@@ -48,42 +50,95 @@ def _reset_rows(_params):
     return gr.update(value=[], visible="hidden")
 
 
+def _unrelated_file(source, target_name):
+    # A different basename rules out ordinary files, even if a parent link
+    # changed. Resolve links, Windows short names and uncertain cases as usual.
+    if (
+        source.name.casefold() == target_name
+        or not source.name.isprintable()  # A split UTF-16 pair can resolve to a single character on Windows.
+        or source.suffix.casefold() != ".safetensors"
+        or not source.is_absolute()
+        or source.drive.startswith("\\\\")
+        or ":" in source.name
+    ):
+        return False
+    try:
+        info = os.lstat(source)
+    except (OSError, ValueError):
+        return False
+    attributes = getattr(info, "st_file_attributes", None if os.name == "nt" else 0)
+    return (
+        stat.S_ISREG(getattr(info, "st_mode", 0))
+        and attributes is not None
+        and not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _registered_alias(available_networks, path):
+    target_name = path.name.casefold()
+    for name, entry in available_networks.items():
+        source = Path(entry.filename)
+        if _unrelated_file(source, target_name):
+            continue
+        if source.resolve() == path:
+            return name
+    return None
+
+
+def _register_network(network, networks, alias, path):
+    entry = network.NetworkOnDisk(alias, str(path))
+    networks.available_networks[alias] = entry
+    networks.available_network_aliases[alias] = entry
+
+
 def apply_selections(processing, names, rows):
     import network
     import networks
 
-    settings = local_assets.lora_settings(names, rows)
+    settings = [item for item in local_assets.lora_settings(names, rows) if item["strength"] != 0]
     prompts = processing.prompt if isinstance(processing.prompt, list) else [processing.prompt]
     prompts = [*prompts, *processing.all_prompts]
     prompt_tags = re.findall(r"<lora:\s*([^:>]+?)\s*:", "\n".join(prompts))
     anima_paths = set(getattr(processing, "_anima_standard_lora_paths", ()))
     active = []
     seen = set()
+    used_aliases = set()
     for item in settings:
-        if item["strength"] == 0:
-            continue
         path = local_assets.local_path(item["name"], suffixes=(".safetensors",))
         if path in seen:
             raise ValueError("同じ実ファイルのLoRAを二重に選択できません。")
         seen.add(path)
         if path in anima_paths:
             raise ValueError(f"Anima欄とLoRA選択欄に同じファイルがあります: {path.name}")
-        alias = next(
-            (name for name, entry in networks.available_networks.items() if Path(entry.filename).resolve() == path),
-            None,
-        )
+        alias = _registered_alias(networks.available_networks, path)
         if alias is None:
-            alias = "local_" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
+            local_name = "local_" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
+            if local_name not in networks.available_networks and local_name not in networks.available_network_aliases:
+                alias = local_name
+        if alias is None or alias in used_aliases:
+            raise ValueError(f"LoRAの登録名が重複しています。選び直してください: {path.name}")
+        used_aliases.add(alias)
         for tag in prompt_tags:
             known = networks.available_networks.get(tag) or networks.available_network_aliases.get(tag)
             if known and Path(known.filename).resolve() == path:
                 raise ValueError(f"プロンプトとLoRA選択欄に同じファイルがあります: {path.name}")
         local_assets.read_header(path)
         active.append((alias, path, item["strength"]))
-    for alias, path, _strength in active:
-        entry = network.NetworkOnDisk(alias, str(path))
-        networks.available_networks[alias] = entry
-        networks.available_network_aliases[alias] = entry
+    if len(active) == 1:
+        alias, path, _strength = active[0]
+        _register_network(network, networks, alias, path)
+    elif active:
+        cache = getattr(network, "cache", None)
+        pending = ["safetensors-metadata", "hashes-addnet"] if cache is not None else []
+        with ExitStack() as stack:
+            for alias, path, _strength in active:
+                # Let NetworkOnDisk initialize each cache on first use. Embedded hashes can skip AddNet entirely.
+                for key in pending.copy():
+                    store = cache.caches.get(key)
+                    if store is not None:
+                        stack.enter_context(store.connection_scope())
+                        pending.remove(key)
+                _register_network(network, networks, alias, path)
     for alias, _path, strength in active:
         tag = f" <lora:{alias}:{strength:.12g}>"
         processing.prompt = (

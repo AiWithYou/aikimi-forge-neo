@@ -22,6 +22,30 @@ Aikimi Forge Neoの対象はPython 3.13です。別のPythonで作成した`venv
 
 safetensors固有の読込エラーはモデル名と元の内容を表示します。メモリ不足・アクセス拒否・ファイル不在は、それぞれのエラーを保持します。メモリや権限が原因の場合、モデルの再ダウンロードでは解決しません。表示された原因に応じて、使用メモリ、ファイルの権限、指定した保存先を確認してください。
 
+## Clefで「Clef公式実装の検証に失敗しました。」と表示される
+
+Windowsでは、`git pull`後も同梱ファイルの改行がCRLFのまま残り、重みを読む前に止まることがあります。Forge Neoを終了し、更新したリポジトリの直下でPowerShell 7を開いて確認します。
+
+```powershell
+$file = 'modules_forge/clef/official_joint_schema_model.py.txt'
+git ls-files --eol -- $file
+```
+
+`i/lf`、`w/crlf`、`attr/text eol=lf`が揃い、改行だけが異なる場合に限り、次のコマンドで元ファイルを`.bak`に退避し、この1ファイルを復元します。ステージ済みの変更、改行以外の差分、同名の退避先がある場合や、`skip-worktree`・`assume-unchanged` が有効な場合は退避せずに停止します。
+
+```powershell
+if ((git ls-files -v -- $file) -ceq "H $file") {
+    git diff --cached --quiet -- $file &&
+        git diff --ignore-cr-at-eol --quiet -- $file &&
+        Rename-Item -LiteralPath $file -NewName "$(Split-Path -Leaf $file).bak" -ErrorAction Stop &&
+        git restore --worktree -- $file
+} else {
+    throw '通常の追跡状態を確認できないため、復元を中止しました。'
+}
+```
+
+もう一度`git ls-files --eol -- $file`で`w/lf`を確認し、Clefを再実行してください。
+
 ## txt2img の「✨」で画像を拡大できない
 
 ギャラリーで拡大したい画像を選んでから「✨」を押します。未選択のときや、グリッド、生成情報のない制御画像を選んだときは、拡大を開始しません。処理に失敗した場合も元の画像と選択位置、Seed を含む生成情報は残ります。
