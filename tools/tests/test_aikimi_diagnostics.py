@@ -49,6 +49,67 @@ class AikimiDiagnosticsTests(unittest.TestCase):
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(set(payload), {"api_version", "app_version", "status"})
 
+    def test_irodori_checks_official_before_scanning_extra_models(self):
+        from modules_forge.irodori import checkpoints, core
+
+        official, tokenizer = core.REQUIRED_FILES[:2]
+        extra = ("Voice.safetensors", "Backup.safetensors")
+        for missing, existing, available, checked in (
+            (None, extra, True, ()),
+            (official, extra, True, extra[:1]),
+            (official, extra[1:], True, extra),
+            (official, (), False, extra),
+            (tokenizer, extra, False, extra),
+            ("runtime.json", extra, False, extra),
+            ("model-files.json", extra, False, extra),
+        ):
+            with self.subTest(missing=missing, existing=existing), tempfile.TemporaryDirectory() as directory:
+                paths = self.paths(Path(directory).resolve())
+                runtime = paths.root / "repositories/irodori"
+                models = paths.models_root / "Irodori-TTS"
+                core.python_path(runtime).parent.mkdir(parents=True)
+                core.python_path(runtime).touch()
+                core.atomic_json(
+                    runtime / "runtime.json",
+                    {
+                        "code_revision": core.CODE_REVISION,
+                        "model_revision": core.MODEL_REVISION,
+                        "codec_revision": core.CODEC_REVISION,
+                        "watermark_revision": core.WATERMARK_REVISION,
+                    },
+                )
+                records = []
+                for name in core.REQUIRED_FILES:
+                    path = models / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"model")
+                    records.append({"file": name, "size": 5, "mtime_ns": path.stat().st_mtime_ns})
+                core.atomic_json(runtime / "model-files.json", records)
+                if missing:
+                    base = models if missing in core.REQUIRED_FILES else runtime
+                    (base / missing).unlink()
+                folder = models / "v4-Large/checkpoints"
+                folder.mkdir()
+                for name in existing:
+                    (folder / name).touch()
+
+                probes = mock.Mock()
+                probes.ready.side_effect = core.ready
+                probes.inventory.return_value = [(name, name) for name in ("official", *extra)]
+                with (
+                    mock.patch.object(core, "ready", probes.ready),
+                    mock.patch.object(checkpoints, "inventory", probes.inventory),
+                ):
+                    check = capabilities.feature_check("irodori", paths)
+
+                expected = [mock.call.ready(runtime, models, checkpoint="official")]
+                if checked:
+                    expected.append(mock.call.inventory(models))
+                    expected.extend(mock.call.ready(runtime, models, checkpoint=name) for name in checked)
+                self.assertEqual(probes.mock_calls, expected)
+                self.assertIs(check.available, available)
+                self.assertIs(check.state, diagnostics.CheckState.READY if available else diagnostics.CheckState.BLOCKED)
+
     def test_qwen_capability_uses_lightweight_pinned_setup_check(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = self.paths(Path(directory))

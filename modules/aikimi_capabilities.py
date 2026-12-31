@@ -378,7 +378,9 @@ def _irodori_check(paths: DiagnosticPaths) -> DiagnosticCheck:
     from modules_forge.irodori.core import ready
 
     runtime, models = paths.root / "repositories/irodori", paths.models_root / "Irodori-TTS"
-    available = any(ready(runtime, models, checkpoint=name) for _, name in inventory(models))
+    available = ready(runtime, models, checkpoint="official") or any(
+        ready(runtime, models, checkpoint=name) for _, name in inventory(models) if name != "official"
+    )
     return DiagnosticCheck(
         "irodori",
         "Irodori TTS",
