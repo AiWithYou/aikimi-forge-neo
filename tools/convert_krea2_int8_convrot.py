@@ -9,6 +9,7 @@ import shutil
 import struct
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -17,7 +18,6 @@ from typing import BinaryIO
 import torch
 from comfy_kitchen.tensor import TensorWiseINT8Layout
 from safetensors import safe_open
-
 
 logger = logging.getLogger(__name__)
 
@@ -210,11 +210,11 @@ def write_tensor_bytes(
     while remaining:
         written = destination.write(remaining[: 64 * 1024 * 1024])
         if not written:
-            raise IOError(f"Failed while writing tensor bytes for {name}")
+            raise OSError(f"Failed while writing tensor bytes for {name}")
         remaining = remaining[written:]
     written = destination.tell() - start
     if written != expected_bytes:
-        raise IOError(
+        raise OSError(
             f"Tensor byte count mismatch for {name}: wrote {written}, expected {expected_bytes}"
         )
 
@@ -367,6 +367,7 @@ def convert_checkpoint(
     quantized_weight_keys: frozenset[str] = KREA2_QUANTIZED_WEIGHT_KEYS,
     profile_name: str = "Krea2",
     metadata_updates: dict[str, str] | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> None:
     source_path = source_path.resolve()
     output_path = output_path.resolve()
@@ -490,7 +491,7 @@ def convert_checkpoint(
 
         written_data_bytes = destination.tell() - data_start
         if written_data_bytes != expected_data_bytes:
-            raise IOError(
+            raise OSError(
                 "Checkpoint data byte count mismatch: "
                 f"wrote {written_data_bytes}, expected {expected_data_bytes}"
             )
@@ -505,6 +506,8 @@ def convert_checkpoint(
         quantized_weight_keys=quantized_weight_keys,
         profile_name=profile_name,
     )
+    if before_publish is not None:
+        before_publish()
     os.rename(partial_path, output_path)
     elapsed = time.perf_counter() - started
     logger.info("Completed: %s", output_path)
