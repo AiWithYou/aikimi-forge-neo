@@ -2,7 +2,7 @@ import ast
 import sys
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 from modules_forge.krea2_upscale import (
@@ -58,6 +58,8 @@ class Krea2PresetDefaultTests(unittest.TestCase):
         fake_options.OptionInfo = FakeOptionInfo
         fake_options.OptionRow = FakeOptionInfo
         fake_options.options_section = lambda _section, values: values
+        fake_shared = ModuleType("modules.shared")
+        fake_shared.cmd_opts = SimpleNamespace(disable_preset=[])
         fake_shared_items = ModuleType("modules.shared_items")
         fake_shared_items.list_samplers = lambda: []
         fake_shared_items.list_schedulers = lambda: []
@@ -68,6 +70,7 @@ class Krea2PresetDefaultTests(unittest.TestCase):
             {
                 "gradio": fake_gradio,
                 "modules.options": fake_options,
+                "modules.shared": fake_shared,
                 "modules.shared_items": fake_shared_items,
             },
         ):
