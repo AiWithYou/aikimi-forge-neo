@@ -967,6 +967,9 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
         ):
             ui._rebuild_module_registry([("VAE", ".")])
             self.assertEqual(ui.module_values_to_ui_selectors(["A.sft", "B.sft"]), ["A.sft", "B.sft"])
+            selection = ui.header_module_selection(["A.sft", "B.sft"])
+            self.assertEqual(dict(selection["choices"]), dict(zip(["A.sft", "B.sft"], selection["value"], strict=True)))
+            self.assertEqual(ui.resolve_loading_modules(selection["value"]), ["A.sft", "B.sft"])
 
         isfile.assert_called_once_with("B.sft")
         self.assertEqual(ui.module_list, {"A.sft": "A.sft", "B.sft": "B.sft"})
@@ -1241,27 +1244,28 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
             selected.touch()
             self.build_registry(vae, encoder)
 
+            ui = self.main_entry
+            selected_ids = ui.header_module_selection([str(selected)])["value"]
+
+            def checked(callback):
+                def call(*args):
+                    self.assertTrue(ui._module_scan_lock.locked())
+                    return callback(*args)
+                return call
+
             with (
-                mock.patch.object(
-                    self.main_entry,
-                    "modules_change",
-                    wraps=self.main_entry.modules_change,
-                ) as modules_change,
-                mock.patch.object(self.main_entry, "refresh_model_loading_parameters") as refresh,
+                mock.patch.object(ui, "resolve_loading_modules", side_effect=checked(ui.resolve_loading_modules)) as resolve,
+                mock.patch.object(self.opts, "save", side_effect=checked(self.opts.save)),
+                mock.patch.object(ui, "refresh_model_loading_parameters") as refresh,
             ):
                 self.main_entry._load_presets(
                     "other.safetensors",
-                    ["unique.safetensors"],
+                    selected_ids,
                     "float8-e4m3fn",
                     "krea",
                 )
 
-            modules_change.assert_called_once_with(
-                [str(selected.resolve())],
-                "krea",
-                save=False,
-                refresh=False,
-            )
+            resolve.assert_called_once_with(selected_ids)
             self.assertEqual(
                 self.opts.data["forge_additional_modules"],
                 [str(selected.resolve())],

@@ -61,7 +61,7 @@ _module_selector_to_infotext: dict[str, str] = {}
 _module_basename_to_selectors: dict[str, tuple[str, ...]] = {}
 _module_infotext_to_selectors: dict[str, tuple[str, ...]] = {}
 _unresolved_module_choices: dict[str, str] = {}
-_header_paths: dict[str, str] = {}
+_header_labels: dict[str, str] = {}
 _module_registry_lock = threading.Lock()
 _module_scan_lock = threading.Lock()
 _module_registry_initialized = False
@@ -207,7 +207,7 @@ def _index_module_candidates(candidates: list[tuple[str, str, str, str]]) -> Non
     _module_selector_to_kind.clear()
     _module_selector_to_infotext.clear()
     _unresolved_module_choices.clear()
-    _header_paths.clear()
+    _header_labels.clear()
     basename_index: dict[str, list[str]] = defaultdict(list)
     used_selectors = set()
 
@@ -361,20 +361,20 @@ def _header_module_id(path: str) -> str:
     return "module:" + _checkpoint_module_id(os.path.normcase(path))
 
 
-def _header_module_paths() -> dict[str, str]:
+def _header_module_labels() -> dict[str, str]:
     # Build once per scan, only if the header is used. Live labels can change.
-    if not _header_paths and module_list:
-        paths = {_header_module_id(path): path for path in module_list.values()}
-        if len(paths) != len(module_list):
+    if not _header_labels and module_list:
+        labels = {_header_module_id(path): label for label, path in module_list.items()}
+        if len(labels) != len(module_list):
             raise RuntimeError("Duplicate header module ID")
-        _header_paths.update(paths)
-    return _header_paths
+        _header_labels.update(labels)
+    return _header_labels
 
 
 def header_module_selection(values) -> dict:
     with _module_registry_lock:
         labels = module_values_to_ui_selectors(values)
-        ids = {_module_path_to_selector[os.path.normcase(path)]: key for key, path in _header_module_paths().items()}
+        ids = {label: key for key, label in _header_module_labels().items()}
         choices = [(label, ids[label]) if isinstance(label, str) else label for label in module_dropdown_choices()]
         return {"value": [ids.get(label, label) for label in labels], "choices": choices}
 
@@ -765,10 +765,10 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
 
 def _loading_module_path(value: str, additions: dict[str, str] | None) -> str:
     if value.startswith("module:"):
-        path = _header_module_paths().get(value)
-        if path is None:
+        label = _header_module_labels().get(value)
+        if label is None:
             raise ModuleResolutionError(value, "missing")
-        return path
+        return os.fspath(module_list[label])
     if "/" not in value and "\\" not in value:
         return resolve_module_value(value)
 
@@ -951,16 +951,19 @@ def forge_main_entry():
 
 
 def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: str, ui_forge_preset: str):
-    resolved_modules = resolve_loading_modules(ui_vae)
-    if sd_models.get_closet_checkpoint_match(ui_checkpoint) is None:
-        raise ValueError("The selected checkpoint is not available; refresh the model list and reselect it")
+    if ui_vae:
+        ensure_module_registry()
+    with _module_scan_lock:
+        resolved_modules = resolve_loading_modules(ui_vae)
+        if sd_models.get_closet_checkpoint_match(ui_checkpoint) is None:
+            raise ValueError("The selected checkpoint is not available; refresh the model list and reselect it")
 
-    _module_setting_changes(resolved_modules, ui_forge_preset)
-    shared.opts.set("forge_preset", ui_forge_preset)
-    dtype_change(ui_forge_unet_dtype, ui_forge_preset, save=False, refresh=False)
-    modules_change(resolved_modules, ui_forge_preset, save=False, refresh=False)
-    checkpoint_change(ui_checkpoint, ui_forge_preset, save=False, refresh=False)
-    shared.opts.save(shared.config_filename)
+        _module_setting_changes(resolved_modules, ui_forge_preset)
+        shared.opts.set("forge_preset", ui_forge_preset)
+        dtype_change(ui_forge_unet_dtype, ui_forge_preset, save=False, refresh=False)
+        _apply_loading_modules(resolved_modules, ui_forge_preset, save=False, refresh=False)
+        checkpoint_change(ui_checkpoint, ui_forge_preset, save=False, refresh=False)
+        shared.opts.save(shared.config_filename)
     refresh_model_loading_parameters()
 
 
