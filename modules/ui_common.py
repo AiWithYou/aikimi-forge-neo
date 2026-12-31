@@ -300,9 +300,17 @@ def create_output_panel(tabname, outdir, toprow=None):
                 res.html_log = gr.HTML(elem_id=f"html_log_{tabname}")
 
             res.saved_paths = gr.State(value=[]) if tabname == "extras" else res.generation_info
+
+            def open_selected_folder(images, index, paths):
+                if tabname == "extras" and isinstance(index, int) and index >= 0:
+                    # Only the gallery row was sliced in the browser; gr.State still holds all paths.
+                    paths = paths[index : index + 1] if isinstance(paths, list) else None
+                    index = 0
+                open_folder(shared.opts.outdir_samples or outdir, images, index, paths)
+
             open_folder_button.click(
-                fn=lambda images, index, paths: open_folder(shared.opts.outdir_samples or outdir, images, index, paths),
-                _js="(images, index, paths) => [images, selected_gallery_index(), paths]",
+                fn=open_selected_folder,
+                _js=f"(images, _, paths) => galleryFolderInputs({json.dumps(res.gallery.elem_id)}, images, paths)",
                 inputs=[res.gallery, open_folder_button, res.saved_paths],
                 outputs=[],
                 preprocess=False,
