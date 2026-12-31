@@ -262,6 +262,7 @@ function setup() {
         };
     }
     const gallery = element(), container = {id: "txt2img_gallery_container", parentNode: element()};
+    gallery.classList.contains = name => name === "gradio-gallery";
     container.parentNode.appendChild(container);
     const state = {
         gallery, container, timers, requests, events, images, ends: 0, locks: 0, releases: 0,
@@ -305,7 +306,7 @@ function setup() {
         },
     };
     vm.runInNewContext(source, context);
-    return Object.assign(state, {opts: context.opts, document: context.document});
+    return Object.assign(state, {context, opts: context.opts, document: context.document});
 }
 """
 
@@ -380,6 +381,47 @@ for (const {detail} of updates) {
     assert.equal(detail.response.progress, 0.5);
     assert.equal("live_preview" in detail.response, false);
 }
+""")
+
+    def test_lightbox_binds_once_per_gallery_preview_without_scanning_on_updates(self):
+        self.run_script(r"""
+const s = setup(), scans = [], bindings = [], updates = [];
+const modal = {offsetParent: null};
+s.document.addEventListener = () => {};
+s.document.getElementById = () => modal;
+s.document.querySelectorAll = selector => { scans.push(selector); return []; };
+s.context.gradioApp = () => s.document;
+s.context.selected_gallery_button = () => null;
+s.context.onAfterUiUpdate = callback => updates.push(callback);
+vm.runInNewContext(fs.readFileSync("javascript/imageviewer.js", "utf8"), s.context);
+s.context.setupImageForLightbox = element => bindings.push(element);
+
+for (const update of updates) update();
+assert.deepEqual(scans, []);
+s.reply = () => ({active: true, live_preview: "frame" + s.requests.length});
+s.start();
+s.images.shift().onload();
+const first = s.gallery.firstElementChild;
+assert.deepEqual(bindings, [first]);
+s.until(501);
+s.images.shift().onload();
+for (const update of updates) update();
+assert.deepEqual(bindings, [first]);
+assert.deepEqual(scans, []);
+
+modal.offsetParent = {};
+s.opts.js_live_preview_in_modal_lightbox = true;
+s.document.querySelectorAll = selector => selector === ".livePreview > img" ? first.children : [];
+for (const update of updates) update();
+assert.equal(modal.src, "frame2");
+
+s.start("another");
+s.images.shift().onload();
+assert.notEqual(s.gallery.firstElementChild, first);
+assert.equal(bindings[1], s.gallery.firstElementChild);
+s.start("video", s.document.createElement("div"));
+s.images.shift().onload();
+assert.equal(bindings.length, 2);
 """)
 
     def test_all_exit_paths_stop_polling_and_release_wake_lock(self):
