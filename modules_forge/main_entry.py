@@ -3,6 +3,7 @@ import logging
 import os.path
 import threading
 from collections import Counter, defaultdict
+from functools import wraps
 from pathlib import Path
 
 import gradio as gr
@@ -389,6 +390,31 @@ def module_dropdown_choices() -> list[str | tuple[str, str]]:
     return choices
 
 
+class HeaderModuleDropdown(gr.Dropdown):
+    is_template = True
+
+    @wraps(gr.Dropdown.__init__)
+    def __init__(self, choices=None, **kwargs):
+        # Gradio rebuilds the session component even for a late initial response.
+        if kwargs.get("render") is False and not kwargs.get("allow_custom_value"):
+            choices = header_module_selection([])["choices"]
+        super().__init__(choices=choices, **kwargs)
+
+    def preprocess(self, payload):
+        if self.allow_custom_value:
+            return super().preprocess(payload)
+
+        # Another session may have refreshed the registry since this one rendered.
+        with _module_registry_lock:
+            labels = _header_module_labels()
+            if isinstance(payload, list) and all(
+                isinstance(value, str) and (value in labels or value in _unresolved_module_choices)
+                for value in payload
+            ):
+                return payload
+        raise gr.Error("VAE / Text Encoder の一覧を更新し、選び直してください。")
+
+
 def module_infotext_reference(value: object) -> str:
     try:
         path = resolve_module_value(value)
@@ -569,7 +595,7 @@ def make_checkpoint_manager_ui():
         refresh_button = gr.Button("一覧を更新", elem_id="forge_refresh_checkpoint", scale=0, min_width=105)
     with gr.Accordion("モデル詳細", open=False, elem_id="forge_model_details"):
         local_input = not shared.cmd_opts.webui_is_non_local
-        ui_vae = gr.Dropdown(
+        ui_vae = HeaderModuleDropdown(
             label="VAE / Text Encoder" + (" · フルパスも入力可" if local_input else ""),
             **module_selection, multiselect=True, allow_custom_value=local_input,
             elem_id="setting_sd_modules", elem_classes=["model_selection"],
