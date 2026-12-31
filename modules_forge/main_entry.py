@@ -91,6 +91,13 @@ def _normalize_module_path(value: os.PathLike | str) -> str:
     return os.path.normcase(_canonical_module_path(value))
 
 
+def _module_path_and_key(original: str) -> tuple[str, str]:
+    canonical = _canonical_module_path(original)
+    # A changed path can resolve further on a second pass through links.
+    key = os.path.normcase(canonical) if canonical == original else _normalize_module_path(canonical)
+    return canonical, key
+
+
 def _normalized_extensions(extensions) -> set[str]:
     return {
         str(extension).casefold() if str(extension).startswith(".") else f".{str(extension).casefold()}"
@@ -155,9 +162,8 @@ def _scan_module_registry(module_roots: list[tuple[str, str]], extensions) -> No
     seen_paths = set()
     for root_index, (root_label, root) in enumerate(module_roots):
         canonical_root = _canonical_module_path(root)
-        for full_path in find_files_with_extensions(canonical_root, extensions):
-            full_path = _canonical_module_path(full_path)
-            normalized = _normalize_module_path(full_path)
+        for value in find_files_with_extensions(canonical_root, extensions):
+            full_path, normalized = _module_path_and_key(value)
             if normalized in seen_paths:
                 continue
             seen_paths.add(normalized)
@@ -168,9 +174,8 @@ def _scan_module_registry(module_roots: list[tuple[str, str]], extensions) -> No
     from modules_forge.local_assets import library
 
     for value in library().get("forge_module", []):
-        full_path = _canonical_module_path(value)
-        normalized = _normalize_module_path(full_path)
-        if os.path.isfile(full_path) and normalized not in seen_paths:
+        full_path, normalized = _module_path_and_key(value)
+        if normalized not in seen_paths and os.path.isfile(full_path):
             candidates.append(("Local", full_path, normalized, normalized))
             seen_paths.add(normalized)
     candidates.sort(key=lambda candidate: (portable_module_basename(candidate[1]).casefold(), candidate[0].casefold(), candidate[2]))

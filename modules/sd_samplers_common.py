@@ -356,6 +356,8 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
     sampling_cleanup(shared.sd_model.forge_objects.unet)
 
+    # A skip while rebuilding conditioning can leave model_wrap unset.
+    cfg_denoiser._refiner_checkpoint_changed = True
     del cfg_denoiser.model_wrap
     try:
         dynamic_args.loading_refiner = True

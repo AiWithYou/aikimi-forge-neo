@@ -708,6 +708,69 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
             self.assertTrue(any(selector.casefold() == "upper.safetensors" for selector in first))
             self.assertFalse(any("not-a-real-safetensors" in selector for selector in first))
 
+    def test_registry_resolves_unchanged_discovered_and_remembered_paths_once(self):
+        ui = self.main_entry
+        root = ui.local_assets.LIBRARY.parent.resolve()
+        discovered = root / "vae" / "found.sft"
+        remembered = root / "saved.sft"
+        discovered.parent.mkdir()
+        discovered.touch()
+        remembered.touch()
+        ui.local_assets.remember("forge_module", [str(remembered)])
+
+        with mock.patch.object(ui, "_canonical_module_path", wraps=ui._canonical_module_path) as resolve:
+            ui._rebuild_module_registry([("VAE", str(discovered.parent))])
+
+        files = (discovered, remembered)
+        self.assertEqual(resolve.call_args_list, [mock.call(str(p)) for p in (discovered.parent, *files)])
+        self.assertEqual(ui.module_list, {p.name: str(p) for p in files})
+        self.assertEqual(ui._module_path_to_selector, {os.path.normcase(str(p)): p.name for p in files})
+
+    def test_registry_only_checks_unseen_remembered_files(self):
+        ui = self.main_entry
+        root = ui.local_assets.LIBRARY.parent.resolve()
+        discovered = root / "found.sft"
+        missing = root / "missing.sft"
+        discovered.touch()
+        ui.local_assets.remember("forge_module", [str(discovered), str(missing)])
+
+        with mock.patch.object(os.path, "isfile", wraps=os.path.isfile) as isfile:
+            ui._rebuild_module_registry([("VAE", str(root))])
+
+        isfile.assert_called_once_with(str(missing))
+        self.assertEqual(ui.module_list, {discovered.name: str(discovered)})
+
+    def test_registry_keeps_first_path_but_resolves_changed_paths_again_for_the_key(self):
+        ui = self.main_entry
+        # Even a case-only change can be followed by a different link target.
+        paths = {"a.sft": "A.sft", "A.sft": "first.sft", "alias.sft": "B.sft", "B.sft": "second.sft"}
+        ui.local_assets.remember("forge_module", ["alias.sft"])
+        with (
+            mock.patch.object(ui, "find_files_with_extensions", return_value=["a.sft"]),
+            mock.patch.object(ui, "_canonical_module_path", side_effect=lambda path: paths.get(path, path)),
+            mock.patch.object(os.path, "isfile", return_value=True) as isfile,
+        ):
+            ui._rebuild_module_registry([("VAE", ".")])
+            self.assertEqual(ui.module_values_to_ui_selectors(["A.sft", "B.sft"]), ["A.sft", "B.sft"])
+
+        isfile.assert_called_once_with("B.sft")
+        self.assertEqual(ui.module_list, {"A.sft": "A.sft", "B.sft": "B.sft"})
+        self.assertEqual(ui._module_path_to_selector, {"first.sft": "A.sft", "second.sft": "B.sft"})
+
+    def test_registry_propagates_resolution_and_unseen_file_check_errors(self):
+        ui = self.main_entry
+        ui.local_assets.remember("forge_module", ["saved.sft"])
+        with (
+            mock.patch.object(ui, "_canonical_module_path", side_effect=["alias.sft", OSError("resolve")]),
+            self.assertRaisesRegex(OSError, "resolve"),
+        ):
+            ui._rebuild_module_registry([])
+        with (
+            mock.patch.object(os.path, "isfile", side_effect=OSError("check")),
+            self.assertRaisesRegex(OSError, "check"),
+        ):
+            ui._rebuild_module_registry([])
+
     def test_registry_persists_the_canonical_path_instead_of_a_short_alias(self):
         short_root = os.fspath(Path("RUNNER~1") / "modules")
         canonical_root = os.fspath(Path("runneradmin") / "modules")

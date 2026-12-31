@@ -863,9 +863,20 @@ def create_infotext(p: "StableDiffusionProcessing", all_prompts, all_seeds, all_
 need_global_unload = False
 
 
+def _release_refiner_sampler(p: StableDiffusionProcessing) -> bool:
+    """Drop the old model wrappers before checkpoint reload collects unused weights."""
+    cfg = getattr(getattr(p, "sampler", None), "model_wrap_cfg", None)
+    if getattr(cfg, "_refiner_checkpoint_changed", False) is not True:
+        return False
+
+    p.sampler = None
+    return True
+
+
 def manage_model_and_prompt_cache(p: StableDiffusionProcessing):
     global need_global_unload
 
+    _release_refiner_sampler(p)
     p.sd_model, just_reloaded = forge_model_reload()
 
     if need_global_unload and not just_reloaded:
@@ -1038,8 +1049,10 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
             if state.interrupted or state.stopping_generation:
                 break
 
+            released_refiner_sampler = False
             if not getattr(p, "txt2img_upscale", False) or p.hr_checkpoint_name is None:
                 # hiresfix quickbutton may not need reload of firstpass model
+                released_refiner_sampler = _release_refiner_sampler(p)
                 sd_models.forge_model_reload()  # model can be changed for example by refiner, hiresfix
 
             p.sd_model.forge_objects = p.sd_model.forge_objects_original.shallow_copy()
@@ -1052,6 +1065,9 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
             _shape = (latent_channels, 1, p.height // opt_f, p.width // opt_f) if shared.sd_model.is_wan else (latent_channels, p.height // opt_f, p.width // opt_f)
 
             p.rng = rng.ImageRNG(_shape, p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, seed_resize_from_h=p.seed_resize_from_h, seed_resize_from_w=p.seed_resize_from_w)
+
+            if released_refiner_sampler and isinstance(p, StableDiffusionProcessingImg2Img):
+                p.sampler = sd_samplers.create_sampler(p.sampler_name, p.sd_model)
 
             if p.scripts is not None:
                 p.scripts.before_process_batch(p, batch_number=n, prompts=p.prompts, seeds=p.seeds, subseeds=p.subseeds)
