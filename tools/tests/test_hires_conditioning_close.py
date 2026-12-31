@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import unittest
 import weakref
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,6 +49,40 @@ class HiresConditioningCloseTests(unittest.TestCase):
     def condition(self, p, prompt):
         cache = p.cached_hr_uc if prompt == "negative" else p.cached_hr_c
         return p.get_conds_with_caching(self.encode, prompt, 8, [cache], {})
+
+    def test_failed_capture_keeps_the_shared_hires_entry_reusable(self):
+        other = copy(self.p)
+        self.model.get_conditioning_cache_state = lambda prompt: [prompt]
+        first = self.condition(self.p, "first")
+
+        def fail_capture(prompt):
+            self.params["TI"] = prompt
+            raise RuntimeError("capture failed")
+
+        self.model.get_conditioning_cache_state = fail_capture
+        with self.assertRaisesRegex(RuntimeError, "capture failed"):
+            self.condition(other, "second")
+        self.assertEqual(self.p.cached_hr_c, ["first", first, {"Emphasis": "first"}, ["first"]])
+        self.assertEqual(self.model.extra_generation_params, {"Emphasis": "first"})
+        self.assertEqual(self.params, {})
+
+        self.model.extra_generation_params.clear()
+        self.model.restore_conditioning_cache_state = Mock()
+        self.assertIs(self.condition(other, "first"), first)
+        self.model.restore_conditioning_cache_state.assert_called_once_with("first", ["first"])
+        self.assertEqual(self.model.extra_generation_params, {"Emphasis": "first"})
+        self.assertEqual(self.encodes, ["first", "second"])
+
+    def test_failed_encode_does_not_leak_metadata_into_the_next_condition(self):
+        def fail_encode(*_args):
+            self.params["TI"] = "partial"
+            raise RuntimeError("encode failed")
+
+        with self.assertRaisesRegex(RuntimeError, "encode failed"):
+            self.p.get_conds_with_caching(fail_encode, "failed", 8, [self.p.cached_hr_c], {})
+        self.assertEqual(self.params, {})
+        self.condition(self.p, "next")
+        self.assertEqual(self.model.extra_generation_params, {"Emphasis": "next"})
 
     def test_retained_processing_releases_both_conditions_and_resets_independent_slots(self):
         self.model.get_conditioning_cache_state = lambda prompt: [_Condition()] if prompt == "positive" else None
