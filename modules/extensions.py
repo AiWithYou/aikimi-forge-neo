@@ -4,7 +4,9 @@ import configparser
 import dataclasses
 import os
 import re
+import stat
 import threading
+from contextlib import nullcontext
 
 from rich import print
 
@@ -147,7 +149,7 @@ class Extension:
         try:
             git_path = os.path.join(self.path, ".git")
             # Worktree/submodule refs change outside their stable .git pointer.
-            if os.path.isfile(git_path):
+            if stat.S_ISREG(os.stat(git_path).st_mode):
                 d = read_from_repo()
             else:
                 d = cache.cached_data_for_file("extensions-git", self.name, git_path, read_from_repo)
@@ -231,6 +233,29 @@ class Extension:
         repo.git.fetch(all=True)
         repo.git.reset(commit, hard=True)
         self.have_info_from_repo = False
+
+
+def _git_metadata_scope(snapshot):
+    candidates = [ext for ext in snapshot if not ext.is_builtin and not ext.have_info_from_repo]
+    if len(candidates) < 2:
+        return nullcontext()
+
+    found = False
+    for ext in candidates:
+        if os.path.isdir(os.path.join(ext.path, ".git")):
+            if found:
+                return cache.cache("extensions-git").connection_scope()
+            found = True
+    return nullcontext()
+
+
+def read_extensions_git_metadata() -> tuple[Extension, ...]:
+    snapshot = tuple(extensions)
+    with _git_metadata_scope(snapshot):
+        # An update may reset a previously loaded extension while we read earlier ones.
+        for ext in snapshot:
+            ext.read_info_from_repo()
+    return snapshot
 
 
 def list_extensions():

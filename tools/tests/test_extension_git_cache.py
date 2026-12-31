@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -46,6 +47,7 @@ class ExtensionGitCacheTests(unittest.TestCase):
             {"Extension"},
             {
                 "os": os,
+                "stat": stat,
                 "threading": threading,
                 "Repo": Repo,
                 "cache": SimpleNamespace(cached_data_for_file=self.cache_reader),

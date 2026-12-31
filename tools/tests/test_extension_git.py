@@ -1,18 +1,149 @@
 """Exercise extension Git operations against disposable local repositories."""
 
+import json
 import os
+import sqlite3
 import tempfile
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import git
 
 import modules.shared  # noqa: F401 -- initialize Forge before UI imports
-from modules import extensions, launch_utils, ui_extensions
+from modules import cache, extensions, launch_utils, ui_extensions
 from modules.gitpython_hack import Repo
+from tools.tests.test_runtime_efficiency import load_definitions
+
+
+class ExtensionGitListTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(cache, "cache_dir", str(self.root / "cache")))
+        self.enterContext(patch.object(cache, "caches", {}))
+        self.items = self.enterContext(patch.object(extensions, "extensions", []))
+        self.enterContext(patch.object(extensions, "list_extensions"))
+        self.enterContext(patch.object(extensions.Extension, "do_read_info_from_repo", self.read_repo))
+
+    @staticmethod
+    def read_repo(ext):
+        ext.remote = f"https://example.invalid/{ext.name}"
+
+    def add(self, name, *, git_dir=True, **kwargs):
+        path = self.root / name
+        path.mkdir()
+        if git_dir:
+            (path / ".git").mkdir()
+        ext = extensions.Extension(name, str(path), **kwargs)
+        self.items.append(ext)
+        return ext
+
+    def api_list(self):
+        api = load_definitions("modules/api/api.py", {"Api"}, {"Depends": Mock(), "HTTPBase": Mock()})["Api"]
+        return api.get_extensions_list(None)
+
+    def test_preload_and_api_each_open_one_connection_and_stop_probing_after_two_directories(self):
+        store = cache.cache("extensions-git")
+        for name in ("a", "b", "c"):
+            self.add(name)
+        with (
+            patch.object(store, "_connect", wraps=store._connect) as connect,
+            patch.object(extensions, "os", wraps=os) as fs,
+        ):
+            ui_extensions.preload_extensions_git_metadata()
+            connect.assert_called_once()
+            self.assertEqual(fs.path.isdir.call_count, 2)
+            for ext in self.items:
+                ext.have_info_from_repo = False
+                ext.do_read_info_from_repo = Mock(side_effect=AssertionError("lost cache hit"))
+            connect.reset_mock()
+            self.assertEqual([row["name"] for row in self.api_list()], ["a", "b", "c"])
+            connect.assert_called_once()
+
+    def test_builtin_loaded_pointer_and_missing_do_not_create_a_cache(self):
+        builtin = self.add("builtin", is_builtin=True)
+        loaded = self.add("loaded")
+        loaded.have_info_from_repo = True
+        pointer = self.add("pointer", git_dir=False)
+        (self.root / "pointer" / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+        missing = self.add("missing", git_dir=False)
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            ui_extensions.preload_extensions_git_metadata()
+            connect.assert_not_called()
+        self.assertEqual((builtin.status, loaded.status, pointer.status, missing.status), ("", "", "unknown", "unknown"))
+        self.assertTrue(pointer.have_info_from_repo)
+        self.assertFalse(missing.have_info_from_repo)
+        (self.root / "missing" / ".git").mkdir()
+        store = cache.cache("extensions-git")
+        with (
+            patch.object(store, "connection_scope", wraps=store.connection_scope) as scope,
+            patch.object(extensions, "os", wraps=os) as fs,
+        ):
+            ui_extensions.preload_extensions_git_metadata()
+            scope.assert_not_called()
+            fs.path.isdir.assert_not_called()
+            fs.stat.assert_called_once_with(str(self.root / "missing" / ".git"))
+        self.assertTrue(missing.have_info_from_repo)
+
+    def test_api_keeps_order_and_reads_an_extension_reset_during_the_scan(self):
+        first = self.add("first")
+        disabled = self.add("disabled", enabled=False)
+        disabled.have_info_from_repo = True
+        disabled.status = "latest"
+        self.add("missing", git_dir=False)
+        self.add("last")
+
+        def refresh():
+            self.read_repo(first)
+            disabled.have_info_from_repo = False
+            self.items.clear()
+
+        first.do_read_info_from_repo = refresh
+        self.assertEqual(
+            [(row["name"], row["enabled"]) for row in self.api_list()],
+            [("first", True), ("disabled", False), ("last", True)],
+        )
+        self.assertEqual(disabled.status, "latest")
+
+    def test_other_thread_can_read_committed_entries_and_replace_the_next_one(self):
+        store = cache.cache("extensions-git")
+        first, second = self.add("first"), self.add("second")
+        second.read_info_from_repo()
+        second.have_info_from_repo = False
+
+        def update():
+            self.assertEqual(store[first.name]["value"]["remote"], first.remote)
+            entry = store[second.name]
+            entry["value"]["version"] = "updated"
+            store[second.name] = entry
+
+        read = second.read_info_from_repo
+
+        def read_after_update():
+            pool.submit(update).result(timeout=5)
+            read()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second.read_info_from_repo = read_after_update
+            ui_extensions.preload_extensions_git_metadata()
+        self.assertEqual(second.version, "updated")
+
+    def test_corrupt_entry_propagates_in_order_and_allows_retry(self):
+        store = cache.cache("extensions-git")
+        first, broken, last = self.add("first"), self.add("broken"), self.add("last")
+        with closing(store._connect()) as connection, connection:
+            connection.execute("INSERT INTO metadata VALUES (?, ?)", (store._key(broken.name), "{"))
+        with self.assertRaises(json.JSONDecodeError):
+            ui_extensions.preload_extensions_git_metadata()
+        self.assertIn(first.name, store)
+        self.assertFalse(broken.have_info_from_repo)
+        self.assertFalse(last.have_info_from_repo)
+        del store[broken.name]
+        ui_extensions.preload_extensions_git_metadata()
+        self.assertTrue(all(ext.have_info_from_repo for ext in self.items))
 
 
 class ExtensionGitTests(unittest.TestCase):

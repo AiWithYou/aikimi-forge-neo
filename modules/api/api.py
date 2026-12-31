@@ -1034,9 +1034,7 @@ class Api:
 
         extensions.list_extensions()
         ext_list = []
-        for ext in extensions.extensions:
-            ext: extensions.Extension
-            ext.read_info_from_repo()
+        for ext in extensions.read_extensions_git_metadata():
             if ext.remote is not None:
                 ext_list.append(
                     {
