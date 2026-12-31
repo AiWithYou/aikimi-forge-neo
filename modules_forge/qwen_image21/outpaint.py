@@ -110,18 +110,14 @@ def _align_axis(size: int, before: int, after: int, label: str) -> tuple[int, in
     return before, after
 
 
-def prepare(
+def prepare_source(
     source: Image.Image,
     left: int = 128,
     top: int = 128,
     right: int = 128,
     bottom: int = 128,
-) -> tuple[Image.Image, Image.Image, Plan]:
-    """Return an independent original, gray RGB reference, and aligned geometry.
-
-    Transparent source pixels are shown over gray *only* in the model reference.
-    The untouched RGBA snapshot is used again when stitching.
-    """
+) -> tuple[Image.Image, Plan]:
+    """Return an independent, normalized original and its validated geometry."""
     pads = [
         _integer(value, name, 0, MAX_SIDE)
         for name, value in zip(
@@ -136,12 +132,27 @@ def prepare(
     top, bottom = _align_axis(source.height, top, bottom, "高さ")
     plan = Plan(source.width, source.height, left, top, right, bottom)
     plan.validate()
+    return source, plan
+
+
+def reference_image(original: Image.Image, plan: Plan) -> Image.Image:
+    """Render a prepared source over gray, leaving its alpha intact for stitching."""
     canvas = Image.new("RGB", plan.size, (128, 128, 128))
-    if source.mode == "RGBA":
-        canvas.paste(source, (left, top), source.getchannel("A"))
-    else:
-        canvas.paste(source, (left, top))
-    return source, canvas, plan
+    mask = original.getchannel("A") if original.mode == "RGBA" else None
+    canvas.paste(original, (plan.left, plan.top), mask)
+    return canvas
+
+
+def prepare(
+    source: Image.Image,
+    left: int = 128,
+    top: int = 128,
+    right: int = 128,
+    bottom: int = 128,
+) -> tuple[Image.Image, Image.Image, Plan]:
+    """Return an independent original, gray RGB reference, and aligned geometry."""
+    original, plan = prepare_source(source, left, top, right, bottom)
+    return original, reference_image(original, plan), plan
 
 
 def recipe(plan: Plan, version: str = "v2", scene: str = "") -> dict:
