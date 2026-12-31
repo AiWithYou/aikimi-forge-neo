@@ -1,6 +1,5 @@
 import html
 import os
-from contextvars import ContextVar
 
 from modules import sd_models, shared, ui_extra_networks
 from modules.ui_extra_networks_checkpoints_user_metadata import CheckpointUserMetadataEditor
@@ -11,7 +10,6 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
         super().__init__("Checkpoints")
 
         self.allow_prompt = False
-        self._listed_checkpoint = ContextVar("listed_checkpoint", default=None)
 
     def refresh(self):
         shared.refresh_checkpoints()
@@ -28,8 +26,7 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
         item["onclick"] = self._checkpoint_onclick(lookup_name, item["user_metadata"])
 
     def create_item(self, name, index=None, enable_filter=True, possible_directories=None):
-        entry = self._listed_checkpoint.get()
-        checkpoint = entry[1] if entry is not None and entry[0] == name else sd_models.checkpoint_aliases.get(name)
+        checkpoint = sd_models.checkpoint_aliases.get(name)
         if checkpoint is None:
             return
 
@@ -39,7 +36,7 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
             search_terms.append(checkpoint.sha256)
 
         item = {
-            "_checkpoint_lookup_name": name,
+            "_checkpoint_lookup_name": checkpoint._abspath,
             "name": checkpoint.name_for_extra,
             "filename": checkpoint.filename,
             "shorthash": checkpoint.shorthash,
@@ -56,18 +53,20 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
     def list_items(self):
         checkpoints = sd_models.checkpoints_list
         possible_directories = self.allowed_directories_for_previews()
-        for index, (name, checkpoint) in enumerate(checkpoints.items()):
-            title = getattr(checkpoint, "title", name)
-            if name != title and name != os.path.abspath(checkpoint.filename):
-                name = title
-            # Keep the extension hook's signature and bind only this call to the captured entry.
-            token = self._listed_checkpoint.set((name, checkpoint))
-            try:
+        for index, checkpoint in enumerate(checkpoints.values()):
+            # Keep the extension hook's title argument when unambiguous. If a
+            # refresh changes this item during preview lookup, retry it once.
+            for _ in range(2):
+                aliases = sd_models.checkpoint_aliases
+                current = aliases.get(checkpoint._path_key)
+                if current is None:
+                    break
+                name = current.title if aliases.get(current.title) is current else current._abspath
                 item = self.create_item(name, index, possible_directories=possible_directories)
-            finally:
-                self._listed_checkpoint.reset(token)
-            if item is not None:
-                yield item
+                if sd_models.checkpoint_aliases.get(name) is current:
+                    if item is not None:
+                        yield item
+                    break
 
     def allowed_directories_for_previews(self):
         return [v for v in (*shared.cmd_opts.ckpt_dirs, sd_models.model_path) if os.path.isdir(str(v))]

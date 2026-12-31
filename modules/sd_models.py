@@ -285,23 +285,23 @@ def get_closet_checkpoint_match(search_string):
     if os.path.isabs(search_string):
         return aliases.get(os.path.normcase(os.path.abspath(search_string)))
 
-    search_string_without_checksum = re_strip_checksum.sub("", search_string)
-    if not search_string_without_checksum:
+    name = re_strip_checksum.sub("", search_string)
+    if not name:
         return None
-    if search_string_without_checksum in aliases:
-        return aliases[search_string_without_checksum]
+    if name != search_string:
+        # A move can invalidate the path-based cache. Match the full filename
+        # and the recorded checksum before considering a unique old name.
+        candidates = [
+            info for info in listed.values()
+            if info.name == name or info.name.endswith(os.sep + name) or info.name_for_extra == name
+        ]
+        if not candidates:
+            return aliases.get(name)
+        suffix = search_string[len(name):]
+        matches = [info for info in candidates if info.name + suffix in info.ids] or candidates
+        return matches[0] if len(matches) == 1 else None
 
-    found = sorted([info for info in listed.values() if search_string in info.title], key=lambda x: len(x.title))
-    if found:
-        return found[0]
-
-    found = sorted(
-        [info for info in listed.values() if search_string_without_checksum in info.title], key=lambda x: len(x.title)
-    )
-    if found:
-        return found[0]
-
-    return None
+    return min((info for info in listed.values() if name in info.title), key=lambda x: len(x.title), default=None)
 
 
 def model_hash(filename):

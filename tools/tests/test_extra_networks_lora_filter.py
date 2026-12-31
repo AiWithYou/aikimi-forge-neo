@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import unittest
 from contextlib import ExitStack
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -88,26 +87,34 @@ class ExtraNetworksPageTests(unittest.TestCase):
         self.page.allowed_directories_for_previews = lambda: [str(self.root)]
         self.page.list_items = Mock(return_value=[self.item])
 
+    def publish_checkpoints(self, *entries):
+        self.sd_models.checkpoints_list = {item.title: item for item in entries}
+        aliases = self.sd_models.checkpoints_list.copy()
+        for item in entries:
+            aliases[item._abspath] = aliases[item._path_key] = item
+        self.sd_models.checkpoint_aliases = aliases
+
     def checkpoint_page(self, *models):
         checkpoints = {}
         for model in models:
+            model.parent.mkdir(parents=True, exist_ok=True)
             model.touch()
-            title = f"{model.name} [abc]"
+            short = "def" if f"{model.name} [abc]" in checkpoints else "abc"
+            title = f"{model.name} [{short}]"
             checkpoints[title] = SimpleNamespace(
                 title=title,
                 name_for_extra=model.stem,
                 filename=str(model),
-                sha256="abc123",
-                shorthash="abc",
+                _abspath=str(model),
+                _path_key=os.path.normcase(str(model)),
+                sha256=short + "123",
+                shorthash=short,
                 metadata={},
             )
         module = load_definitions(
             ROOT / "modules/ui_extra_networks_checkpoints.py",
             {"ExtraNetworksPageCheckpoints"},
-            ContextVar=ContextVar,
-            sd_models=SimpleNamespace(
-                checkpoints_list=checkpoints, checkpoint_aliases=checkpoints, model_path=str(self.root)
-            ),
+            sd_models=SimpleNamespace(model_path=str(self.root)),
             ui_extra_networks=self.module,
             shared=self.module.shared,
             os=os,
@@ -115,6 +122,7 @@ class ExtraNetworksPageTests(unittest.TestCase):
         )
         page = module.ExtraNetworksPageCheckpoints()
         self.sd_models = module.sd_models
+        self.publish_checkpoints(*checkpoints.values())
         self.module.extra_pages.append(page)
         return page
 
@@ -134,17 +142,50 @@ class ExtraNetworksPageTests(unittest.TestCase):
         old_title = "two.ckpt [abc]"
         info = self.sd_models.checkpoints_list[old_title]
         info.title, info.shorthash, info.sha256 = "two.ckpt [def]", "def", "def456"
-        current = {entry.title: entry for entry in self.sd_models.checkpoints_list.values()}
-        self.sd_models.checkpoints_list = self.sd_models.checkpoint_aliases = current
-        with patch.object(self.sd_models, "checkpoint_aliases", wraps=current) as aliases:
-            remaining = list(cards)
-        aliases.get.assert_not_called()
+        self.publish_checkpoints(*self.sd_models.checkpoints_list.values())
+        remaining = list(cards)
         self.assertEqual([card["filename"] for card in remaining], [str(second)])
         self.assertEqual(remaining[0]["shorthash"], "def")
-        self.assertIn(info.title, remaining[0]["onclick"])
+        self.assertIn(html.escape(self.module.quote_js(str(second))), remaining[0]["onclick"])
         self.assertEqual(calls, ["one.ckpt [abc]", info.title])
         self.assertIsNone(create(old_title))
         self.assertEqual(create(info.title, enable_filter=False)["filename"], str(second))
+
+    def test_checkpoint_listing_omits_a_deleted_namesake_on_refresh(self):
+        first = self.root / "one" / "model.ckpt"
+        second = self.root / "two" / "model.ckpt"
+        page = self.checkpoint_page(first, second)
+        cards = page.list_items()
+        kept = next(cards)
+        self.assertEqual(kept["filename"], str(first))
+        second.unlink()
+        self.publish_checkpoints(self.sd_models.checkpoint_aliases[str(first)])
+        self.assertEqual(list(cards), [])
+        self.assertEqual(kept["_checkpoint_lookup_name"], str(first))
+        self.assertIn(html.escape(self.module.quote_js(str(first))), kept["onclick"])
+
+    def test_checkpoint_listing_revalidates_an_item_after_the_extension_returns(self):
+        model = self.root / "changed.ckpt"
+        page = self.checkpoint_page(model)
+        create = page.create_item
+        original = self.sd_models.checkpoint_aliases[str(model)]
+        replacement = SimpleNamespace(**(vars(original) | {"metadata": {"kind": "new"}}))
+
+        def replace(*args, **kwargs):
+            item = create(*args, **kwargs)
+            self.publish_checkpoints(replacement)
+            return item
+
+        with patch.object(page, "create_item", replace):
+            self.assertEqual(next(page.list_items())["metadata"], replacement.metadata)
+
+        def remove(*args, **kwargs):
+            item = create(*args, **kwargs)
+            self.publish_checkpoints()
+            return item
+
+        with patch.object(page, "create_item", remove):
+            self.assertEqual(list(page.list_items()), [])
 
     def test_checkpoint_listing_reuses_metadata_and_preview_directories(self):
         names = ("custom", "legacy", "text", "plain")
@@ -181,7 +222,7 @@ class ExtraNetworksPageTests(unittest.TestCase):
                 for model in models:
                     item = page.items[model.stem]
                     modules = '["a.vae", "b.te"]' if model == models[0] else "null"
-                    onclick = html.escape(f'return selectCheckpoint("{model.name} [abc]", {modules})')
+                    onclick = html.escape(f"return selectCheckpoint({self.module.quote_js(str(model))}, {modules})")
                     self.assertEqual(pane.count(onclick), 2 if style == "Tree" else 1)
                     self.assertIn(page.create_item_html("txt2img", item, page.card_tpl), pane)
                     if style == "Tree":
@@ -202,14 +243,15 @@ class ExtraNetworksPageTests(unittest.TestCase):
         for request in read.call_args_list:
             self.assertIsNone(request.kwargs.get("lister"))
         card = json.loads(response.body)["html"]
-        self.assertIn(html.escape(f'return selectCheckpoint("{name}", ["new.vae"])'), card)
+        path_arg = self.module.quote_js(str(model))
+        self.assertIn(html.escape(f'return selectCheckpoint({path_arg}, ["new.vae"])'), card)
         self.assertIn('<span class="description">new</span>', card)
 
         # The uncached re-read must also update a previously created item.
         sidecar.write_text('{"vae_te": [], "description": "cleared"}', encoding="utf-8")
         item = page.items[name]
         page.read_user_metadata(item, use_cache=False)
-        self.assertEqual(item["onclick"], html.escape(f'return selectCheckpoint("{name}", null)'))
+        self.assertEqual(item["onclick"], html.escape(f"return selectCheckpoint({path_arg}, null)"))
         self.assertEqual(item["description"], "cleared")
 
     def test_item_renderers_reuse_an_explicitly_empty_directory_list(self):

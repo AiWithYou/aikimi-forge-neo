@@ -178,6 +178,31 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.assertIs(match(second.title), second)
         self.assertIs(match(second.filename), second)
 
+    def test_moved_model_hash_in_the_title_takes_precedence_over_a_different_namesake(self):
+        first = self.make_file(self.models)
+        second = self.make_file(self.models / "archive")
+        self.files = [str(first), str(second)]
+        sha = {str(first): "a" * 64, str(second): "b" * 64}
+        self.hashes.sha256_from_cache = lambda path, *_: sha[path]
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        self.assertEqual(match("model.ckpt [bbbbbbbbbb]").filename, str(second))
+        self.assertEqual(match("model.ckpt [aaaaaaaaaa]").filename, str(first))
+        self.assertEqual(match("model.ckpt").filename, str(first))
+
+    def test_unknown_hash_cannot_pick_the_wrong_namesake_or_a_filename_fragment(self):
+        first = self.make_file(self.models)
+        moved = self.make_file(self.models / "archive")
+        unrelated = self.make_file(self.models, "model.ckpt [bbbbbbbbbb] copy.ckpt")
+        self.files = [str(first), str(moved), str(unrelated)]
+        self.hashes.sha256_from_cache = lambda path, *_: "a" * 64 if path == str(first) else None
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        self.assertIsNone(match("model.ckpt [bbbbbbbbbb]"))
+        self.assertIsNone(match("model.ckpt [missing]"))
+        self.assertEqual(match("archive" + os.sep + "model.ckpt [missing]").filename, str(moved))
+        self.assertEqual(match("copy.ckpt").filename, str(unrelated))
+
     def test_same_path_registration_replaces_the_entry_and_detached_hash_stays_private(self):
         filename = str(self.make_file(self.models))
         first = self.checkpoint_info(filename)
