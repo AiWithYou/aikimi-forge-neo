@@ -14,18 +14,17 @@ from modules_forge.qwen_image21.outpaint_gui import canvas_markup, parse_canvas_
 
 
 class CanvasGuiTests(unittest.TestCase):
-    def test_zero_or_excess_padding_keeps_visual_editor_available(self):
+    def test_thumbnail_layout_depends_only_on_the_source(self):
         source = Image.new("RGB", (736, 512))
-        for pads in ((0, 0, 0, 0), (4096, 4096, 4096, 4096)):
-            html = canvas_markup(source, *pads)
-            self.assertIn('class="qoc-viewport"', html)
-            data = json.loads(unescape(re.search(r'data-layout="([^"]+)"', html)[1]))
-            self.assertEqual(data, {"w": 736, "h": 512, "pads": list(pads)})
-        self.assertEqual(canvas_markup(None, 0, 0, 0, 0), "")
+        html = canvas_markup(source)
+        self.assertIn('class="qoc-viewport"', html)
+        data = json.loads(unescape(re.search(r'data-layout="([^"]+)"', html)[1]))
+        self.assertEqual(data, {"w": 736, "h": 512})
+        self.assertEqual(canvas_markup(None), "")
 
     def test_thumbnail_does_not_resize_original_or_drop_alpha(self):
         source = Image.new("RGBA", (1536, 1024), (255, 0, 0, 0))
-        html = canvas_markup(source, 32, 0, 32, 0)
+        html = canvas_markup(source)
         data = re.search(r"data:image/png;base64,([^\"]+)", html)[1]
         with Image.open(io.BytesIO(base64.b64decode(data))) as thumb:
             self.assertEqual(thumb.size, (1024, 683))

@@ -1,6 +1,8 @@
 (function () {
     "use strict";
     const states = new WeakMap();
+    const canvasSelector = '#qwen21-outpaint-canvas .qoc';
+    let latestPads = null;
     let drag = null;
     let pendingFocus = null;
     let observedView = null;
@@ -64,6 +66,7 @@
         pendingFocus = root.contains(focus) && focus.matches('.qoc-h, .qoc-picture') ?
             (focus.dataset.h ? `[data-h="${focus.dataset.h}"]` : '.qoc-picture') : null;
         st.pads = st.pads.map(v => clamp(Math.round(v), 0, 4096));
+        latestPads = [...st.pads];
         render(root);
         const input = gradioApp().querySelector('#qwen21-outpaint-canvas-commit textarea, #qwen21-outpaint-canvas-commit input');
         if (!input) return;
@@ -71,14 +74,36 @@
         updateInput(input);
     }
 
+    // The image response can arrive after a preset or numeric edit. Never echo
+    // Gradio's own changes back through the commit input.
+    window.qwen21OutpaintMargins = (pads, sourceChanged = false) => {
+        if (!sourceChanged && latestPads?.every((v, i) => v === pads[i])) return;
+        latestPads = pads.map(v => Number.isFinite(v) ? clamp(Math.trunc(v), 0, 4096) : 0);
+        if (drag) releaseDrag();
+        if (sourceChanged) {
+            pendingFocus = null;
+            resizeObserver.disconnect();
+            observedView = null;
+            return;
+        }
+        gradioApp().querySelectorAll(canvasSelector).forEach(root => {
+            const st = states.get(root);
+            if (!st) return;
+            st.pads = [...latestPads];
+            render(root);
+        });
+    };
+
     function setup() {
-        gradioApp().querySelectorAll('#qwen21-outpaint-canvas .qoc').forEach(root => {
+        if (!latestPads) return;
+        gradioApp().querySelectorAll(canvasSelector).forEach(root => {
             if (drag?.root === root) return;
             const previous = states.get(root);
             if (previous?.serial === root.dataset.layout && root.querySelector('.qoc-frame')?.style.width &&
                 root.querySelector('.qoc-size')?.textContent) return;
             try {
                 const st = JSON.parse(root.dataset.layout);
+                st.pads = [...latestPads];
                 st.serial = root.dataset.layout;
                 states.set(root, st);
                 const view = root.querySelector('.qoc-viewport');
@@ -94,7 +119,7 @@
     }
 
     document.addEventListener('pointerdown', e => {
-        const root = e.target.closest?.('#qwen21-outpaint-canvas .qoc');
+        const root = e.target.closest?.(canvasSelector);
         const control = e.target.closest?.('.qoc-h, .qoc-picture');
         if (!root || !control || e.button !== 0 || !states.has(root)) return;
         const st = states.get(root);
@@ -127,21 +152,27 @@
         render(drag.root, false);
         e.preventDefault();
     });
-    function end(e, cancel = false) {
-        if (!drag || e.pointerId !== drag.pointer) return;
+    function releaseDrag() {
         const current = drag;
         drag = null;
         current.root.classList.remove('qoc-dragging');
-        if (current.control.hasPointerCapture(e.pointerId)) current.control.releasePointerCapture(e.pointerId);
+        if (current.control.hasPointerCapture(current.pointer)) current.control.releasePointerCapture(current.pointer);
+        return current;
+    }
+    function end(e, cancel = false) {
+        if (!drag || e.pointerId !== drag.pointer) return;
+        const current = releaseDrag();
         if (!current.root.isConnected) return;
-        if (cancel) states.get(current.root).pads = current.originalPads;
-        commit(current.root);
+        if (cancel) {
+            states.get(current.root).pads = current.originalPads;
+            render(current.root);
+        } else commit(current.root);
     }
     document.addEventListener('pointerup', e => end(e));
     document.addEventListener('pointercancel', e => end(e, true));
     window.addEventListener('blur', () => { if (drag) end({pointerId: drag.pointer}, true); });
     document.addEventListener('focusin', e => {
-        if (!e.target.closest?.('#qwen21-outpaint-canvas .qoc')) pendingFocus = null;
+        if (!e.target.closest?.(canvasSelector)) pendingFocus = null;
     });
     document.addEventListener('click', e => {
         const button = e.target.closest?.('#qwen21-outpaint-canvas .qoc button');
@@ -164,10 +195,15 @@
         commit(root);
     });
     document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && drag) {
+            e.preventDefault();
+            end({pointerId: drag.pointer}, true);
+            return;
+        }
         const button = e.target.closest?.('#qwen21-outpaint-canvas .qoc-h, #qwen21-outpaint-canvas .qoc-picture');
-        if (!button || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Escape'].includes(e.key)) return;
-        if (e.key === 'Escape') { if (drag) end({pointerId: drag.pointer}, true); return; }
+        if (!button || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
         const root = button.closest('.qoc'), st = states.get(root), mode = button.dataset.h || 'move';
+        if (!st) return;
         const step = e.shiftKey ? 128 : 32;
         const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
         const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;

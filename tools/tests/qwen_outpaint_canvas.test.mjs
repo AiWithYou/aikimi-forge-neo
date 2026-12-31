@@ -12,7 +12,7 @@ function editor(pads = [128, 128, 128, 128]) {
     const ratio = {dataset: {ratio: '1'}, setAttribute() {}};
     const frame = {style: {}}, picture = {style: {}}, view = {clientWidth: 1208, clientHeight: 824};
     const root = {
-        dataset: {layout: JSON.stringify({w: 736, h: 512, pads})}, classList: classes, isConnected: true,
+        dataset: {layout: JSON.stringify({w: 736, h: 512})}, classList: classes, isConnected: true,
         contains: () => false,
         querySelector: selector => ({'.qoc-viewport': view, '.qoc-frame': frame, '.qoc-picture': picture, '.qoc-size': output})[selector],
         querySelectorAll: selector => selector === '[data-ratio]' ? [ratio] : [],
@@ -22,17 +22,21 @@ function editor(pads = [128, 128, 128, 128]) {
         setPointerCapture() {}, hasPointerCapture() {return true;}, releasePointerCapture() {},
     };
     const target = {closest: selector => selector.includes('.qoc-h,') ? control : root};
-    const app = {querySelectorAll: () => [root], querySelector: () => input};
+    const app = {querySelectorAll: () => root.isConnected ? [root] : [], querySelector: () => input};
+    const window = {addEventListener: (name, fn) => {hooks[name] = fn;}};
     vm.runInNewContext(script, {
         console, document: {activeElement: null, addEventListener: (name, fn) => {events[name] = fn;}},
-        window: {addEventListener: (name, fn) => {hooks[name] = fn;}},
+        window,
         ResizeObserver: class {observe() {} disconnect() {}}, MutationObserver: class {observe() {}},
-        gradioApp: () => app, updateInput() {}, onUiLoaded: fn => fn(), onAfterUiUpdate: fn => {hooks.update = fn;},
+        gradioApp: () => app, updateInput() {}, onUiLoaded: fn => {hooks.load = fn;}, onAfterUiUpdate: fn => {hooks.update = fn;},
     });
+    window.qwen21OutpaintMargins(pads, true);
+    hooks.load();
     const pointer = (name, x = 0, y = 0) => events[name]({target, button: 0, pointerId: 1, clientX: x, clientY: y, preventDefault() {}});
     return {pointer, output, input, root, hooks, control, frame,
+        sync: (values, sourceChanged = false) => window.qwen21OutpaintMargins(values, sourceChanged),
         pads: () => JSON.parse(input.value).pads,
-        key: key => events.keydown({target: {closest: () => control}, key, shiftKey: false, preventDefault() {}}),
+        key: (key, focused = true) => events.keydown({target: {closest: () => focused ? control : null}, key, shiftKey: false, preventDefault() {}}),
     };
 }
 
@@ -59,10 +63,22 @@ test('keyboard source movement uses the same aligned boundary as dragging', () =
     assert.equal(e.output.textContent, '1152 × 768 px');
 });
 
-test('cancelling a source drag restores the original four margins', () => {
+test('cancelling a source drag restores the original four margins without committing', () => {
     const e = editor([128, 128, 268, 128]);
     e.pointer('pointerdown'); e.pointer('pointermove', 50, 20); e.pointer('pointercancel', 50, 20);
-    assert.deepEqual(e.pads(), [128, 128, 268, 128]);
+    assert.equal(e.input.value, undefined);
+    e.control.dataset.h = 'e';
+    e.key('ArrowRight');
+    assert.deepEqual(e.pads(), [128, 128, 300, 128]);
+});
+
+test('Escape cancels a drag even when focus stayed outside the canvas', () => {
+    const e = editor();
+    e.control.dataset.h = 'e';
+    e.pointer('pointerdown'); e.pointer('pointermove', 64, 0);
+    e.key('Escape', false); e.pointer('pointerup');
+    assert.equal(e.input.value, undefined);
+    assert.equal(e.output.textContent, '992 × 768 px');
 });
 
 test('recycled Gradio HTML is initialized again even with unchanged geometry', () => {
@@ -70,4 +86,53 @@ test('recycled Gradio HTML is initialized again even with unchanged geometry', (
     e.frame.style = {}; e.output.textContent = ''; e.hooks.update();
     assert.equal(e.output.textContent, '992 × 768 px');
     assert.ok(e.frame.style.width);
+});
+
+test('Gradio margins update the frame in left/top/right/bottom order without committing', () => {
+    const e = editor();
+    e.sync([64, 32, 192, 96]);
+    assert.equal(e.output.textContent, '992 × 640 px');
+    assert.equal(e.input.value, undefined);
+    e.control.dataset.h = 'w';
+    e.key('ArrowLeft');
+    assert.deepEqual(e.pads(), [96, 32, 192, 96]);
+});
+
+test('late image markup and recycled controls use the latest margins, even before first display', () => {
+    const e = editor();
+    e.root.isConnected = false;
+    e.sync([32, 64, 96, 160], true);
+    e.sync([64, 0, 32, 0]);
+    e.root.isConnected = true;
+    e.root.dataset.layout = JSON.stringify({w: 512, h: 512, pads: [32, 64, 96, 160]});
+    e.hooks.update();
+    assert.equal(e.output.textContent, '608 × 512 px');
+    e.sync([0, 0, 0, 0]);
+    e.frame.style = {}; e.output.textContent = ''; e.hooks.update();
+    assert.equal(e.output.textContent, '512 × 512 px');
+    assert.equal(e.input.value, undefined);
+});
+
+test('fractional, missing and invalid margins follow the thumbnail display limits', () => {
+    const e = editor();
+    e.control.dataset.h = 'w';
+    e.sync([32.9, null, -5, 4097]);
+    assert.equal(e.output.textContent, '768 × 4608 px · 約2 MP以内に調整');
+    e.key('ArrowLeft');
+    assert.deepEqual(e.pads(), [64, 0, 0, 4096]);
+    e.sync([NaN, Infinity, undefined, '']);
+    assert.equal(e.output.textContent, '736 × 512 px');
+});
+
+test('a changed margin or replacement source discards a drag without writing the old layout back', () => {
+    for (const changedSource of [false, true]) {
+        for (const event of ['pointerup', 'pointercancel']) {
+            const e = editor();
+            e.pointer('pointerdown'); e.pointer('pointermove', 60, 0);
+            e.sync(changedSource ? [128, 128, 128, 128] : [32, 0, 64, 0], changedSource);
+            e.pointer('pointermove', 80, 0); e.pointer(event);
+            assert.equal(e.input.value, undefined);
+            if (!changedSource) assert.equal(e.output.textContent, '832 × 512 px');
+        }
+    }
 });
