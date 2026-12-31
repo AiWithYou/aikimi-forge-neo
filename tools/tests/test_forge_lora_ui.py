@@ -219,7 +219,7 @@ class ForgeLoraUITests(unittest.TestCase):
         self.assertTrue(all(prompt.count("<lora:") == 2 for prompt in processing.all_prompts))
         self.assertEqual({entry.filename for entry in self.networks.available_networks.values()}, {first, second})
 
-    def test_alias_lookup_resolves_only_reached_filenames_once_per_generation(self):
+    def test_alias_lookup_skips_unrelated_regular_files_and_stops_at_the_first_match(self):
         prefix = self.create("Lora/prefix.safetensors")
         first = self.create("Lora/first.safetensors")
         second = self.create("Lora/second.safetensors")
@@ -237,7 +237,7 @@ class ForgeLoraUITests(unittest.TestCase):
                 self.picker.apply_selections(processing, [first, second], [[first, 1], [second, -0.5]])
                 self.assertEqual(processing.prompt, "portrait <lora:first:1> <lora:second:-0.5>")
         resolved = [call.args[0] for call in resolve.call_args_list]
-        self.assertEqual(resolved.count(Path(prefix)), 2)
+        self.assertNotIn(Path(prefix), resolved)
         self.assertNotIn(Path(tail), resolved)
 
     def test_alias_lookup_uses_current_registry_order_names_and_filenames(self):
@@ -317,6 +317,79 @@ class ForgeLoraUITests(unittest.TestCase):
         self.assertEqual(processing.prompt, "portrait <lora:first:1> <lora:prefix:-0.5>")
         self.assertEqual(registry["first"].filename, first)
         self.assertEqual(registry["prefix"].filename, second)
+
+    def test_alias_lookup_rechecks_a_parent_after_a_sibling_in_the_same_search(self):
+        guard = self.create("registered/guard.safetensors")
+        prefix = self.create("registered/b.safetensors")
+        first = self.create("selected/a.safetensors")
+        second = self.create("selected/b.safetensors")
+        registry = self.networks.available_networks
+        calls = iter([False, True])
+
+        class SwitchParent:
+            @property
+            def filename(self):
+                if next(calls):
+                    folder = Path(prefix).parent
+                    folder.rename(folder.with_suffix(".bak"))
+                    try:
+                        folder.symlink_to(Path(second).parent, target_is_directory=True)
+                    except OSError as error:
+                        if getattr(error, "winerror", None) == 1314:
+                            raise unittest.SkipTest("Developer Mode or link permission required") from error
+                        raise
+                    registry["first"].filename = second
+                return prefix
+
+        registry.update(
+            guard=SimpleNamespace(filename=guard), prefix=SwitchParent(), first=SimpleNamespace(filename=first)
+        )
+        processing = self.processing()
+        self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
+        self.assertEqual(processing.prompt, "portrait <lora:first:1> <lora:prefix:1>")
+
+    def test_reassigned_name_cannot_overwrite_an_earlier_selection(self):
+        first, second, other = [self.create(f"Lora/{i}.safetensors") for i in range(3)]
+        read_header = local_assets.read_header
+
+        def replace(path):
+            if path == Path(first):
+                self.networks.available_networks["first"].filename = second
+            return read_header(path)
+
+        self.networks.available_networks["first"] = SimpleNamespace(filename=first)
+        processing = self.processing()
+        with patch.object(local_assets, "read_header", replace):
+            self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
+        fallback = self.network.NetworkOnDisk.call_args.args[0]
+        self.assertRegex(fallback, r"^local_[0-9a-f]{16}$")
+        self.assertEqual(processing.prompt, f"portrait <lora:first:1> <lora:{fallback}:1>")
+        self.assertEqual(self.networks.available_networks["first"].filename, first)
+        self.assertEqual(self.networks.available_networks[fallback].filename, second)
+
+        self.networks.available_networks = {"first": SimpleNamespace(filename=first)}
+        self.networks.available_network_aliases = {fallback: SimpleNamespace(filename=other)}
+        self.network.NetworkOnDisk.reset_mock()
+        processing = self.processing()
+        with patch.object(local_assets, "read_header", replace), self.assertRaises(ValueError):
+            self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
+        self.network.NetworkOnDisk.assert_not_called()
+        self.assertEqual(processing, self.processing())
+        self.assertEqual(self.networks.available_network_aliases[fallback].filename, other)
+
+    def test_filename_filter_preserves_platform_path_equality(self):
+        alternate = self.create("Lora/\N{KELVIN SIGN}.safetensors")
+        first = self.create("Lora/K.safetensors")
+        second = self.create("Lora/second.safetensors")
+        self.networks.available_networks = {
+            "alternate": SimpleNamespace(filename=alternate),
+            "first": SimpleNamespace(filename=first),
+            "second": SimpleNamespace(filename=second),
+        }
+        processing = self.processing()
+        self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
+        name = "alternate" if Path(alternate).resolve() == Path(first).resolve() else "first"
+        self.assertEqual(processing.prompt, f"portrait <lora:{name}:1> <lora:second:1>")
 
     def test_late_duplicate_or_invalid_header_leaves_stack_unapplied(self):
         first = self.create("Lora/first.safetensors")
