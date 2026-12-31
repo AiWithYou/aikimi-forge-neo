@@ -13,7 +13,7 @@ import gradio as gr
 from PIL import Image
 
 from modules_forge.qwen_image21.capabilities import recommended_steps, sampling_recommendations
-from modules_forge.qwen_image21.outpaint import Plan, normalize_image, prepare, recipe, stitch
+from modules_forge.qwen_image21.outpaint import MAX_SIDE, WEIGHTS, Plan, normalize_image, prepare, recipe, stitch
 from modules_forge.qwen_image21.outpaint_gui import canvas_markup, parse_canvas_commit
 from modules_forge.qwen_image21.ui_shared import register_outpaint
 
@@ -43,12 +43,15 @@ class PreparedCanvas:
     summary: str
 
 
+def _draft_settings(margins, version, scene):
+    # int and integral float inputs from Gradio describe the same request.
+    return tuple(map(float, margins)), version, scene.strip()
+
+
 def input_signature(source, left, top, right, bottom, version, scene):
     original = normalize_image(source)
     pixels = (original.mode, original.size, sha256(original.tobytes()).hexdigest())
-    # int and integral float inputs from Gradio describe the same request.
-    pads = tuple(float(value) for value in (left, top, right, bottom))
-    return pixels, pads, version, scene.strip()
+    return pixels, *_draft_settings((left, top, right, bottom), version, scene)
 
 
 def save_png(image, name):
@@ -202,10 +205,22 @@ def prepare_canvas(source, left, top, right, bottom, version, scene):
 
 
 def draft_changed(source, left, top, right, bottom, version, scene, state, binding, generated):
-    changed = bool(state)
+    changed = False
     if state:
         try:
-            changed = input_signature(source, left, top, right, bottom, version, scene) != state.inputs
+            margins = (left, top, right, bottom)
+            # Keep image-first validation for malformed inputs. A settings match still needs fresh pixels.
+            if (
+                isinstance(source, Image.Image)
+                and type(version) is str
+                and (version == "none" or version in WEIGHTS)
+                and type(scene) is str
+                and len(scene) <= 10000
+                and all(type(v) in (int, float) and 0 <= v <= MAX_SIDE and int(v) == v for v in margins)
+            ):
+                changed = _draft_settings(margins, version, scene) != state.inputs[1:]
+            if not changed:
+                changed = input_signature(source, left, top, right, bottom, version, scene) != state.inputs
         except (OSError, TypeError, ValueError):
             changed = True
     message = (
@@ -218,19 +233,18 @@ def draft_changed(source, left, top, right, bottom, version, scene, state, bindi
         if source is not None
         else EMPTY
     )
-    valid_binding = bool(
-        state and not changed and binding == state.token and generated_status(state, generated, False)[0] == state.token
-    )
-    validation = (
-        "未反映の変更があります。[参照PNGの作成へ戻る ↑](#qwen21-outpaint-source)。"
-        "入力を作成時の値に戻すと、前回の生成画像のまま完成画像を作れます。"
-        if changed
-        else (
-            generated_status(state, generated, False)[1]
-            if valid_binding
-            else "今回の参照から生成した画像を選んでください。"
+    valid_binding = False
+    validation = "今回の参照から生成した画像を選んでください。"
+    if changed:
+        validation = (
+            "未反映の変更があります。[参照PNGの作成へ戻る ↑](#qwen21-outpaint-source)。"
+            "入力を作成時の値に戻すと、前回の生成画像のまま完成画像を作れます。"
         )
-    )
+    elif state and binding == state.token:
+        token, status, _ = generated_status(state, generated, False)
+        valid_binding = token == state.token
+        if valid_binding:
+            validation = status
     return (
         changed,
         message,
@@ -303,11 +317,9 @@ def cleared_result():
 def prepare_for_ui(source, left, top, right, bottom, version, scene, generated, previous=None, binding=None):
     state, canvas, prompt, settings, summary = prepare_canvas(source, left, top, right, bottom, version, scene)
     maximum = min(128, (min(state.plan.source_width, state.plan.source_height) - 1) // 2)
-    message = generated_status(state, None, False)[1]
-    valid_binding = bool(binding == state.token and generated_status(state, generated, False)[0] == state.token)
-    if valid_binding:
-        _, message, _ = generated_status(state, generated, False)
-    elif generated is not None:
+    token, message, _ = generated_status(state, generated if binding == state.token else None, False)
+    valid_binding = token == state.token
+    if generated is not None and not valid_binding:
         message = (
             "**参照を更新しました。** 以前の生成画像は残しています。今回の参照から生成した画像を選び直してください。"
         )
