@@ -63,19 +63,22 @@ def txt2img_create_processing(id_task: str, request: gr.Request, prompt: str, ne
 
 
 def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery_index, generation_info, *args):
-    assert len(gallery) > 0, "No image to upscale"
+    def keep_gallery(message):
+        return gr.skip(), gr.skip(), gr.skip(), plaintext_to_html(message, classname="error")
 
-    if gallery_index < 0 or gallery_index >= len(gallery):
-        return gallery, generation_info, f"Bad image index: {gallery_index}", ""
+    if not gallery or not isinstance(gallery_index, int) or not 0 <= gallery_index < len(gallery):
+        return keep_gallery("Select an image to upscale.")
 
-    geninfo = json.loads(generation_info)
+    geninfo = json.loads(generation_info or "{}")
+    # Grids from earlier upscales can sit between ordinary images.
+    grid_indices = set(geninfo.get("upscale_grid_indices", []))
+    if gallery_index < geninfo.get("index_of_first_image", 0) or gallery_index in grid_indices:
+        return keep_gallery("Unable to upscale a grid. Select an individual image.")
 
-    # catch situation where user tries to hires-fix the grid: probably a mistake, results can be bad aspect ratio - just don't do it
-    first_image_index = geninfo.get("index_of_first_image", 0)
-    # catch if user tries to upscale a control image, this function will fail later trying to get infotext that doesn't exist
-    count_images = len(geninfo.get("infotexts"))  # note: we have batch_size in geninfo, but not batch_count
-    if len(gallery) > 1 and (gallery_index < first_image_index or gallery_index >= count_images):
-        return gallery, generation_info, "Unable to upscale grid or control images.", ""
+    infotexts = geninfo.get("infotexts")
+    infotext = infotexts[gallery_index] if isinstance(infotexts, list) and gallery_index < len(infotexts) else None
+    if not isinstance(infotext, str) or not infotext.strip():
+        return keep_gallery("Select an image with generation information to upscale.")
 
     p = txt2img_create_processing(id_task, request, *args, force_enable_hr=True)
     if opts.txt2img_upscale_single_batch:
@@ -89,7 +92,7 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
     p.firstpass_image = infotext_utils.image_from_url_text(image_info)
 
     if opts.txt2img_upscale_same_seed:
-        parameters = parse_generation_parameters(geninfo.get("infotexts")[gallery_index], [])
+        parameters = parse_generation_parameters(infotext, [])
         p.seed = parameters.get("Seed", -1)
         p.subseed = parameters.get("Variation seed", -1)
 
@@ -100,17 +103,22 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
 
     p.override_settings["save_images_before_highres_fix"] = False
 
-    with closing(p):
-        processed = modules.scripts.scripts_txt2img.run(p, *p.script_args)
+    try:
+        with closing(p):
+            processed = modules.scripts.scripts_txt2img.run(p, *p.script_args)
+            if processed is None:
+                processed = processing.process_images(p)
+    finally:
+        shared.total_tqdm.clear()
 
-        if processed is None:
-            processed = processing.process_images(p)
-
-    shared.total_tqdm.clear()
+    first_new = getattr(processed, "index_of_first_image", 0)
+    if not processed.images or not 0 <= first_new < len(processed.images):
+        return keep_gallery("Upscaling produced no images.")
 
     insert = getattr(shared.opts, "hires_button_gallery_insert", False)
     new_gallery = []
     new_infotexts = []
+    new_grid_indices = []
     old_saved_paths = geninfo.get("saved_paths", [])
     if not isinstance(old_saved_paths, list):
         old_saved_paths = []
@@ -118,22 +126,31 @@ def txt2img_upscale_function(id_task: str, request: gr.Request, gallery, gallery
 
     for i, image in enumerate(gallery):
         if insert or i != gallery_index:
+            if i in grid_indices:
+                new_grid_indices.append(len(new_gallery))
             image[0].already_saved_as = image[0].filename.rsplit("?", 1)[0]
             new_gallery.append(image)
             new_saved_paths.append(old_saved_paths[i] if i < len(old_saved_paths) else None)
-            if i >= len(geninfo["infotexts"]):  # e.g. ControlNet Detected Map
-                new_infotexts.append(None)
-            else:
-                new_infotexts.append(geninfo["infotexts"][i])
+            new_infotexts.append(infotexts[i] if i < len(infotexts) else None)
         if i == gallery_index:
+            selected_index = len(new_gallery) + first_new
+            new_grid_indices.extend(range(len(new_gallery), selected_index))
             new_gallery.extend(processed.images)
             new_saved_paths.extend(ui_tempdir.gallery_saved_paths(processed.images))
-            new_infotexts.extend(processed.infotexts)
+            new_infotexts.extend(processed.infotexts[: len(processed.images)])
+            new_infotexts.extend([None] * (len(new_gallery) - len(new_infotexts)))
 
     geninfo["infotexts"] = new_infotexts
     geninfo["saved_paths"] = new_saved_paths
+    if new_grid_indices:
+        geninfo["upscale_grid_indices"] = new_grid_indices
 
-    return gr.update(value=new_gallery, selected_index=gallery_index), json.dumps(geninfo), plaintext_to_html(processed.infotexts[0]), plaintext_to_html(processed.comments, classname="comments")
+    return (
+        gr.update(value=new_gallery, selected_index=selected_index),
+        json.dumps(geninfo),
+        plaintext_to_html(new_infotexts[selected_index] or ""),
+        plaintext_to_html(processed.comments, classname="comments"),
+    )
 
 
 def txt2img_function(id_task: str, request: gr.Request, *args):
