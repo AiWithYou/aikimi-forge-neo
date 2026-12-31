@@ -1,16 +1,18 @@
-"""Reuse validated Irodori headers while checking checkpoint identity on every bind."""
+"""Verify Irodori checkpoints and shared components across cache hits and file changes."""
 
 import copy
 import hashlib
 import importlib
 import json
+import os
 import sys
 import tempfile
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from modules_forge import local_assets
 from modules_forge.irodori import checkpoints
@@ -74,18 +76,20 @@ def header(quant=None):
 
 class CheckpointTestCase(unittest.TestCase):
     def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.models = self.root / "models"
+        self.enterContext(patch.object(local_assets, "HASH_CACHE", self.root / "hashes.json"))
+        self.addCleanup(local_assets._digest.cache_clear)
         self.enterContext(patch.dict(checkpoints._HEADER_CACHE, clear=True))
 
 
 class HeaderCacheTests(CheckpointTestCase):
     def setUp(self):
         super().setUp()
-        self.models = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.path = self.models / "v4-Large/checkpoints/Voice.safetensors"
         self.path.parent.mkdir(parents=True)
         self.path.write_bytes(b"first")
         self.request = {"checkpoint": self.path.name, "precision": "bf16"}
-        self.enterContext(patch.object(local_assets, "HASH_CACHE", self.models / "hashes.json"))
         self.enterContext(patch.object(checkpoints, "V4_LARGE_SCHEMA_SHA256", SCHEMA))
         self.read = self.enterContext(patch.object(local_assets, "read_header", return_value=header("int8_weight_only")))
         self.inspect = self.enterContext(patch.object(checkpoints, "inspect_header", wraps=checkpoints.inspect_header))
@@ -182,6 +186,118 @@ class HeaderCacheTests(CheckpointTestCase):
         self.assertEqual(self.read.call_count, 2)
 
 
+class ComponentVerificationTests(CheckpointTestCase):
+    def setUp(self):
+        super().setUp()
+        self.paths = []
+        self.records = []
+        for name in checkpoints.REQUIRED_FILES[1:]:
+            path = self.models / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = name.encode()
+            path.write_bytes(data)
+            self.paths.append(path)
+            self.records.append({"file": name, "sha256": hashlib.sha256(data).hexdigest()})
+        self.manifest = self.root / "model-files.json"
+        self.manifest.write_text(json.dumps(self.records), encoding="utf-8")
+
+    def verify(self):
+        checkpoints.verify_components(self.models, runtime=self.root)
+
+    def cached_hashes(self):
+        entries = json.loads(local_assets.HASH_CACHE.read_text(encoding="utf-8"))
+        return {Path(path): entry["sha256"] for path, entry in entries.items()}
+
+    def assert_verification(self, *, reads, writes, hashes):
+        with (
+            patch.object(checkpoints, "_no_links", wraps=checkpoints._no_links) as check_path,
+            patch.object(local_assets, "file_identity", wraps=local_assets.file_identity) as identify,
+            patch.object(local_assets, "_hash_cache_records", wraps=local_assets._hash_cache_records) as read,
+            patch.object(os, "replace", wraps=os.replace) as replace,
+            patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
+        ):
+            self.verify()
+        expected = [call(path) for path in self.paths]
+        self.assertEqual(check_path.call_args_list, expected)
+        self.assertEqual(identify.call_args_list, expected)
+        self.assertEqual((read.call_count, replace.call_count, digest.call_count), (reads, writes, hashes))
+
+    def test_new_components_share_one_snapshot_and_one_merged_save(self):
+        self.assert_verification(reads=2, writes=1, hashes=len(self.paths))
+        self.assertEqual(self.cached_hashes(), {self.models / r["file"]: r["sha256"] for r in self.records})
+
+    def test_disk_hits_share_one_read_and_memory_hits_skip_disk(self):
+        self.verify()
+        local_assets._digest.cache_clear()
+        self.assert_verification(reads=1, writes=0, hashes=0)
+        self.assert_verification(reads=0, writes=0, hashes=0)
+
+    def test_missing_change_time_rehashes_every_component_each_time(self):
+        version = local_assets.file_version
+
+        def without_change_time(path):
+            size, modified, _, inode = version(path)
+            return size, modified, None, inode
+
+        self.verify()
+        with patch.object(local_assets, "file_version", without_change_time):
+            for _ in range(2):
+                self.assert_verification(reads=0, writes=0, hashes=len(self.paths))
+
+    def test_common_tokenizer_and_codec_are_hash_checked(self):
+        self.verify()
+        tokenizer = self.models / "v4-Large/tokenizer/tokenizer.json"
+        tokenizer.write_bytes(b"x" * tokenizer.stat().st_size)
+        os.utime(tokenizer, (1, 1))
+        with self.assertRaisesRegex(checkpoints.IrodoriError, r"tokenizer/tokenizer\.json"):
+            self.verify()
+
+    def test_manifest_mismatch_is_rejected_even_on_memory_hits(self):
+        self.verify()
+        self.records[-1]["sha256"] = "0" * 64
+        self.manifest.write_text(json.dumps(self.records), encoding="utf-8")
+        with self.assertRaisesRegex(checkpoints.IrodoriError, r"hparams\.yaml"):
+            self.verify()
+
+    def test_change_during_hash_flushes_only_completed_files_and_ends_batch(self):
+        first, changed, next_file = self.paths[:3]
+        digest = hashlib.file_digest
+
+        def change_during_hash(stream, algorithm):
+            result = digest(stream, algorithm)
+            if Path(stream.name) == changed:
+                changed.write_bytes(b"changed")
+            return result
+
+        with (
+            patch.object(hashlib, "file_digest", change_during_hash),
+            self.assertRaisesRegex(ValueError, "確認中にファイルが変更"),
+        ):
+            self.verify()
+        self.assertEqual(set(self.cached_hashes()), {first})
+        local_assets.file_identity(next_file)
+        self.assertEqual(set(self.cached_hashes()), {first, next_file})
+
+    def test_merged_save_preserves_entry_from_another_thread(self):
+        other = self.root / "other.bin"
+        other.write_bytes(b"other")
+        other_hash = hashlib.sha256(b"other").hexdigest()
+        identify = local_assets.file_identity
+
+        def interleave(path):
+            result = identify(path)
+            if path == self.paths[-1]:
+                pool.submit(identify, other).result(timeout=5)
+                self.assertEqual(self.cached_hashes(), {other: other_hash})
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(local_assets, "file_identity", interleave):
+            self.verify()
+        saved = self.cached_hashes()
+        self.assertEqual(set(saved), {*self.paths, other})
+        self.assertEqual(saved[other], other_hash)
+
+
 class CheckpointTests(CheckpointTestCase):
     def test_status_accepts_custom_only_without_claiming_unready_models(self):
         from modules import aikimi_capabilities
@@ -210,25 +326,6 @@ class CheckpointTests(CheckpointTestCase):
         module = ast.parse(path.read_text(encoding="utf-8"))
         functions = {node.name for node in module.body if isinstance(node, ast.FunctionDef)}
         self.assertTrue({"refresh_models", "select_model"} <= functions)
-
-    def test_common_tokenizer_and_codec_are_hash_checked(self):
-        from modules_forge.irodori import core
-
-        with tempfile.TemporaryDirectory() as folder:
-            base = Path(folder).resolve()
-            root, models = base / "runtime", base / "models"
-            root.mkdir()
-            records = []
-            for name in core.REQUIRED_FILES[1:]:
-                file = models / name
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(b"good")
-                records.append({"file": name, "sha256": hashlib.sha256(b"good").hexdigest()})
-            (root / "model-files.json").write_text(json.dumps(records), encoding="utf-8")
-            checkpoints.verify_components(models, runtime=root)
-            (models / "v4-Large/tokenizer/tokenizer.json").write_bytes(b"evil")
-            with self.assertRaisesRegex(ValueError, "tokenizer"):
-                checkpoints.verify_components(models, runtime=root)
 
     def test_quantized_gpu_requirements_distinguish_fp8_weight_only_and_dynamic(self):
         for kind in ("float", "int8_weight_only", "int8_dynamic_activation_int8_weight"):
