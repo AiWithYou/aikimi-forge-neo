@@ -221,10 +221,13 @@ def set_config(
     save_config=True,
     *,
     allow_generation_module_override=False,
+    temporary_checkpoint=False,
 ) -> list[str]:
     from modules import sd_models, shared
     from modules_forge import main_entry
 
+    temporary_checkpoint = temporary_checkpoint and not save_config
+    registered_checkpoint = temporary_checkpoint
     should_refresh_model_loading_params = False
     changed_keys: list[str] = []
     validated_values: dict[str, Any] = {}
@@ -256,8 +259,21 @@ def set_config(
             raise InvalidOptionTypeError(
                 f"Invalid type for option {k}: expected {type(expected).__name__}"
             )
-        if k == "sd_model_checkpoint" and v is not None and v not in sd_models.checkpoint_aliases:
-            raise InvalidOptionTypeError("The requested checkpoint is not available.")
+        if k == "sd_model_checkpoint" and v is not None:
+            aliases = sd_models.checkpoint_aliases
+            # An absolute path from a generation request is already a registered choice, even when retained.
+            if is_api and not save_config and os.path.isabs(v):
+                registered_checkpoint = True
+            if registered_checkpoint and is_api:
+                # A generation override can only select an existing registration, including links.
+                info = aliases.get(v)
+                if info is None:
+                    raise InvalidOptionTypeError("The requested checkpoint is not available.")
+                if aliases.get(shared.opts.sd_model_checkpoint) is info:
+                    continue
+                v = info.filename
+            elif not registered_checkpoint and v not in aliases:
+                raise InvalidOptionTypeError("The requested checkpoint is not available.")
 
         if is_generation_module_override:
             try:
@@ -276,7 +292,11 @@ def set_config(
         # checkpoints, modules, and options pertaining to memory management are managed in dedicated functions
         # If values for these options change, call refresh_model_loading_parameters()
         if k == "sd_model_checkpoint":
-            checkpoint_changed = main_entry.checkpoint_change(v, preset=None, save=False, refresh=False)
+            if registered_checkpoint:
+                # Mirror checkpoint_change: extensions must see the active model before sampling.
+                checkpoint_changed = shared.opts.set(k, v, is_api=is_api)
+            else:
+                checkpoint_changed = main_entry.checkpoint_change(v, preset=None, save=False, refresh=False)
             if checkpoint_changed:
                 should_refresh_model_loading_params = True
                 changed_keys.append(k)
