@@ -22,7 +22,8 @@ def test_clef_official_source_keeps_lf_in_checkout_and_archive(tmp_path, autocrl
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1")
     executable = shutil.which("git")
-    assert executable is not None
+    if executable is None:
+        pytest.skip("checkout tests require Git")
 
     def git(*args):
         return subprocess.check_output(  # noqa: S603 -- Fixed commands in an isolated repository.

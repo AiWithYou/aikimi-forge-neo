@@ -31,13 +31,17 @@ $file = 'modules_forge/clef/official_joint_schema_model.py.txt'
 git ls-files --eol -- $file
 ```
 
-`i/lf`、`w/crlf`、`attr/text eol=lf`が揃い、改行だけが異なる場合に限り、次のコマンドで元ファイルを`.bak`に退避し、この1ファイルを復元します。ステージ済みの変更、改行以外の差分、同名の退避先がある場合は停止します。
+`i/lf`、`w/crlf`、`attr/text eol=lf`が揃い、改行だけが異なる場合に限り、次のコマンドで元ファイルを`.bak`に退避し、この1ファイルを復元します。ステージ済みの変更、改行以外の差分、同名の退避先がある場合や、`skip-worktree`・`assume-unchanged` が有効な場合は退避せずに停止します。
 
 ```powershell
-git diff --cached --exit-code -- $file &&
-    git diff --ignore-cr-at-eol --exit-code -- $file &&
-    Rename-Item -LiteralPath $file -NewName "$(Split-Path -Leaf $file).bak" -ErrorAction Stop &&
-    git restore --worktree -- $file
+if ((git ls-files -v -- $file) -ceq "H $file") {
+    git diff --cached --quiet -- $file &&
+        git diff --ignore-cr-at-eol --quiet -- $file &&
+        Rename-Item -LiteralPath $file -NewName "$(Split-Path -Leaf $file).bak" -ErrorAction Stop &&
+        git restore --worktree -- $file
+} else {
+    throw '通常の追跡状態を確認できないため、復元を中止しました。'
+}
 ```
 
 もう一度`git ls-files --eol -- $file`で`w/lf`を確認し、Clefを再実行してください。
