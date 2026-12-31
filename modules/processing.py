@@ -45,16 +45,10 @@ opt_f = 8
 _INPAINT_FULL_RES_OVERLAY_MASK = "inpaint_full_res_overlay_mask"
 
 
-def _change_hires_modules_if_needed(hr_additional_modules: list | None) -> bool:
+def _hires_loading_modules(hr_additional_modules: list | None) -> list | None:
     if hr_additional_modules is None or "Use same choices" in hr_additional_modules:
-        return False
-
-    return main_entry.modules_change(
-        hr_additional_modules,
-        preset=None,
-        save=False,
-        refresh=False,
-    )
+        return None
+    return main_entry.resolve_loading_modules(hr_additional_modules)
 
 
 def setup_color_correction(image: Image.Image) -> np.ndarray:
@@ -485,7 +479,7 @@ class StableDiffusionProcessing:
             None if prompt_only_conditioning else (getattr(required_prompts, "height", None) or self.height),
             self.distilled_cfg_scale if prompt_guidance is None else prompt_guidance,
             getattr(self, "hr_distilled_cfg", None),
-            str(sd_models.model_data.forge_loading_parameters),
+            (str(sd_models.model_data.forge_loading_parameters), getattr(sd_models.model_data, "forge_hash", "") or ""),
             opts.CLIP_stop_at_last_layers,
             opts.sdxl_crop_left,
             opts.sdxl_crop_top,
@@ -524,27 +518,22 @@ class StableDiffusionProcessing:
 
         shared.sd_model.set_clip_skip(int(opts.CLIP_stop_at_last_layers))
 
-        cache[1] = function(shared.sd_model, required_prompts, steps, hires_steps)
+        # Keep the previous entry usable if encoding or state capture fails.
+        try:
+            result = function(shared.sd_model, required_prompts, steps, hires_steps)
+            metadata = args.dynamic_args.last_extra_generation_params.copy()
+            capture_cache_state = getattr(shared.sd_model, "get_conditioning_cache_state", None)
+            entry = [cached_params, result]
+            if len(cache) > 2 or capture_cache_state is not None:
+                entry.append(metadata)
+            if capture_cache_state is not None:
+                entry.append(capture_cache_state(required_prompts))
+        finally:
+            args.dynamic_args.last_extra_generation_params.clear()
 
-        last_extra_generation_params = args.dynamic_args.last_extra_generation_params
-
-        shared.sd_model.extra_generation_params.update(last_extra_generation_params)
-
-        if len(cache) > 2:
-            cache[2] = last_extra_generation_params.copy()
-
-        args.dynamic_args.last_extra_generation_params.clear()
-
-        capture_cache_state = getattr(shared.sd_model, "get_conditioning_cache_state", None)
-        if capture_cache_state is not None:
-            state = capture_cache_state(required_prompts)
-            if len(cache) > 3:
-                cache[3] = state
-            else:
-                cache.append(state)
-
-        cache[0] = cached_params
-        return cache[1]
+        shared.sd_model.extra_generation_params.update(metadata)
+        cache[:] = entry
+        return result
 
     def setup_conds(self):
         prompts = prompt_parser.SdConditioning(self.prompts, width=self.width, height=self.height, distilled_cfg_scale=self.distilled_cfg_scale)
@@ -874,9 +863,20 @@ def create_infotext(p: "StableDiffusionProcessing", all_prompts, all_seeds, all_
 need_global_unload = False
 
 
+def _release_refiner_sampler(p: StableDiffusionProcessing) -> bool:
+    """Drop the old model wrappers before checkpoint reload collects unused weights."""
+    cfg = getattr(getattr(p, "sampler", None), "model_wrap_cfg", None)
+    if getattr(cfg, "_refiner_checkpoint_changed", False) is not True:
+        return False
+
+    p.sampler = None
+    return True
+
+
 def manage_model_and_prompt_cache(p: StableDiffusionProcessing):
     global need_global_unload
 
+    _release_refiner_sampler(p)
     p.sd_model, just_reloaded = forge_model_reload()
 
     if need_global_unload and not just_reloaded:
@@ -905,6 +905,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
 
     request_overrides = dict(p.override_settings or {})
     stored_opts = _capture_override_settings(request_overrides)
+    original_checkpoint = sd_models.checkpoint_aliases.get(stored_opts.get("sd_model_checkpoint"))
     _vae_override = None
 
     try:
@@ -922,6 +923,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
             run_callbacks=False,
             save_config=False,
             allow_generation_module_override=True,
+            temporary_checkpoint=p.override_settings_restore_afterwards,
         )
 
         # load/reload model and manage prompt cache as needed
@@ -956,11 +958,18 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
         if p.scripts is not None:
             p.scripts.on_process_cleanup(p)
         # restore original options
-        if p.override_settings_restore_afterwards:
-            set_config(stored_opts, save_config=False)
-        if _vae_override is not None:
-            sd_vae.restore_vae_weights()
-            _overridden_modules = None
+        try:
+            if p.override_settings_restore_afterwards:
+                if original_checkpoint is not None and opts.sd_model_checkpoint != stored_opts["sd_model_checkpoint"]:
+                    # Keep the original spelling unless the alias expired or now selects another file.
+                    current = sd_models.checkpoint_aliases.get(stored_opts["sd_model_checkpoint"])
+                    if current is None or current.filename != original_checkpoint.filename:
+                        stored_opts["sd_model_checkpoint"] = original_checkpoint.filename
+                set_config(stored_opts, save_config=False, temporary_checkpoint=True)
+        finally:
+            if _vae_override is not None:
+                sd_vae.restore_vae_weights()
+                _overridden_modules = None
 
     return res
 
@@ -985,9 +994,8 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
         p.tiling = opts.tiling
 
     if p.refiner_checkpoint not in (None, "", "None", "none"):
-        p.refiner_checkpoint_info = sd_models.get_closet_checkpoint_match(p.refiner_checkpoint)
-        if p.refiner_checkpoint_info is None:
-            raise Exception(f"Could not find checkpoint with name {p.refiner_checkpoint}")
+        p.refiner_selection = sd_models.CheckpointSelection(p.refiner_checkpoint)
+        p.refiner_checkpoint_info = p.refiner_selection.info
 
     if hasattr(shared.sd_model, "fix_dimensions"):
         p.width, p.height = shared.sd_model.fix_dimensions(p.width, p.height)
@@ -1041,8 +1049,10 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
             if state.interrupted or state.stopping_generation:
                 break
 
+            released_refiner_sampler = False
             if not getattr(p, "txt2img_upscale", False) or p.hr_checkpoint_name is None:
                 # hiresfix quickbutton may not need reload of firstpass model
+                released_refiner_sampler = _release_refiner_sampler(p)
                 sd_models.forge_model_reload()  # model can be changed for example by refiner, hiresfix
 
             p.sd_model.forge_objects = p.sd_model.forge_objects_original.shallow_copy()
@@ -1055,6 +1065,9 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
             _shape = (latent_channels, 1, p.height // opt_f, p.width // opt_f) if shared.sd_model.is_wan else (latent_channels, p.height // opt_f, p.width // opt_f)
 
             p.rng = rng.ImageRNG(_shape, p.seeds, subseeds=p.subseeds, subseed_strength=p.subseed_strength, seed_resize_from_h=p.seed_resize_from_h, seed_resize_from_w=p.seed_resize_from_w)
+
+            if released_refiner_sampler and isinstance(p, StableDiffusionProcessingImg2Img):
+                p.sampler = sd_samplers.create_sampler(p.sampler_name, p.sd_model)
 
             if p.scripts is not None:
                 p.scripts.before_process_batch(p, batch_number=n, prompts=p.prompts, seeds=p.seeds, subseeds=p.subseeds)
@@ -1411,20 +1424,21 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
     def init(self, all_prompts, all_seeds, all_subseeds):
         if self.enable_hr:
 
+            self.hr_selection = None
             if self.hr_checkpoint_name and self.hr_checkpoint_name != "Use same checkpoint":
-                self.hr_checkpoint_info = sd_models.get_closet_checkpoint_match(self.hr_checkpoint_name)
-                if self.hr_checkpoint_info is None:
-                    raise ValueError(f'Could not find checkpoint with name "{self.hr_checkpoint_name}"')
+                self.hr_selection = sd_models.CheckpointSelection(self.hr_checkpoint_name)
+                self.hr_checkpoint_info = self.hr_selection.info
+                self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.infotext_title()
 
-                self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.short_title
-
+            self.hr_loading_modules = None
             if isinstance(self.hr_additional_modules, list):
+                self.hr_loading_modules = _hires_loading_modules(self.hr_additional_modules)
                 if self.hr_additional_modules == []:
                     self.extra_generation_params["Hires Module 1"] = "Built-in"
                 elif "Use same choices" in self.hr_additional_modules:
                     self.extra_generation_params["Hires Module 1"] = "Use same choices"
                 else:
-                    for i, m in enumerate(self.hr_additional_modules):
+                    for i, m in enumerate(self.hr_loading_modules):
                         self.extra_generation_params[f"Hires Module {i+1}"] = main_entry.module_infotext_reference(m)
 
             if self.hr_scheduler is None:
@@ -1505,26 +1519,15 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
             else:
                 decoded_samples = None
 
-        fp_checkpoint = getattr(shared.opts, "sd_model_checkpoint")
-        fp_additional_modules = getattr(shared.opts, "forge_additional_modules")
-
-        reload = False
-        if _change_hires_modules_if_needed(self.hr_additional_modules):
-            reload = True
-
-        if self.hr_checkpoint_name and self.hr_checkpoint_name != "Use same checkpoint":
-            checkpoint_changed = main_entry.checkpoint_change(self.hr_checkpoint_name, preset=None, save=False, refresh=False)
-            if checkpoint_changed:
-                reload = True
-
-        if reload:
-            try:
-                main_entry.refresh_model_loading_parameters()
-                sd_models.forge_model_reload()
-            finally:
-                main_entry.modules_change(fp_additional_modules, preset=None, save=False, refresh=False)
-                main_entry.checkpoint_change(fp_checkpoint, preset=None, save=False, refresh=False)
-                main_entry.refresh_model_loading_parameters()
+        selection = self.hr_selection
+        target = selection.current() if selection is not None else None
+        modules = self.hr_loading_modules
+        switch = target is not None and (self.firstpass_image is not None or not selection.is_loaded(self.sd_model))
+        if switch or (modules is not None and modules != shared.opts.forge_additional_modules):
+            loaded, _ = sd_models.forge_model_reload(selection=selection, additional_modules=modules)
+            if selection is not None:
+                self.hr_checkpoint_info = loaded.sd_checkpoint_info
+                self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.infotext_title()
 
         return self.sample_hr_pass(samples, decoded_samples, seeds, subseeds, subseed_strength, prompts)
 
@@ -1673,8 +1676,10 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         self.hr_c = None
         self.hr_uc = None
         if not opts.persistent_cond_cache:
-            StableDiffusionProcessingTxt2Img.cached_hr_uc = [None, None]
-            StableDiffusionProcessingTxt2Img.cached_hr_c = [None, None]
+            self.cached_hr_uc = [None, None, None]
+            self.cached_hr_c = [None, None, None]
+            StableDiffusionProcessingTxt2Img.cached_hr_uc = [None, None, None]
+            StableDiffusionProcessingTxt2Img.cached_hr_c = [None, None, None]
 
     def setup_prompts(self):
         super().setup_prompts()

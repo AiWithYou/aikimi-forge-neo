@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ast
+import logging
 import os
-import re
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from modules_forge import local_assets
 from tools.tests.test_additional_module_identity import load_main_entry, stub_modules
@@ -41,26 +42,35 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         tree = ast.parse((ROOT / "modules/sd_models.py").read_text(encoding="utf-8"))
         names = {
             "CheckpointInfo",
-            "replace_key",
+            "_CheckpointList",
+            "_checkpoint_index",
+            "_strip_checkpoint_checksum",
             "get_closet_checkpoint_match",
+            "_match_checkpoint",
+            "CheckpointSelection",
             "model_hash",
             "select_checkpoint",
             "loading_file_identity",
             "forge_model_reload",
         }
         nodes = [node for node in tree.body if getattr(node, "name", None) in names]
+        self.hash_records = {}
         self.namespace = {
             "os": os,
-            "re_strip_checksum": re.compile(r"\s*\[[^]]+]\s*$"),
+            "logging": logging,
             "cmd_opts": SimpleNamespace(ckpt_dirs=[]),
             "model_path": str(self.root),
             "hashes": SimpleNamespace(sha256_from_cache=lambda *_args: None),
+            "cache": SimpleNamespace(cache=lambda _: self.hash_records),
+            "_checkpoint_lock": threading.Lock(),
+            "_pending_registrations": None,
             "checkpoints_list": {},
             "checkpoint_aliases": {},
             "shared": self.shared,
             "model_data": self.data,
             "torch": SimpleNamespace(inference_mode=lambda: lambda fn: fn),
             "_forge_model_reload": self.fake_load,
+            "dynamic_args": SimpleNamespace(),
         }
         exec(  # noqa: S102 - exercise repository loader entry with a CPU-only model loader
             compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / "modules/sd_models.py"), "exec"),
@@ -79,7 +89,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             setattr(self.sd_models, name, value)
         self.ui.sd_models = self.sd_models
 
-    def fake_load(self, key):
+    def fake_load(self, key, parameters, selection):
         self.calls.append(key)
         self.data.sd_model = SimpleNamespace(load_number=len(self.calls))
         self.data.forge_hash = key
@@ -94,7 +104,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         self.assertEqual(path.stat().st_size, before.st_size)
         self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
 
-    def reload(self):
+    def reload(self, **kwargs):
         modules = ModuleType("modules")
         modules.sd_models = self.sd_models
         with (
@@ -103,7 +113,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             ),
             patch.object(self.ui, "print_json"),
         ):
-            return self.namespace["forge_model_reload"]()
+            return self.namespace["forge_model_reload"](**kwargs)
 
     def configure_encoder(self):
         component = self.root / "encoder.ckpt"
@@ -130,7 +140,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             "refresh_models": rebuild,
             "shared": self.shared,
             "gr": self.ui.gr,
-            "module_values_to_ui_selectors": self.ui.module_values_to_ui_selectors,
+            "header_module_selection": self.ui.header_module_selection,
             "preset_checkpoint_selection": lambda _preset: {"choices": [], "value": str(self.source)},
             "refresh_model_loading_parameters": self.ui.refresh_model_loading_parameters,
         }
@@ -145,6 +155,156 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             patch.object(self.ui, "print_json"),
         ):
             return scope["refresh_model_list"]()
+
+    def install_loader(self, release):
+        loader = ModuleType("backend.loader")
+        loader.forge_loader = Mock(side_effect=RuntimeError("stop before loading weights"))
+        path = ROOT / "modules/sd_models.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if getattr(node, "name", None) == "_forge_model_reload"]
+        self.namespace.update(
+            Timer=Mock(), dynamic_args=SimpleNamespace(), memory_management=Mock(), FakeInitialModel=Mock(),
+            _release_checkpoint=release,
+        )
+        self.namespace["cmd_opts"].embeddings_dir = ""
+        exec(compile(tree, str(path), "exec"), self.namespace)  # noqa: S102
+        return loader
+
+    def test_changing_ui_parameters_during_unload_cannot_redirect_the_in_progress_load(self):
+        component, dtype = self.configure_encoder()
+        other = self.root / "other.ckpt"
+        other.touch()
+        updated = {"checkpoint_info": self.namespace["CheckpointInfo"](str(other)), "additional_modules": [], "unet_storage_dtype": None}
+        loader = self.install_loader(lambda: setattr(self.data, "forge_loading_parameters", updated))
+        with stub_modules({"backend.loader": loader}), self.assertRaisesRegex(RuntimeError, "stop before loading weights"):
+            self.reload()
+        loader.forge_loader.assert_called_once_with(str(self.source), additional_state_dicts=[str(component)])
+        self.assertIs(self.namespace["dynamic_args"].forge_unet_storage_dtype, dtype)
+        self.assertIs(self.data.forge_loading_parameters, updated)
+
+    def test_temporary_load_does_not_rewrite_the_ui_parameters_or_lose_the_gguf_mode(self):
+        checkpoint = self.root / "alternate.gguf"
+        checkpoint.touch()
+        self.namespace["CheckpointInfo"](str(checkpoint)).register()
+        selection = self.namespace["CheckpointSelection"](str(checkpoint))
+        ui_parameters = self.data.forge_loading_parameters.copy()
+        self.reload(selection=selection, additional_modules=[])
+        self.assertEqual(self.data.forge_loading_parameters, ui_parameters)
+        self.assertEqual(self.opts.sd_model_checkpoint, str(self.source))
+        self.assertTrue(self.namespace["dynamic_args"].online_lora)
+        self.assertIn("alternate.gguf", self.calls[-1])
+        self.reload()
+        self.assertFalse(self.namespace["dynamic_args"].online_lora)
+        self.assertEqual(self.data.forge_hash, str(self.data.forge_loading_parameters))
+
+    def test_gguf_mode_is_untouched_when_the_ui_refreshes_during_unload(self):
+        checkpoint = self.root / "alternate.gguf"
+        checkpoint.touch()
+        self.namespace["CheckpointInfo"](str(checkpoint)).register()
+        selection = self.namespace["CheckpointSelection"](str(checkpoint))
+        loader = self.install_loader(self.ui.refresh_model_loading_parameters)
+        with (
+            patch.object(self.ui, "dynamic_args", self.namespace["dynamic_args"], create=True),
+            stub_modules({"backend.loader": loader}),
+            self.assertRaisesRegex(RuntimeError, "stop before loading weights"),
+        ):
+            self.reload(selection=selection)
+        self.assertTrue(self.namespace["dynamic_args"].online_lora)
+        self.assertIs(self.data.forge_loading_parameters["checkpoint_info"], self.info)
+
+    def load_temporary(self, selection, digest):
+        loader = self.install_loader(Mock())
+        loader.forge_loader.side_effect = None
+        self.namespace.update(script_callbacks=Mock(), processing=SimpleNamespace())
+        self.namespace["hashes"].sha256 = Mock(return_value=digest)
+        self.hash_records[self.info.cache_key(self.info.filename)] = {"sha256": digest, "file_identity": self.info.file_version()}
+        self.data.set_sd_model = Mock()
+        with stub_modules({"backend.loader": loader}):
+            self.reload(selection=selection)
+
+    def test_temporary_load_captures_the_first_hash_after_the_selected_entry_was_refreshed(self):
+        selection = self.namespace["CheckpointSelection"](str(self.source))
+        current = self.namespace["CheckpointInfo"](str(self.source))
+        current.register()
+        self.load_temporary(selection, "a" * 64)
+        self.data.set_sd_model.assert_called_once()
+        self.namespace["hashes"].sha256.return_value = "b" * 64
+        current.calculate_shorthash()
+        with self.assertRaises(ValueError):
+            selection.current()
+
+    def test_reusing_resident_weights_confirms_the_digest_of_a_refreshed_entry(self):
+        selection = self.namespace["CheckpointSelection"](str(self.source))
+        current = self.namespace["CheckpointInfo"](str(self.source))
+        current.register()
+        self.load_temporary(self.namespace["CheckpointSelection"](str(self.source)), "a" * 64)
+        self.data.sd_model = self.data.set_sd_model.call_args.args[0]
+        resident, reloaded = self.reload(selection=selection)
+        self.assertFalse(reloaded)
+        self.assertIs(resident.sd_checkpoint_info, current)
+        self.namespace["hashes"].sha256.return_value = "b" * 64
+        current.calculate_shorthash()
+        with self.assertRaises(ValueError):
+            selection.current()
+
+    def test_temporary_load_does_not_publish_a_different_digest(self):
+        self.namespace["hashes"].sha256 = Mock(return_value="a" * 64)
+        self.info.calculate_shorthash()
+        selection = self.namespace["CheckpointSelection"](str(self.source))
+        self.rewrite_outside_legacy_hash(self.source)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.load_temporary(selection, "a" * 10 + "b" * 54)
+        self.data.set_sd_model.assert_not_called()
+        self.namespace["script_callbacks"].model_loaded_callback.assert_not_called()
+        self.assertEqual(self.data.forge_hash, "")
+
+    def test_unhashed_selection_cannot_be_replaced_before_loading_without_a_rescan(self):
+        target = self.namespace["CheckpointSelection"](str(self.source))
+        self.source.write_bytes(b"different")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.load_temporary(target, None)
+        self.data.set_sd_model.assert_not_called()
+
+    def test_hashing_another_file_on_the_same_entry_cannot_retarget_a_selection(self):
+        target = self.namespace["CheckpointSelection"](str(self.source))
+        self.source.write_bytes(b"different")
+        self.namespace["hashes"].sha256 = Mock(return_value="b" * 64)
+        self.info.calculate_shorthash()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.current()
+        self.assertIs(self.namespace["CheckpointSelection"](str(self.source)).current(), self.info)
+
+    def test_a_write_during_loading_or_hashing_cannot_publish_the_model_or_poison_a_retry(self):
+        for stage in ("load", "hash"):
+            with self.subTest(stage=stage):
+                self.source.write_bytes(b"original")
+                target = self.namespace["CheckpointSelection"](str(self.source))
+                loader = self.install_loader(Mock())
+                self.namespace.update(script_callbacks=Mock(), processing=SimpleNamespace())
+                self.data.set_sd_model = Mock()
+
+                def replace(*args, stage=stage, **kwargs):
+                    self.source.write_bytes(b"replacement")
+                    return Mock() if stage == "load" else "b" * 64
+
+                loader.forge_loader.side_effect = replace if stage == "load" else None
+                self.namespace["hashes"].sha256 = Mock(side_effect=replace if stage == "hash" else None, return_value="b" * 64)
+                with stub_modules({"backend.loader": loader}):
+                    for _ in range(2):
+                        with self.assertRaisesRegex(ValueError, "changed"):
+                            self.reload(selection=target)
+                loader.forge_loader.assert_called_once()
+                self.data.set_sd_model.assert_not_called()
+                self.namespace["script_callbacks"].model_loaded_callback.assert_not_called()
+                self.assertEqual(self.data.forge_hash, "")
+
+    def test_temporary_file_replaced_while_unloading_is_rejected_before_loading(self):
+        selection = self.namespace["CheckpointSelection"](str(self.source))
+        loader = self.install_loader(lambda: self.rewrite_outside_legacy_hash(self.source))
+        with stub_modules({"backend.loader": loader}), self.assertRaisesRegex(ValueError, "changed during loading"):
+            self.reload(selection=selection)
+        loader.forge_loader.assert_not_called()
+        self.assertEqual(self.data.forge_hash, "")
 
     def test_unchanged_file_reuses_the_loaded_model(self):
         loaded, first = self.reload()

@@ -20,7 +20,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
 import gc
-import importlib
+import importlib.util
 import logging
 import os
 import platform
@@ -240,13 +240,6 @@ else:
         FLASH_IS_AVAILABLE = False
     else:
         FLASH_IS_AVAILABLE = True
-
-try:
-    import bitsandbytes  # noqa: F401
-except Exception:
-    BNB_IS_AVAILABLE = False
-else:
-    BNB_IS_AVAILABLE = True
 
 
 def amd_min_version(device: torch.device = None, min_rdna_version: int = 0) -> bool:
@@ -1079,7 +1072,8 @@ def flash_enabled() -> bool:
 
 
 def bnb_enabled() -> bool:
-    return BNB_IS_AVAILABLE
+    # Populating the UI must not initialize the optional quantization backend.
+    return importlib.util.find_spec("bitsandbytes") is not None
 
 
 def ck_enabled() -> bool:

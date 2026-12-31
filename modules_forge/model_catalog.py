@@ -34,10 +34,10 @@ def _path(value) -> Path:
     return (path if path.is_absolute() else ROOT / path).resolve()
 
 
-def _unique(paths):
+def _unique(paths, *, preserve_absolute=False):
     result = {}
     for value in paths:
-        path = _path(value)
+        path = Path(value) if preserve_absolute and os.path.isabs(value) else _path(value)
         result.setdefault(os.path.normcase(str(path)), path)
     return tuple(result.values())
 
@@ -91,14 +91,36 @@ def discover_files(roots, *, suffixes=(".safetensors", ".gguf"), folders=False, 
     ]
 
 
-def choice_labels(paths, roots=(), current: str = "") -> list[tuple[str, str]]:
-    """Use relative display labels and canonical path values, including a missing selection."""
+def _label_suffix_depths(records) -> dict[str, int]:
+    """Find the shortest shared depth that distinguishes each group of duplicate labels."""
+    counts = Counter(label.casefold() for label, _, _ in records)
+    groups = {key: [] for key, count in counts.items() if count > 1}
+    if not groups:
+        return {}
+
+    for label, _, parent in records:
+        group = groups.get(label.casefold())
+        if group is not None:
+            group.append(parent)
+
+    depths = {}
+    for key, parents in groups.items():
+        depth = 1
+        limit = max(len(p.parts) for p in parents)
+        while depth < limit and len({p.parts[-depth:] for p in parents}) < len(parents):
+            depth += 1
+        depths[key] = depth
+    return depths
+
+
+def choice_labels(paths, roots=(), current: str = "", *, preserve_absolute=False) -> list[tuple[str, str]]:
+    """Use canonical values unless a registry needs its original absolute filenames."""
     candidates = list(paths)
     if current and current.strip():
         candidates.append(current)
     roots = sorted(_unique(roots), key=lambda path: len(path.parts), reverse=True)
     records = []
-    for path in _unique(candidates):
+    for path in _unique(candidates, preserve_absolute=preserve_absolute):
         parent = path.parent
         label = path.name
         for root in roots:
@@ -107,14 +129,10 @@ def choice_labels(paths, roots=(), current: str = "") -> list[tuple[str, str]]:
                 parent = root
                 break
         records.append((label, path, parent))
-    counts = Counter(label.casefold() for label, _, _ in records)
+    depths = _label_suffix_depths(records)
     labels = []
     for label, path, parent in records:
-        if counts[label.casefold()] > 1:
-            peers = [p for other, _, p in records if other.casefold() == label.casefold()]
-            depth = 1
-            while depth < len(parent.parts) and len({tuple(p.parts[-depth:]) for p in peers}) < len(peers):
-                depth += 1
+        if depth := depths.get(label.casefold()):
             label += " · " + "/".join(parent.parts[-depth:])
         if not path.exists():
             label += " (見つかりません)"

@@ -398,43 +398,12 @@ class ForgeOperations:
 # region BnB
 
 
-if memory_management.bnb_enabled():
+def __getattr__(name):
+    if name == "ForgeOperationsBNB4bits" and memory_management.bnb_enabled():
+        from backend.operations_bnb import ForgeOperationsBNB4bits
 
-    from backend.operations_bnb import (
-        ForgeLoader4Bit,
-        functional_dequantize_4bit,
-        functional_linear_4bits,
-    )
-
-    class ForgeOperationsBNB4bits(ForgeOperations):
-        class Linear(ForgeLoader4Bit, ForgeWeights):
-            def __init__(self, *args, **kwargs):
-                super().__init__(device=current_device, dtype=current_dtype, quant_type=current_bnb_dtype)
-                self.parameters_manual_cast = current_manual_cast_enabled
-
-            def forward(self, x):
-                if self.bias is not None and self.bias.dtype != x.dtype:
-                    self.bias = utils.tensor2parameter(self.bias.to(x.dtype))
-
-                if self.weight_function or self.bias_function:
-                    weight, bias, signal = weights_manual_cast(self, x, weight_fn=functional_dequantize_4bit, skip_bias_dtype=True)
-                    with main_stream_worker(weight, bias, signal):
-                        return torch.nn.functional.linear(x, weight, bias)
-
-                if not self.parameters_manual_cast:
-                    return functional_linear_4bits(x, self.weight, self.bias)
-                elif not self.weight.bnb_quantized:
-                    assert x.device.type == "cuda", "BnB must use CUDA as Computation Device"
-                    layer_original_device = self.weight.device
-                    self.weight = self.weight._quantize(x.device)
-                    bias = self.bias.to(x.device) if self.bias is not None else None
-                    out = functional_linear_4bits(x, self.weight, bias)
-                    self.weight = self.weight.to(layer_original_device)
-                    return out
-                else:
-                    weight, bias, signal = weights_manual_cast(self, x, skip_weight_dtype=True, skip_bias_dtype=True)
-                    with main_stream_worker(weight, bias, signal):
-                        return functional_linear_4bits(x, weight, bias)
+        return ForgeOperationsBNB4bits
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # region GGUF
@@ -712,6 +681,22 @@ class TiledOperations(ForgeOperations):
 
 
 @contextlib.contextmanager
+def _use_torch_layers(operations):
+    op_names = ("Linear", "Conv1d", "Conv2d", "Conv3d", "GroupNorm", "LayerNorm", "RMSNorm", "Embedding")
+    backups = {name: getattr(torch.nn, name) for name in op_names}
+    try:
+        for name, original in backups.items():
+            replacement = getattr(operations, name)
+            if original is not replacement:
+                setattr(torch.nn, name, replacement)
+        yield
+    finally:
+        for name, original in backups.items():
+            if getattr(torch.nn, name, None) is not original:
+                setattr(torch.nn, name, original)
+
+
+@contextlib.contextmanager
 def using_forge_operations(operations=None, device=None, dtype=None, manual_cast_enabled=False, bnb_dtype=None):
     global current_device, current_dtype, current_manual_cast_enabled, current_bnb_dtype
 
@@ -745,7 +730,8 @@ def using_forge_operations(operations=None, device=None, dtype=None, manual_cast
             if bnb_dtype in ["gguf"]:
                 operations = ForgeOperationsGGUF
             elif bnb_dtype in ["nf4", "fp4"]:
-                assert memory_management.bnb_enabled(), 'Install the "bitsandbytes" package with --bnb'
+                from backend.operations_bnb import ForgeOperationsBNB4bits
+
                 operations = ForgeOperationsBNB4bits
             elif bnb_dtype in ["vae"] and args.tiled_conv2d:
                 memory_management.logger.info(f"Using TiledOperations ({args.tiled_conv2d}) for VAE")
@@ -758,18 +744,8 @@ def using_forge_operations(operations=None, device=None, dtype=None, manual_cast
         if dynamic_args.ops is None:
             dynamic_args.ops = str(operations.__name__)
 
-        op_names = ("Linear", "Conv1d", "Conv2d", "Conv3d", "GroupNorm", "LayerNorm", "RMSNorm", "Embedding")
-        backups = {op_name: getattr(torch.nn, op_name) for op_name in op_names}
-
-        try:
-            for op_name in op_names:
-                setattr(torch.nn, op_name, getattr(operations, op_name))
-
+        with _use_torch_layers(operations):
             yield
-
-        finally:
-            for op_name in op_names:
-                setattr(torch.nn, op_name, backups[op_name])
     finally:
         current_device, current_dtype, current_manual_cast_enabled, current_bnb_dtype = previous
 

@@ -45,6 +45,7 @@ def load_models(model_path: str, model_url: str = None, command_path: str = None
 
         places.append(model_path)
 
+        seen: set[str] | None = set()
         for place in places:
             for full_path in shared.walk_files(place, allowed_extensions=ext_filter):
                 if os.path.islink(full_path) and not os.path.exists(full_path):
@@ -52,8 +53,16 @@ def load_models(model_path: str, model_url: str = None, command_path: str = None
                     continue
                 if ext_blacklist is not None and any(full_path.endswith(x) for x in ext_blacklist):
                     continue
-                if full_path not in output:
-                    output.append(full_path)
+                if type(full_path) is not str:
+                    # Extension paths may be unhashable or override equality for later strings.
+                    seen = None
+                if seen is not None:
+                    if full_path in seen:
+                        continue
+                    seen.add(full_path)
+                elif full_path in output:
+                    continue
+                output.append(full_path)
 
         if model_url is not None and len(output) == 0:
             if download_name is not None:

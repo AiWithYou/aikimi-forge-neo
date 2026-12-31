@@ -397,19 +397,19 @@ class UiSettings:
                 if not isinstance(modules, list):
                     raise ValueError("Expected a list of preferred modules")
                 paths = [] if modules == ["Built in"] else main_entry.resolve_module_values(modules)
-                selection = gr.update(value=main_entry.module_values_to_ui_selectors(paths))
+                selection = gr.update(**main_entry.header_module_selection(paths))
             return gr.update(value=model.filename), selection
 
         button_set_checkpoint.click(
             fn=_change_model,
             inputs=[text_set_checkpoint, text_set_modules],
             outputs=[main_entry.ui_checkpoint, main_entry.ui_vae],
-            queue=False,
+            **main_entry.MODULE_SELECTION_QUEUE,
             show_progress=False,
         ).success(
             fn=main_entry._load_presets,
             inputs=[main_entry.ui_checkpoint, main_entry.ui_vae, main_entry.ui_forge_unet_dtype, main_entry.ui_forge_preset],
-            queue=False,
+            **main_entry.MODULE_SELECTION_QUEUE,
             show_progress=False,
         )
 

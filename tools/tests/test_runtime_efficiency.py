@@ -26,6 +26,40 @@ def load_definitions(path, names, namespace):
     return namespace
 
 
+class ModelDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.walk = Mock()
+        self.ns = load_definitions("modules/modelloader.py", {"load_models"}, {
+            "os": os, "shared": SimpleNamespace(walk_files=self.walk),
+        })
+
+    def test_string_paths_use_set_lookups_in_discovery_order_across_roots(self):
+        lookups = []
+
+        class TrackingSet(set):
+            def __contains__(self, path):
+                lookups.append(path)
+                return super().__contains__(path)
+
+        self.ns["set"] = TrackingSet
+        self.walk.side_effect = [["b.ckpt", "b.vae.ckpt", "a.ckpt"], ["a.ckpt", "A.ckpt", "./b.ckpt"]]
+        with tempfile.TemporaryDirectory() as custom:
+            result = self.ns["load_models"]("default", command_path=custom, ext_blacklist=[".vae.ckpt"])
+        self.assertEqual([call.args[0] for call in self.walk.call_args_list], [custom, "default"])
+        self.assertEqual(result, ["b.ckpt", "a.ckpt", "A.ckpt", "./b.ckpt"])
+        self.assertEqual(lookups, ["b.ckpt", "a.ckpt", "a.ckpt", "A.ckpt", "./b.ckpt"])
+
+    def test_unhashable_path_keeps_first_object_and_deduplicates_later_strings(self):
+        class ExtensionPath(str):
+            __hash__ = None
+
+        path = ExtensionPath("b.ckpt")
+        self.walk.return_value = ["a.ckpt", path, "b.ckpt", "c.ckpt", "a.ckpt"]
+        result = self.ns["load_models"]("default")
+        self.assertEqual(result, ["a.ckpt", "b.ckpt", "c.ckpt"])
+        self.assertIs(result[1], path)
+
+
 class FileCacheTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
