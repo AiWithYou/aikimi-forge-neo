@@ -17,16 +17,6 @@ folder_symbol = "\U0001f4c2"  # 📂
 refresh_symbol = "\U0001f504"  # 🔄
 
 
-def update_generation_info(generation_info, html_info, img_index):
-    try:
-        generation_info = json.loads(generation_info)
-        if img_index < 0 or img_index >= len(generation_info["infotexts"]):
-            return html_info, gr.skip()
-        return plaintext_to_html(generation_info["infotexts"][img_index]), gr.skip()
-    except Exception:
-        return html_info, gr.skip()
-
-
 def plaintext_to_html(text, classname=None):
     content = "<br>\n".join(html.escape(x) for x in text.split("\n"))
 
@@ -233,14 +223,15 @@ def create_output_panel(tabname, outdir, toprow=None):
                     res.html_log = gr.HTML(elem_id=f"html_log_{tabname}", elem_classes="html-log")
 
                     res.generation_info = gr.Textbox(visible=False, elem_id=f"generation_info_{tabname}")
-                    if tabname == "txt2img" or tabname == "img2img":
-                        generation_info_button = gr.Button(visible=False, elem_id=f"{tabname}_generation_info_button")
-                        generation_info_button.click(
-                            fn=update_generation_info,
-                            _js="function(x, y, z){ return [x, y, selected_gallery_index()] }",
-                            inputs=[res.generation_info, res.infotext, res.infotext],
-                            outputs=[res.infotext, res.infotext],
-                            show_progress=False,
+                    if tabname in ("txt2img", "img2img"):
+                        gr.on(
+                            triggers=[res.gallery.select, res.generation_info.change],
+                            fn=None,
+                            js=f"(info) => galleryInfotext('{tabname}_gallery', info)",
+                            inputs=res.generation_info,
+                            outputs=res.infotext,
+                            queue=False,
+                            show_progress="hidden",
                         )
 
                     save.click(

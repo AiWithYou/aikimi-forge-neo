@@ -1,4 +1,3 @@
-import json
 import shutil
 import subprocess
 import unittest
@@ -129,47 +128,12 @@ class AikimiTabsTests(unittest.TestCase):
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const hooks = {}, clicks = [], timers = [];
-let selected = "txt2img", lookups = 0, now = 0;
-function gallery() {
-    return {nodeType: 1, addEventListener(type, fn) {
-        assert.equal(this[type], undefined, "duplicate " + type);
-        this[type] = fn;
-    }};
-}
-const elements = {
-    txt2img_gallery: gallery(),
-    txt2img_generation_info_button: {click: () => clicks.push("txt2img")},
-    img2img_generation_info_button: {click: () => clicks.push("img2img")},
+const selected = new Map();
+const context = {
+    selected_gallery_index_id: id => selected.get(id) ?? -1,
 };
-const app = {
-    querySelector(selector) { return this.getElementById(selector.slice(1)); },
-    getElementById(id) {
-        if (id === "img2img_gallery") lookups++;
-        return elements[id] ?? null;
-    },
-};
-vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), {
-    gradioApp: () => app,
-    get_uiCurrentTab: () => ({innerText: selected}),
-    onUiLoaded: fn => { hooks.loaded = fn; },
-    onUiTabChange: fn => { hooks.tab = fn; },
-    onUiUpdate: fn => { hooks.update = fn; },
-    setTimeout(fn, delay) { timers.push({at: now + delay, fn}); },
-    Node: {ELEMENT_NODE: 1},
-    MutationObserver: class {
-        constructor(fn) { this.notify = fn; }
-        observe(target, options) {
-            assert.ok(target, "cannot observe a missing modal");
-            assert.ok(options.attributes && options.attributeFilter.includes("style"));
-            assert.equal(target.notify, undefined, "duplicate observe");
-            target.notify = display => {
-                target.style = {display};
-                this.notify([{target}]);
-            };
-        }
-    },
-});
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+const render = (id, json) => [...context.galleryInfotext(id, json)];
 """
         result = subprocess.run(  # noqa: S603 - fixed local fixture and repository script
             [node, "-e", fixture + scenario, str(GENERATION_PARAMS_JS)],
@@ -179,60 +143,41 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), {
             timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout
 
-    def test_generation_params_idle_without_img2img(self):
-        output = self.run_generation_params(r"""
-elements.lightboxModal = {nodeType: 1};
-hooks.loaded();
-while (timers.length && timers[0].at <= 60000) {
-    const timer = timers.shift();
-    now = timer.at;
-    timer.fn();
-}
-console.log(JSON.stringify({lookups, pending: timers.length}));
-""")
-        self.assertEqual(json.loads(output), {"lookups": 1, "pending": 0})
-
-    def test_generation_params_lazy_mount_and_remount(self):
+    def test_generation_params_follow_tab_selection_and_remount(self):
         self.run_generation_params(r"""
-function checkGallery(tab) {
-    const current = elements[tab + "_gallery"];
-    current.click();
-    assert.deepEqual(clicks.splice(0), [tab]);
-    for (const keyCode of [37, 39, 38]) {
-        current.keydown({keyCode});
-        assert.deepEqual(clicks.splice(0), keyCode === 38 ? [] : [tab]);
-    }
+const txt = "txt2img_gallery", img = "img2img_gallery";
+const original = JSON.stringify({infotexts: ["one", "two"]});
+assert.deepEqual(render(txt, original), []);
+selected.set(txt, 1);
+selected.set(img, 0);
+assert.deepEqual(render(txt, original), ["<p>two</p>"]);
+assert.deepEqual(render(img, original), ["<p>one</p>"]);
+assert.deepEqual(render(txt, JSON.stringify({infotexts: ["A", "B"]})), ["<p>B</p>"]);
+selected.delete(txt);
+assert.deepEqual(render(txt, original), []);
+selected.set(txt, 0);
+assert.deepEqual(render(txt, original), ["<p>one</p>"]);
+""")
+
+    def test_generation_params_escape_plaintext_and_skip_invalid_selections(self):
+        self.run_generation_params(r"""
+const id = "img2img_gallery";
+const json = JSON.stringify({infotexts: ["<img onerror='x'> & \"\n\n日本語\n"]});
+for (const index of [-1, 1, 0.5, "0", NaN]) {
+    selected.set(id, index);
+    assert.deepEqual(render(id, json), []);
 }
-function checkMount(controls) {
-    Object.assign(elements, controls);
-    const modal = elements.lightboxModal;
-    const records = [{type: "childList", addedNodes: Object.values(controls)}];
-    hooks.update(records);
-    assert.ok(modal.notify && elements.txt2img_gallery.click && elements.img2img_gallery.click);
-    hooks.update(records);
-    hooks.tab();
-    for (const tab of ["txt2img", "img2img"]) {
-        selected = tab;
-        checkGallery(tab);
-        modal.notify("flex");
-        assert.deepEqual(clicks, []);
-        modal.notify("none");
-        assert.deepEqual(clicks.splice(0), [tab]);
-    }
+selected.set(id, 0);
+for (const invalid of ["", "{", "null", "{}", null, undefined]) {
+    assert.deepEqual(render(id, invalid), []);
 }
-hooks.loaded();
-checkGallery("txt2img");
-hooks.update([{type: "childList", addedNodes: [{nodeType: 3}]}]);
-assert.equal(lookups, 1, "text changes should not rescan galleries");
-elements.img2img_gallery = gallery();
-hooks.tab();
-checkGallery("img2img");
-checkMount({lightboxModal: {nodeType: 1}});
-const {txt2img_gallery, img2img_gallery, lightboxModal} = elements;
-checkMount({txt2img_gallery: gallery(), img2img_gallery: gallery(), lightboxModal: {nodeType: 1}});
-checkMount({txt2img_gallery, img2img_gallery, lightboxModal});
+for (const infotexts of [[], "abc", {0: "abc"}, [null], [42], [{}]]) {
+    assert.deepEqual(render(id, JSON.stringify({infotexts})), []);
+}
+assert.deepEqual(render(id, json), [
+    "<p>&lt;img onerror=&#x27;x&#x27;&gt; &amp; &quot;<br>\n<br>\n日本語<br>\n</p>",
+]);
 """)
 
     def test_controlnet_active_units_waits_for_lazy_panels_once(self):
@@ -368,7 +313,6 @@ checkMount({txt2img_gallery, img2img_gallery, lightboxModal});
         self.assertIn('get_uiTopTabButton("tab_txt2img")', sources["ui.js"])
         self.assertIn('get_uiTopTabButton("tab_img2img")', sources["ui.js"])
         self.assertIn('get_uiTopTabButton("tab_extras")', sources["ui.js"])
-        self.assertIn("get_uiCurrentTab()?.innerText", sources["generationParams.js"])
         self.assertIn("get_uiTabList(this_tab)", sources["extraNetworks.js"])
         self.assertIn("get_uiTabButtons(tab.parentNode)[index]", sources["active_units.js"])
 

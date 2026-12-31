@@ -1,8 +1,9 @@
-"""The folder button reads paths without changing the gallery's PIL contract."""
+"""Output panel contracts for gallery selection, generation metadata and file handling."""
 
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -17,6 +18,7 @@ from gradio.state_holder import SessionState
 from PIL import Image
 
 from modules import ui_tempdir
+from tools.tests.chromium_helpers import cdp_page, find_chromium, reserve_local_port
 from tools.tests.test_gpu_ownership import load_function
 
 
@@ -79,7 +81,7 @@ class OutputFolderTests(unittest.TestCase):
         callback("output-root", None, None)
         util.open_folder.assert_not_called()
 
-    def output_panel(self, directory, tabname="review"):
+    def panel_factory(self, directory, bindings):
         callback, namespace, util = self.callback()
         shared = namespace["shared"]
         shared.opts.gallery_height = 0
@@ -87,7 +89,7 @@ class OutputFolderTests(unittest.TestCase):
         shared.opts.video_player_loop = False
         shared.opts.outdir_samples = str(directory)
         shared.opts.outdir_save = str(directory)
-        bindings = []
+        shared.opts.allow_i2i_send_info = False
         prepare_event = load_function("modules/gradio_extensions.py", "_prepare_event_kwargs", {})
 
         def tool_button(value="", *, tooltip=None, **kwargs):
@@ -100,14 +102,18 @@ class OutputFolderTests(unittest.TestCase):
         def param_binding(**kwargs):
             return SimpleNamespace(source_text_component=None, override_settings_component=None, **kwargs)
 
+        scripts = SimpleNamespace(
+            scripts_txt2img=SimpleNamespace(paste_field_names=[]),
+            scripts_img2img=SimpleNamespace(paste_field_names=[]),
+        )
         panel_namespace = {
+            "modules": SimpleNamespace(scripts=scripts),
             "gr": gr,
             "shared": shared,
             "OutputPanel": SimpleNamespace,
             "ToolButton": tool_button,
             "folder_symbol": "folder",
             "open_folder": callback,
-            "update_generation_info": lambda *args: args[:2],
             "save_files": lambda *args: args,
             "call_queue": SimpleNamespace(wrap_gradio_call_no_job=lambda fn: fn),
             "parameters_copypaste": SimpleNamespace(
@@ -116,6 +122,12 @@ class OutputFolderTests(unittest.TestCase):
             ),
         }
         create_panel = load_function("modules/ui_common.py", "create_output_panel", panel_namespace)
+        return create_panel, namespace, util
+
+    def output_panel(self, directory, tabname="review"):
+        bindings = []
+        create_panel, namespace, util = self.panel_factory(directory, bindings)
+        shared = namespace["shared"]
         namespace["Image"] = Image
         image_from_gallery = load_function("modules/infotext_utils.py", "image_from_url_text", namespace)
         send_namespace = {
@@ -142,6 +154,93 @@ class OutputFolderTests(unittest.TestCase):
         app.has_launched = True
         app.allowed_paths = [str(directory)]
         return app, panel, namespace, util, output_event["id"]
+
+    def test_gallery_selection_and_new_info_update_only_the_matching_html_in_browser(self):
+        with tempfile.TemporaryDirectory() as directory:
+            create_panel, _, _ = self.panel_factory(directory, [])
+            with gr.Blocks(analytics_enabled=False) as app:
+                panels = [create_panel(name, directory) for name in ("txt2img", "img2img", "extras")]
+            for panel in panels:
+                with self.subTest(tab=panel.gallery.elem_id):
+                    events = [fn for fn in app.fns.values() if panel.infotext in fn.outputs]
+                    if panel.gallery.elem_id == "extras_gallery":
+                        self.assertEqual(events, [])
+                        continue
+                    self.assertEqual(len(events), 1)
+                    event = events[0]
+                    self.assertEqual(
+                        event.targets, [(panel.gallery._id, "select"), (panel.generation_info._id, "change")]
+                    )
+                    self.assertIsNone(event.fn)
+                    self.assertFalse(event.queue)
+                    self.assertEqual(event.inputs, [panel.generation_info])
+                    self.assertEqual(event.outputs, [panel.infotext])
+                    self.assertIn(panel.gallery.elem_id, event.js)
+
+    def test_wrapped_gallery_events_show_the_selected_image_in_chromium(self):
+        chromium = find_chromium()
+        if not chromium:
+            self.skipTest("Chrome or Chromium is not installed")
+
+        # Load Forge in its normal order so gr.on receives wrapped component events.
+        with patch.object(sys, "argv", ["gallery-test", "--cpu"]):
+            from modules import shared  # noqa: F401
+            from modules.gradio_extensions import EventWrapper
+            from modules.gradio_frontend_compat import build_patched_tabs_asset, create_gradio_compatibility_app
+            from tools.tests.test_gradio_chromium_smoke import ROOT, inline_javascript
+
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        paths = []
+        for color in ("red", "blue"):
+            path = Path(directory) / f"{color}.png"
+            Image.new("RGB", (16, 16), color).save(path)
+            paths.append(str(path))
+
+        create_panel, _, _ = self.panel_factory(directory, [])
+        with gr.Blocks(analytics_enabled=False) as app:
+            panel = create_panel("txt2img", directory)
+            self.assertIsInstance(panel.gallery.select, EventWrapper)
+            self.assertIsInstance(panel.generation_info.change, EventWrapper)
+            outputs = [panel.gallery, panel.generation_info, panel.infotext]
+            gr.Button("Generate", elem_id="generate").click(
+                lambda: (paths, '{"infotexts":["first","second"]}', "<p>first</p>"), outputs=outputs, queue=False
+            )
+            gr.Button("Replace", elem_id="replace").click(
+                lambda: (gr.update(value=paths, selected_index=1), '{"infotexts":["A","B"]}', "<p>A</p>"),
+                outputs=outputs,
+                queue=False,
+            )
+            gr.Button("Info only", elem_id="info_only").click(
+                lambda: '{"infotexts":["C","D"]}', outputs=panel.generation_info, queue=False
+            )
+
+        scripts = ["script.js", "javascript/ui.js", "javascript/generationParams.js"]
+        port = reserve_local_port()
+        self.addCleanup(app.close)
+        app.launch(
+            server_name="127.0.0.1",
+            server_port=port,
+            prevent_thread_lock=True,
+            quiet=True,
+            ssr_mode=False,
+            head="".join(inline_javascript(ROOT / script) for script in scripts),
+            _app=create_gradio_compatibility_app(build_patched_tabs_asset()),
+        )
+        with cdp_page(chromium, f"http://127.0.0.1:{port}/") as page:
+            self.assertTrue(page.wait_for("#generate", "true"))
+            page.evaluate("document.querySelector('#generate').click()")
+            info = "#html_info_txt2img p"
+            self.assertTrue(page.wait_for(info, "element.textContent === 'first'"))
+            self.assertTrue(
+                page.wait_for("#txt2img_gallery", "element.querySelectorAll('.thumbnail-item').length === 2")
+            )
+            page.evaluate("document.querySelectorAll('#txt2img_gallery .thumbnail-item')[1].click()")
+            self.assertTrue(page.wait_for(info, "element.textContent === 'second'"))
+            page.evaluate("document.querySelector('#replace').click()")
+            self.assertTrue(page.wait_for(info, "element.textContent === 'B'"))
+            page.evaluate("document.querySelector('#info_only').click()")
+            self.assertTrue(page.wait_for(info, "element.textContent === 'D'"))
+            self.assertEqual(page.exceptions, [])
 
     def gradio_stage(self, app, method, *args):
         async def execute():
