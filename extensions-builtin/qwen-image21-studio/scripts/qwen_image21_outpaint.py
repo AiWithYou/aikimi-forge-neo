@@ -6,6 +6,7 @@ import os
 import tempfile
 import threading
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -55,6 +56,16 @@ class PreparedCanvas:
 def _draft_settings(margins, version, scene):
     # int and integral float inputs from Gradio describe the same request.
     return tuple(map(float, margins)), version, scene.strip()
+
+
+def _settings_error(margins, version, scene):
+    if not all(type(v) in (int, float) and 0 <= v <= MAX_SIDE and int(v) == v for v in margins):
+        return f"余白は0〜{MAX_SIDE} pxの整数で指定してください。"
+    if type(version) is not str or (version != "none" and version not in WEIGHTS):
+        return "Outpaint LoRAはなし・v1・v2を選んでください。"
+    if type(scene) is not str or len(scene) > 10000:
+        return "描き足す内容は10000文字以内で入力してください。"
+    return None
 
 
 def input_signature(source, left, top, right, bottom, version, scene):
@@ -220,14 +231,7 @@ def draft_changed(source, left, top, right, bottom, version, scene, state, bindi
         try:
             margins = (left, top, right, bottom)
             # Keep image-first validation for malformed inputs. A settings match still needs fresh pixels.
-            if (
-                isinstance(source, Image.Image)
-                and type(version) is str
-                and (version == "none" or version in WEIGHTS)
-                and type(scene) is str
-                and len(scene) <= 10000
-                and all(type(v) in (int, float) and 0 <= v <= MAX_SIDE and int(v) == v for v in margins)
-            ):
+            if isinstance(source, Image.Image) and not _settings_error(margins, version, scene):
                 changed = _draft_settings(margins, version, scene) != state.inputs[1:]
             if not changed:
                 changed = input_signature(source, left, top, right, bottom, version, scene) != state.inputs
@@ -301,23 +305,52 @@ def generated_status(state, generated, dirty):
     )
 
 
-def restore_original(state, generated, feather, binding, dirty):
+def _click_image(value, component):
+    # With preprocess=False Gradio still checks and caches uploads. Decode only after checking settings.
+    if component is None or value is None:
+        return value
+    return component.preprocess(component.data_model.model_validate(value))
+
+
+def restore_original(
+    state, generated, feather, binding, dirty, source, left, top, right, bottom, version, scene, *, uploads=(None, None)
+):
     if not state:
         raise gr.Error("先に参照PNGを作成してください。")
     if dirty:
         raise gr.Error("未反映の変更があります。参照PNGを作成し直してください。")
     if binding != state.token:
         raise gr.Error("参照が新しくなりました。今回の参照から生成した画像を選び直してください。")
+    margins = (left, top, right, bottom)
+    if error := _settings_error(margins, version, scene):
+        raise gr.Error(error)
+    if type(feather) not in (int, float) or not 0 <= feather <= 128 or int(feather) != feather:
+        raise gr.Error("境界をなじませる幅は0〜128 pxの整数で指定してください。")
+    source_input, generated_input = uploads
     try:
+        # An earlier draft response can have reset dirty after the user changed the source.
+        if (
+            _draft_settings(margins, version, scene) != state.inputs[1:]
+            or input_signature(_click_image(source, source_input), *margins, version, scene) != state.inputs
+        ):
+            raise gr.Error("未反映の変更があります。入力を元に戻すか、参照PNGを作成し直してください。")
+        generated = _click_image(generated, generated_input)
         return stitch(state.original, generated, state.plan, feather)
-    except (OSError, ValueError) as exc:
+    except gr.Error:
+        raise
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise gr.Error("画像を読み込めません。アップロードし直してください。") from exc
+    except ValueError as exc:
         raise gr.Error(str(exc)) from exc
 
 
-def finish_for_ui(state, generated, feather, binding, dirty):
-    result = restore_original(state, generated, feather, binding, dirty)
+def finish_for_ui(state, generated, feather, binding, dirty, *inputs, uploads=(None, None)):
+    try:
+        result = restore_original(state, generated, feather, binding, dirty, *inputs, uploads=uploads)
+    except gr.Error as exc:
+        return gr.skip(), gr.skip(), exc.message
     path = save_png(result, f"qwen-outpaint-{result.width}x{result.height}")
-    return result, gr.update(value=path, interactive=True, label="完成画像を保存")
+    return result, gr.update(value=path, interactive=True, label="完成画像を保存"), "完成画像を作成しました。"
 
 
 def cleared_result():
@@ -981,9 +1014,10 @@ def on_ui_tabs(profile_controls=None):
             **PRIVATE,
         )
         restore_button.click(
-            finish_for_ui,
-            inputs=[state, generated, feather, binding, dirty],
-            outputs=[restored, final_download],
+            partial(finish_for_ui, uploads=(source, generated)),
+            inputs=[state, generated, feather, binding, dirty, *prepare_inputs],
+            outputs=[restored, final_download, validation],
+            preprocess=False,  # Report invalid margins here before gr.Number rejects them.
             **PRIVATE,
         )
         for component in prepare_inputs:
@@ -1045,7 +1079,7 @@ def on_ui_tabs(profile_controls=None):
             )
         canvas_commit.change(
             commit_canvas, inputs=[canvas_commit, source], outputs=[left, top, right, bottom], **PRIVATE
-        )
+        ).failure(fn=None, inputs=margins, outputs=[], js="(...pads) => window.qwen21OutpaintMargins(pads)", **PRIVATE)
         for button, pads in (
             (horizontal, (128, 0, 128, 0)),
             (vertical, (0, 128, 0, 128)),

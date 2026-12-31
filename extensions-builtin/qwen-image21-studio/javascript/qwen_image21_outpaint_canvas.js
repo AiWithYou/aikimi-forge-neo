@@ -3,6 +3,7 @@
     const states = new WeakMap();
     const canvasSelector = '#qwen21-outpaint-canvas .qoc';
     let latestPads = null;
+    let gradioPads = null;
     let drag = null;
     let pendingFocus = null;
     let observedView = null;
@@ -69,7 +70,7 @@
         latestPads = [...st.pads];
         render(root);
         const input = gradioApp().querySelector('#qwen21-outpaint-canvas-commit textarea, #qwen21-outpaint-canvas-commit input');
-        if (!input) return;
+        if (!input) return window.qwen21OutpaintMargins(gradioPads);
         input.value = JSON.stringify({w: st.w, h: st.h, pads: st.pads, nonce: Date.now()});
         updateInput(input);
     }
@@ -77,8 +78,9 @@
     // The image response can arrive after a preset or numeric edit. Never echo
     // Gradio's own changes back through the commit input.
     window.qwen21OutpaintMargins = (pads, sourceChanged = false) => {
+        gradioPads = pads.map(v => Number.isFinite(v) ? clamp(Math.trunc(v), 0, 4096) : 0);
         if (!sourceChanged && latestPads?.every((v, i) => v === pads[i])) return;
-        latestPads = pads.map(v => Number.isFinite(v) ? clamp(Math.trunc(v), 0, 4096) : 0);
+        latestPads = gradioPads;
         if (drag) releaseDrag();
         if (sourceChanged) {
             pendingFocus = null;
@@ -174,6 +176,14 @@
     document.addEventListener('focusin', e => {
         if (!e.target.closest?.(canvasSelector)) pendingFocus = null;
     });
+    // The canvas draws immediately, but the manual finish callback reads Gradio's four margins.
+    document.addEventListener('click', e => {
+        if (!e.target.closest?.('#qwen21-outpaint-stitch')) return;
+        if (drag || latestPads?.some((v, i) => v !== gradioPads[i])) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        }
+    }, true);
     document.addEventListener('click', e => {
         const button = e.target.closest?.('#qwen21-outpaint-canvas .qoc button');
         if (!button || button.classList.contains('qoc-h') || button.classList.contains('qoc-picture')) return;
