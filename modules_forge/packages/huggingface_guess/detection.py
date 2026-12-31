@@ -22,7 +22,7 @@ def count_blocks(state_dict_keys: list[str], prefix_string: str) -> int:
 def tensor_shape(state_dict: dict, key: str) -> tuple[int, ...]:
     quant_state_prefix = key + ".quant_state.bitsandbytes__"
     if any(k.startswith(quant_state_prefix) for k in state_dict):
-        from bitsandbytes.nn.modules import QuantState
+        from backend.operations_bnb import QuantState
 
         stats_prefix = key + "."
         quant_state_dict = {k[len(stats_prefix) :]: v for k, v in state_dict.items() if k.startswith(stats_prefix)}

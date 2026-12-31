@@ -1,11 +1,24 @@
 # Copyright Forge 2024
 
-import bitsandbytes as bnb
 import torch
-from bitsandbytes.functional import dequantize_4bit
-from bitsandbytes.nn.modules import Params4bit, QuantState
 
-from backend import memory_management, utils
+from backend import memory_management, operations, utils
+
+if not memory_management.bnb_enabled():
+    raise RuntimeError('Install the "bitsandbytes" package with --bnb to use NF4/FP4')
+
+# BNB subclasses torch.nn layers and creates persistent lookup tables at import time.
+with torch.inference_mode(False), operations._use_torch_layers(torch.nn.modules):
+    try:
+        import bitsandbytes as bnb
+        from bitsandbytes.nn.modules import Params4bit, QuantState
+
+        # Params4bit needs the package attribute even if a previous import cached the submodule.
+        dequantize_4bit = bnb.functional.dequantize_4bit
+    except Exception as error:
+        raise RuntimeError(
+            f"Failed to initialize bitsandbytes for NF4/FP4: {error}. Check the installation and restart Forge."
+        ) from error
 
 
 def functional_linear_4bits(x, weight, bias):
@@ -162,3 +175,39 @@ class ForgeLoader4Bit(torch.nn.Module):
             weight = weight.cuda().to(weight_original_device)
         self.weight = weight
         return self
+
+
+class ForgeOperationsBNB4bits(operations.ForgeOperations):
+    class Linear(ForgeLoader4Bit, operations.ForgeWeights):
+        def __init__(self, *args, **kwargs):
+            super().__init__(
+                device=operations.current_device, dtype=operations.current_dtype, quant_type=operations.current_bnb_dtype
+            )
+            self.parameters_manual_cast = operations.current_manual_cast_enabled
+
+        def forward(self, x):
+            if self.bias is not None and self.bias.dtype != x.dtype:
+                self.bias = utils.tensor2parameter(self.bias.to(x.dtype))
+
+            if self.weight_function or self.bias_function:
+                weight, bias, signal = operations.weights_manual_cast(
+                    self, x, weight_fn=functional_dequantize_4bit, skip_bias_dtype=True
+                )
+                with operations.main_stream_worker(weight, bias, signal):
+                    return torch.nn.functional.linear(x, weight, bias)
+
+            if not self.parameters_manual_cast:
+                return functional_linear_4bits(x, self.weight, self.bias)
+            elif not self.weight.bnb_quantized:
+                if x.device.type != "cuda":
+                    raise AssertionError("BnB must use CUDA as Computation Device")
+                layer_original_device = self.weight.device
+                self.weight = self.weight._quantize(x.device)
+                bias = self.bias.to(x.device) if self.bias is not None else None
+                out = functional_linear_4bits(x, self.weight, bias)
+                self.weight = self.weight.to(layer_original_device)
+                return out
+            else:
+                weight, bias, signal = operations.weights_manual_cast(self, x, skip_weight_dtype=True, skip_bias_dtype=True)
+                with operations.main_stream_worker(weight, bias, signal):
+                    return functional_linear_4bits(x, weight, bias)
