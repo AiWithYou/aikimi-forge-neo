@@ -45,6 +45,40 @@ def update_logfile(logfile_path, fields):
         writer.writerows(rows)
 
 
+def _write_gallery_zip(zip_filepath, filenames, fullfns):
+    import shutil
+    import tempfile
+    import time
+    from zipfile import ZipFile, ZipInfo
+
+    try:
+        previous = os.stat(zip_filepath)
+    except FileNotFoundError:
+        previous = None
+
+    temp = tempfile.NamedTemporaryFile(dir=os.path.dirname(zip_filepath), delete=False)
+    try:
+        with temp, ZipFile(temp, "w") as archive:
+            for arcname, filename in zip(filenames, fullfns, strict=True):
+                with open(filename, "rb") as src:
+                    stat = os.fstat(src.fileno())
+                    if previous is not None and os.path.samestat(previous, stat):
+                        raise shutil.SameFileError("ZIP output cannot be one of its inputs")
+
+                    info = ZipInfo(arcname, time.localtime()[:6])
+                    info.file_size = stat.st_size  # Let zipfile choose ZIP64 before writing the header.
+                    with archive.open(info, "w") as dst:
+                        shutil.copyfileobj(src, dst, 256 * 1024)
+                    if info.file_size != stat.st_size:
+                        raise OSError(f"ZIP entry size mismatch for {arcname}")
+
+        os.replace(temp.name, zip_filepath)
+    except BaseException:
+        # Closing the buffered file itself can fail when the disk is full.
+        os.unlink(temp.name)
+        raise
+
+
 def save_files(js_data, images, do_make_zip, index):
     filenames = []
     fullfns = []
@@ -132,12 +166,7 @@ def save_files(js_data, images, do_make_zip, index):
         zip_filename = namegen.apply(shared.opts.grid_zip_filename_pattern or "[datetime]_[[model_name]]_[seed]-[seed_last]")
         zip_filepath = os.path.join(path, f"{zip_filename}.zip")
 
-        from zipfile import ZipFile
-
-        with ZipFile(zip_filepath, "w") as zip_file:
-            for i in range(len(fullfns)):
-                with open(fullfns[i], mode="rb") as f:
-                    zip_file.writestr(filenames[i], f.read())
+        _write_gallery_zip(zip_filepath, filenames, fullfns)
         fullfns.insert(0, zip_filepath)
 
     return gr.update(value=fullfns, visible=True), plaintext_to_html(f"Saved: {filenames[0]}")
@@ -236,7 +265,7 @@ def create_output_panel(tabname, outdir, toprow=None):
 
                     save.click(
                         fn=call_queue.wrap_gradio_call_no_job(save_files),
-                        _js="(x, y, z, w) => [x, y, false, selected_gallery_index()]",
+                        _js=f"(x, y, z, w) => [x, y, false, selected_gallery_index_id({json.dumps(res.gallery.elem_id)})]",
                         inputs=[
                             res.generation_info,
                             res.gallery,
@@ -252,7 +281,7 @@ def create_output_panel(tabname, outdir, toprow=None):
 
                     save_zip.click(
                         fn=call_queue.wrap_gradio_call_no_job(save_files),
-                        _js="(x, y, z, w) => [x, y, true, selected_gallery_index()]",
+                        _js=f"(x, y, z, w) => [x, y, true, selected_gallery_index_id({json.dumps(res.gallery.elem_id)})]",
                         inputs=[
                             res.generation_info,
                             res.gallery,

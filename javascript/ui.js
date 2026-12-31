@@ -29,7 +29,7 @@ function selected_gallery_index() {
 }
 
 function gallery_container_buttons(gallery_container) {
-    return gradioApp().querySelectorAll(`#${gallery_container} .thumbnail-item.thumbnail-small`);
+    return gradioApp().querySelectorAll(`#${CSS.escape(gallery_container)} .thumbnail-item.thumbnail-small`);
 }
 
 function selected_gallery_index_id(gallery_container) {
@@ -38,12 +38,13 @@ function selected_gallery_index_id(gallery_container) {
     );
 }
 
-function extract_image_from_gallery(gallery) {
+function extract_image_from_gallery(gallery, galleryId = null) {
     if (gallery.length === 0) {
         return [null];
     }
 
-    let index = selected_gallery_index();
+    let index =
+        typeof galleryId === "string" && galleryId ? selected_gallery_index_id(galleryId) : selected_gallery_index();
 
     if (index < 0 || index >= gallery.length) {
         // Use the first image in the gallery as the default

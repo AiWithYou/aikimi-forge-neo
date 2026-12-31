@@ -180,6 +180,30 @@ assert.deepEqual(render(id, json), [
 ]);
 """)
 
+    def test_seed_reuse_uses_the_last_infotext_only_without_a_selection(self):
+        self.run_generation_params(r"""
+const txt = "txt2img_gallery", img = "img2img_gallery";
+const info = JSON.stringify({infotexts: ["grid", "first", "selected", "last"], all_seeds: [1, 2]});
+const reuse = (id, json) => [...context.seedInfotext(id, json)];
+selected.set(img, 1);
+assert.deepEqual(reuse(txt, info), ["last"]);
+assert.deepEqual(render(txt, info), []);
+selected.set(txt, 2);
+assert.deepEqual(reuse(txt, info), ["selected"]);
+assert.deepEqual(reuse(img, info), ["first"]);
+assert.deepEqual(reuse(txt, JSON.stringify({infotexts: ["a", "b", "new"]})), ["new"]);
+for (const invalid of [null, "", "{", "null", "{}", '{"infotexts":["last"]}']) {
+    assert.deepEqual(reuse(txt, invalid), [""]);
+}
+for (const value of [null, "", 42, {}]) {
+    assert.deepEqual(reuse(txt, JSON.stringify({infotexts: ["a", "b", value, "last"]})), [""]);
+}
+for (const index of [-2, 4, 0.5, "0", NaN]) {
+    selected.set(txt, index);
+    assert.deepEqual(reuse(txt, info), [""]);
+}
+""")
+
     def test_controlnet_active_units_waits_for_lazy_panels_once(self):
         source = CONTROLNET_UNITS_JS.read_text(encoding="utf-8")
 

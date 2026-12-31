@@ -172,7 +172,7 @@ class ForgeLoraSelectionTests(unittest.TestCase):
             self.assertEqual(records[str(path)], {"version": list(local_assets.file_version(path)), "sha256": full})
             self.assertIn(full, fixture.model.current_lora_hash)
 
-        local_assets._digest.cache_clear()
+        local_assets._cached_digest.cache_clear()
         fixture.reader.reset_mock()
         with count_weight_bytes(files) as totals:
             self.assertEqual(load(list(entries)), {})

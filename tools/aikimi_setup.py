@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -282,39 +282,48 @@ def _display_url(value: str) -> str:
 _FileIdentity = tuple[int, int, int | None, int, int]
 
 
-def _windows_change_time(fd: int) -> int | None:
-    """Python's Windows ctime is the creation time, not NTFS ChangeTime."""
+def _open_for_rename(path: str, flags: int) -> int:
+    """Allow readers and rename, but no writers until the new ChangeTime is known."""
+    import _winapi
+    import msvcrt
+
+    share = 0x01 | 0x04  # FILE_SHARE_READ | FILE_SHARE_DELETE
+    handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, share, 0, _winapi.OPEN_EXISTING, 0, 0)
     try:
-        import ctypes
-        import msvcrt
-
-        class FileBasicInfo(ctypes.Structure):
-            _fields_ = [
-                ("created", ctypes.c_longlong),
-                ("accessed", ctypes.c_longlong),
-                ("written", ctypes.c_longlong),
-                ("changed", ctypes.c_longlong),
-                ("attributes", ctypes.c_ulong),
-            ]
-
-        info = FileBasicInfo()
-        if ctypes.windll.kernel32.GetFileInformationByHandleEx(
-            ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0, ctypes.byref(info), ctypes.sizeof(info)
-        ):
-            return info.changed or None
-    except (AttributeError, ImportError, OSError, ValueError):
-        return None
-    return None
+        return msvcrt.open_osfhandle(handle, flags)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
 
 
-def _file_identity(path: Path) -> _FileIdentity | None:
+def _file_identity(path: Path, *, guard: ExitStack | None = None) -> _FileIdentity | None:
     if path.is_symlink() or not path.is_file():
         return None
+    if guard is not None and os.name == "nt":
+        try:
+            stream = guard.enter_context(open(path, "rb", opener=_open_for_rename))
+        except (ImportError, AttributeError):
+            return None
+        return _fd_identity(stream.fileno())
     with path.open("rb") as stream:
-        fd = stream.fileno()
+        return _fd_identity(stream.fileno())
+
+
+def _fd_identity(fd: int) -> _FileIdentity | None:
+    if os.name == "nt":
+        if not __package__ and str(REPOSITORY_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPOSITORY_ROOT))
+        try:
+            from modules_forge.file_stamp import file_stamp
+        except ModuleNotFoundError as error:
+            if error.name not in ("modules_forge", "modules_forge.file_stamp"):
+                raise
+            return None  # A standalone copy must verify the bytes again.
+        info, changed = file_stamp(fd)
+    else:
         info = os.fstat(fd)
-        changed = _windows_change_time(fd) if os.name == "nt" else info.st_ctime_ns
-        return info.st_size, info.st_mtime_ns, changed, info.st_ino, info.st_dev
+        changed = info.st_ctime_ns
+    return info.st_size, info.st_mtime_ns, changed, info.st_ino, info.st_dev
 
 
 def _repair_identity(path: Path) -> _FileIdentity | None:
@@ -328,16 +337,21 @@ def _repair_identity(path: Path) -> _FileIdentity | None:
 
 def _replace_verified(temporary: Path, target: Path, before: _FileIdentity | None) -> _FileIdentity | None:
     """Publish a verified file and return its new identity only if the same file survived the rename."""
-    if before is not None and _repair_identity(temporary) != before:
-        before = None
-    os.replace(temporary, target)
-    if before is None:
+    with ExitStack() as guard:
+        if before is not None:
+            try:
+                if None in before or _file_identity(temporary, guard=guard) != before:
+                    before = None
+            except OSError:
+                before = None
+        os.replace(temporary, target)
+        if before is None:
+            return None
+        # A rename can update ChangeTime. Size, mtime, inode and device must still match.
+        after = _repair_identity(target)
+        if after is not None and before[:2] == after[:2] and before[3:] == after[3:]:
+            return after
         return None
-    # A rename can update ChangeTime. Size, mtime, inode and device must still match.
-    after = _repair_identity(target)
-    if after is not None and before[:2] == after[:2] and before[3:] == after[3:]:
-        return after
-    return None
 
 
 @dataclass(frozen=True)

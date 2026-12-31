@@ -391,7 +391,7 @@ def test_orbit_standard_w4a8_detects_model_replacement_while_queued(tmp_path, mo
     lease.acquire.side_effect = [False, True]
     monkeypatch.setattr(bridge, "GPUOwnership", lambda: lease)
     monkeypatch.setattr(bridge, "release_forge_vram", Mock())
-    monkeypatch.setattr(bridge.time, "sleep", lambda _: None)
+    monkeypatch.setattr(bridge, "time", Mock(wraps=bridge.time, sleep=Mock()))
     ready = Mock()
     monkeypatch.setattr(bridge, "ensure_ready", ready)
     run = bridge.run_generation(request, tmp_path, "http://127.0.0.1:8189", tmp_path, tmp_path)

@@ -1798,6 +1798,7 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
         return self.mask_blur
 
     def init(self, all_prompts, all_seeds, all_subseeds):
+        self.init_img_hash = None
         self.extra_generation_params["Denoising strength"] = self.denoising_strength
 
         self.image_cfg_scale: float = None
@@ -1869,13 +1870,16 @@ class StableDiffusionProcessingImg2Img(StableDiffusionProcessing):
         final_overlay_mask = base_overlay_mask
 
         for img in self.init_images:
+            self.init_img_hash = None
             local_crop_region = crop_region
             local_overlay_mask = base_overlay_mask
-            self.init_img_hash = hashlib.md5(img.tobytes()).hexdigest()
 
-            # Save init image
             if opts.save_init_img:
-                images.save_image(img, path=opts.outdir_init_images, basename=None, forced_filename=self.init_img_hash, save_to_dirs=False, existing_info=img.info)
+                init_img_hash = hashlib.md5(img.tobytes(), usedforsecurity=False).hexdigest()
+                # The API can disable saving while the image is being hashed.
+                if opts.save_init_img:
+                    images.save_image(img, path=opts.outdir_init_images, basename=None, forced_filename=init_img_hash, save_to_dirs=False, existing_info=img.info)
+                    self.init_img_hash = init_img_hash
 
             image = images.flatten(img, opts.img2img_background_color)
             _image_size: tuple[int, int] = image.size
