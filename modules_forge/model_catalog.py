@@ -91,6 +91,28 @@ def discover_files(roots, *, suffixes=(".safetensors", ".gguf"), folders=False, 
     ]
 
 
+def _label_suffix_depths(records) -> dict[str, int]:
+    """Find the shortest shared depth that distinguishes each group of duplicate labels."""
+    counts = Counter(label.casefold() for label, _, _ in records)
+    groups = {key: [] for key, count in counts.items() if count > 1}
+    if not groups:
+        return {}
+
+    for label, _, parent in records:
+        group = groups.get(label.casefold())
+        if group is not None:
+            group.append(parent)
+
+    depths = {}
+    for key, parents in groups.items():
+        depth = 1
+        limit = max(len(p.parts) for p in parents)
+        while depth < limit and len({p.parts[-depth:] for p in parents}) < len(parents):
+            depth += 1
+        depths[key] = depth
+    return depths
+
+
 def choice_labels(paths, roots=(), current: str = "") -> list[tuple[str, str]]:
     """Use relative display labels and canonical path values, including a missing selection."""
     candidates = list(paths)
@@ -107,14 +129,10 @@ def choice_labels(paths, roots=(), current: str = "") -> list[tuple[str, str]]:
                 parent = root
                 break
         records.append((label, path, parent))
-    counts = Counter(label.casefold() for label, _, _ in records)
+    depths = _label_suffix_depths(records)
     labels = []
     for label, path, parent in records:
-        if counts[label.casefold()] > 1:
-            peers = [p for other, _, p in records if other.casefold() == label.casefold()]
-            depth = 1
-            while depth < len(parent.parts) and len({tuple(p.parts[-depth:]) for p in peers}) < len(peers):
-                depth += 1
+        if depth := depths.get(label.casefold()):
             label += " · " + "/".join(parent.parts[-depth:])
         if not path.exists():
             label += " (見つかりません)"
