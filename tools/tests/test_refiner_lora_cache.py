@@ -69,7 +69,8 @@ class RefinerLoraCacheTests(unittest.TestCase):
         self.p = self.scope["StableDiffusionProcessing"](steps=20, refiner_switch_at=0.5)
         target = self.p.refiner_checkpoint_info = SimpleNamespace(filename="refiner", infotext_title=lambda: "refiner")
         self.p.refiner_selection = SimpleNamespace(
-            current=lambda: target, is_loaded=lambda model: False, verify_file=lambda info: self.assertIs(info, target)
+            current=lambda: target, is_loaded=lambda model: False, verify_file=lambda info: self.assertIs(info, target),
+            verify_switch=Mock(),
         )
         self.p.prompts, self.p.negative_prompts = ["positive" + tags], ["negative"]
         self.p.parse_extra_network_prompts()
@@ -88,6 +89,24 @@ class RefinerLoraCacheTests(unittest.TestCase):
         }
         with patch.dict(sys.modules, dependencies):
             self.assertTrue(self.scope["apply_refiner"](Mock(p=self.p, model_wrap=None), None, 0.25))
+
+    def test_fast_switch_rejects_a_stale_hash_before_unloading(self):
+        self.start()
+        self.p.refiner_selection.verify_switch.side_effect = ValueError("changed before unloading")
+        with self.assertRaisesRegex(ValueError, "before unloading"):
+            self.switch(fast=True)
+        self.assertIsNone(self.scope["ORIGINAL_CHECKPOINT"])
+        self.assertEqual(self.data.forge_hash, "base")
+        self.activate.assert_not_called()
+
+    def test_fast_switch_invalidates_written_weights_if_the_source_changed_during_copy(self):
+        self.start()
+        self.p.refiner_selection.verify_file = Mock(side_effect=[None, None, ValueError("changed during copy")])
+        with self.assertRaisesRegex(ValueError, "during copy"):
+            self.switch(fast=True)
+        self.assertIsNone(self.scope["ORIGINAL_CHECKPOINT"])
+        self.assertEqual(self.data.forge_hash, "")
+        self.activate.assert_not_called()
 
     def test_repeated_fast_switches_reuse_both_base_conditions(self):
         for _ in range(4):

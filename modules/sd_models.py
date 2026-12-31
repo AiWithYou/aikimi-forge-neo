@@ -164,15 +164,25 @@ class CheckpointInfo:
         self._digest = [None]
         self._selected_version = None
         self._set_hash(hashes.sha256_from_cache(self.filename, cache_key, False, prefetched_sha256_entry))
+        self._hash_entry = prefetched_sha256_entry if self.sha256 and prefetched_sha256_entry is not ... else None
 
     @property
     def sha256(self):
         return self._digest[0]
 
     def file_version(self):
-        from modules_forge.local_assets import file_version
+        from modules.file_identity import cache_file_identity
 
-        return file_version(self.filename)
+        return cache_file_identity(self.filename)
+
+    def hash_version(self, digest):
+        # A later stat could already refer to another file. Use the stamp from the hash read.
+        entry = self._hash_entry or cache.cache("hashes").get(self.cache_key(self.filename))
+        if entry and entry.get("sha256") == digest:
+            version = entry.get("file_identity")
+            if version and len(version) == 7 and version[-1] is not None:
+                return version
+        return None
 
     def _set_hash(self, sha256, *, version=None):
         # Unhashed selections share the first result. Never overwrite a known digest.
@@ -208,12 +218,13 @@ class CheckpointInfo:
             self._hash_request += 1
             request = self._hash_request
         sha256 = hashes.sha256(self.filename, self.cache_key(self.filename))
-        version = self.file_version() if self._selected_version is not None and sha256 else None
+        version = self.hash_version(sha256) if self._selected_version is not None and sha256 else None
         with _checkpoint_lock:
             # A later request may already have confirmed even an unchanged digest.
             if request < self._hash_applied:
                 return self.shorthash
             self._hash_applied = request
+            self._hash_entry = None
             registered = checkpoint_aliases.get(self._path_key) is self
             if registered and _pending_registrations is not None:
                 # The scan may have read a previous cache entry, even for an identical digest.
@@ -416,22 +427,29 @@ class CheckpointSelection:
             self._digest = self.info._digest
         self._confirmed = None
         self._resolved = None
-        self._bind(self.info)
+        self.info = self._bind(self.info)
 
     @property
     def sha256(self):
         return self._confirmed or self._digest[0]
 
     def _bind(self, info):
+        expected = self.sha256
         version = info.file_version()
+        digest = info.sha256
+        if not expected and digest and info.hash_version(digest) != version:
+            raise ValueError("The selected checkpoint changed before its hash was known.")
         with _checkpoint_lock:
-            if checkpoint_aliases.get(info._path_key) is not info:
+            latest = checkpoint_aliases.get(info._path_key)
+            if latest is None or latest._path_key != info._path_key or latest.sha256 != digest:
                 raise ValueError("The selected checkpoint changed during refresh.")
-            if self.sha256:
-                if self.sha256 != info.sha256:
-                    raise ValueError("The selected checkpoint changed during refresh.")
-            elif self._resolved is not None and (self._version != version or (version[2] is None and info is not self._resolved)):
+            if self._resolved is not None and self._resolved._path_key == info._path_key and self._version != version:
+                raise ValueError("The selected checkpoint changed during refresh.")
+            if self.sha256 and self.sha256 != digest:
+                raise ValueError("The selected checkpoint changed during refresh.")
+            if not self.sha256 and version[-1] is None and (latest is not info or self._resolved not in (None, latest)):
                 raise ValueError("The selected checkpoint changed before its hash was known.")
+            info = latest
             if not info.sha256:
                 # Only share the first hash with selections made on this file version.
                 if info._selected_version not in (None, version):
@@ -441,6 +459,12 @@ class CheckpointSelection:
             self._digest = info._digest
             self._version = version
         return info
+
+    def verify_switch(self, info):
+        # Fast Refiner bypasses the loader that normally verifies the full digest.
+        if self._version[-1] is None or (self.sha256 and info.hash_version(self.sha256) != self._version):
+            raise ValueError("The selected checkpoint changed or could not be verified.")
+        self.verify_file(info)
 
     def verify_file(self, info):
         if self._resolved is not info or info.file_version() != self._version:
@@ -458,7 +482,8 @@ class CheckpointSelection:
         if active is None or active._path_key != self._resolved._path_key:
             return False
         digest, version = model.loaded_checkpoint
-        return version == self._version and (not self.sha256 or digest == self.sha256)
+        _, modified, size, _, inode, _, changed = self._version
+        return version == (size, modified, changed, inode) and (not self.sha256 or digest == self.sha256)
 
     def matches(self, info):
         return info._path_key == self.path_key and (not self.sha256 or info.sha256 == self.sha256)

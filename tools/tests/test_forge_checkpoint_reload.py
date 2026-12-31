@@ -54,12 +54,14 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             "forge_model_reload",
         }
         nodes = [node for node in tree.body if getattr(node, "name", None) in names]
+        self.hash_records = {}
         self.namespace = {
             "os": os,
             "logging": logging,
             "cmd_opts": SimpleNamespace(ckpt_dirs=[]),
             "model_path": str(self.root),
             "hashes": SimpleNamespace(sha256_from_cache=lambda *_args: None),
+            "cache": SimpleNamespace(cache=lambda _: self.hash_records),
             "_checkpoint_lock": threading.Lock(),
             "_pending_registrations": None,
             "checkpoints_list": {},
@@ -215,6 +217,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         loader.forge_loader.side_effect = None
         self.namespace.update(script_callbacks=Mock(), processing=SimpleNamespace())
         self.namespace["hashes"].sha256 = Mock(return_value=digest)
+        self.hash_records[self.info.cache_key(self.info.filename)] = {"sha256": digest, "file_identity": self.info.file_version()}
         self.data.set_sd_model = Mock()
         with stub_modules({"backend.loader": loader}):
             self.reload(selection=selection)

@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from modules import file_identity
 from modules_forge import local_assets
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +48,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.loader = SimpleNamespace(load_models=lambda **_kwargs: self.files)
         self.enterContext(patch.object(local_assets, "library", return_value={}))
         self.enterContext(patch.object(local_assets, "selection", return_value={}))
+        self.hash_cache = SimpleNamespace(get_many=lambda _: {}, get=Mock(return_value=None))
         self.namespace = {
             "os": os,
             "cmd_opts": self.cmd_opts,
@@ -55,7 +57,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
             "hashes": self.hashes,
             "checkpoint_roots": lambda: [self.models],
             "modelloader": self.loader,
-            "cache": SimpleNamespace(cache=lambda _: SimpleNamespace(get_many=lambda _: {})),
+            "cache": SimpleNamespace(cache=lambda _: self.hash_cache),
             "_checkpoint_lock": threading.Lock(),
             "_pending_registrations": None,
             "checkpoints_list": {},
@@ -412,13 +414,13 @@ class CheckpointPathIdentityTests(unittest.TestCase):
     def test_unhashed_selection_rechecks_once_per_refresh_outside_the_registry_lock(self):
         self.files = [str(self.make_file(self.models))]
         self.list_models()
-        version = local_assets.file_version
+        stamp = Mock(wraps=self.checkpoint_info.file_version)
 
         def read(path):
             self.assertFalse(self.namespace["_checkpoint_lock"].locked())
-            return version(path)
+            return stamp(path)
 
-        with patch.object(local_assets, "file_version", side_effect=read) as stamp:
+        with patch.object(self.checkpoint_info, "file_version", read):
             target = self.selection(self.files[0])
             self.list_models()
             active = target.current()
@@ -428,10 +430,94 @@ class CheckpointPathIdentityTests(unittest.TestCase):
                 self.assertIs(target.current(), active)
             stamp.assert_not_called()
 
+    def test_a_refresh_cannot_pair_an_old_hash_with_replacement_file_attributes(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.hashes.sha256_from_cache = lambda *_: "a" * 64
+        self.list_models()
+        target = self.selection(str(path))
+        self.list_models()
+        path.write_bytes(b"other model")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.current()
+
+    def test_unchanged_rescan_during_a_version_check_keeps_the_latest_registration(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        read = self.checkpoint_info.file_version
+
+        def rescan(filename):
+            stamp = read(filename)
+            self.list_models()
+            return stamp
+
+        for digest in (None, "a" * 64):
+            self.hashes.sha256_from_cache = Mock(return_value=digest)
+            self.list_models()
+            with patch.object(self.checkpoint_info, "file_version", rescan):
+                target = self.selection(path)
+                self.list_models()
+                self.assertIs(target.current(), self.namespace["get_closet_checkpoint_match"](path))
+
+    def test_an_unhashed_selection_does_not_adopt_a_hash_from_another_file_version(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.list_models()
+        target = self.selection(str(path))
+        other = self.make_file(self.models, "other.ckpt")
+        self.hash_cache.get.return_value = {"sha256": "a" * 64, "file_identity": file_identity.cache_file_identity(other)}
+        target.info.calculate_shorthash()
+        self.assertIsNone(target.sha256)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.current()
+
+    def test_a_hash_computed_during_the_first_version_read_must_match_that_version(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.list_models()
+        info = self.namespace["get_closet_checkpoint_match"](str(path))
+        version = info.file_version()
+
+        def replace(_info):
+            path.write_bytes(b"new model")
+            info.calculate_shorthash()
+            return version
+
+        with patch.object(self.checkpoint_info, "file_version", replace):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.selection(str(path))
+
+    def test_fast_switch_uses_a_matching_prefetched_hash_and_drops_it_on_rehash(self):
+        path = str(self.make_file(self.models))
+        key = self.checkpoint_info.cache_key(path)
+        record = {"sha256": "a" * 64, "file_identity": file_identity.cache_file_identity(path)}
+        self.files = [path]
+        self.hash_cache.get_many = lambda _: {key: record}
+        self.hashes.sha256_from_cache = lambda *_: record["sha256"]
+        self.list_models()
+        target = self.selection(path)
+        target.verify_switch(target.current())
+        self.hash_cache.get.assert_not_called()
+        target.current().calculate_shorthash()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.verify_switch(target.current())
+        self.hash_cache.get.assert_called_once_with(key)
+
+    def test_fast_switch_rejects_a_stale_entry_even_before_selection(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.hashes.sha256_from_cache = lambda *_: "a" * 64
+        self.hash_cache.get.return_value = {"sha256": "a" * 64, "file_identity": file_identity.cache_file_identity(path)}
+        self.list_models()
+        path.write_bytes(b"new model")
+        target = self.selection(str(path))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.verify_switch(target.current())
+
     def test_weak_file_version_cannot_identify_a_new_unhashed_entry(self):
         self.files = [str(self.make_file(self.models))]
         self.list_models()
-        with patch.object(local_assets, "file_version", return_value=(0, 0, None, 10)):
+        with patch.object(self.checkpoint_info, "file_version", return_value=("file", 0, 0, 0, 10, 0, None)):
             target = self.selection(self.files[0])
             self.list_models()
             with self.assertRaisesRegex(ValueError, "changed"):
@@ -445,6 +531,8 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         same = self.selection(path)
         a, b = "a" * 64, "a" * 10 + "b" * 54
         self.hashes.sha256 = Mock(side_effect=[a, b, None, b, a])
+        version = file_identity.cache_file_identity(path)
+        self.hash_cache.get.side_effect = [{"file_identity": version, "sha256": digest} for digest in (a, b)]
         info = first.info
         info.calculate_shorthash()
         info.calculate_shorthash()
@@ -466,6 +554,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.files = [path]
         self.list_models()
         target = self.selection(path)
+        self.hash_cache.get.return_value = {"sha256": "a" * 64, "file_identity": file_identity.cache_file_identity(path)}
         target.info.calculate_shorthash()
         self.hashes.sha256 = lambda *_: "b" * 64
         target.info.calculate_shorthash()
@@ -479,6 +568,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.files = [initial, first]
         self.list_models()
         target = self.selection(first)
+        self.hash_cache.get.return_value = {"sha256": "a" * 64, "file_identity": file_identity.cache_file_identity(first)}
         target.info.calculate_shorthash()
         self.files.append(moved)
         self.hashes.sha256_from_cache = lambda path, *_: "a" * 64 if path == moved else "a" * 10 + "b" * 54

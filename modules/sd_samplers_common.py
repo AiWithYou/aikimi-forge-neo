@@ -299,6 +299,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
         )
         from backend.utils import load_torch_file
 
+        selection.verify_switch(refiner_checkpoint_info)
         for i, loaded_models in enumerate(current_loaded_models):
             if isinstance(loaded_models.model, UnetPatcher):
                 idx = i
@@ -321,15 +322,22 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
         selection.verify_file(refiner_checkpoint_info)
         main_entry.logger.info("Reloading state_dict...")
-        ORIGINAL_CHECKPOINT = shared.sd_model.sd_checkpoint_info.filename
-        load_state_dict(model, sd, ignore_start="llm")
+        try:
+            ORIGINAL_CHECKPOINT = shared.sd_model.sd_checkpoint_info.filename
+            load_state_dict(model, sd, ignore_start="llm")
 
-        if refiner_checkpoint_info.filename.lower().endswith(".gguf"):
+            if refiner_checkpoint_info.filename.lower().endswith(".gguf"):
 
-            from backend.memory_management import bake_gguf_model
+                from backend.memory_management import bake_gguf_model
 
-            sd_model.forge_objects.unet.model.gguf_baked = False
-            sd_model.forge_objects.unet.model = bake_gguf_model(sd_model.forge_objects.unet.model)
+                sd_model.forge_objects.unet.model.gguf_baked = False
+                sd_model.forge_objects.unet.model = bake_gguf_model(sd_model.forge_objects.unet.model)
+            selection.verify_file(refiner_checkpoint_info)
+        except Exception:
+            # A failed in-place copy can leave a mix of both sets of weights.
+            sd_models.model_data.forge_hash = ""
+            ORIGINAL_CHECKPOINT = None
+            raise
 
         # 1. reset the current_lora_hash so networks.py load_networks() parse the LoRA again
         sd_model.current_lora_hash = str([])
