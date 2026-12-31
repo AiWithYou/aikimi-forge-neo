@@ -284,6 +284,15 @@ class ExtraNetworksPageTests(unittest.TestCase):
                         path = os.path.relpath(model, self.root.parent)
                         self.assertIn(page.create_tree_file_item_html("txt2img", path, item), pane)
 
+    def test_single_card_uses_the_listed_path_if_the_display_name_is_an_ambiguous_alias(self):
+        target = self.root / "base [deadbeef].ckpt"
+        page = self.checkpoint_page(self.root / "base.ckpt", target)
+        self.sd_models.checkpoint_aliases[target.stem] = None
+        page.create_html("txt2img")
+        response = self.module.get_single_card(page.name, "txt2img", target.stem)
+        self.assertEqual(page.items[target.stem]["filename"], str(target))
+        self.assertIn(html.escape(self.module.quote_js(str(target))), json.loads(response.body)["html"])
+
     def test_single_checkpoint_card_refreshes_modules_and_description_using_lookup_name(self):
         model = self.root / "sample.safetensors"
         page = self.checkpoint_page(model)

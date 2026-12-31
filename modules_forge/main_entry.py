@@ -495,12 +495,28 @@ def checkpoint_from_infotext(title, default):
     return value
 
 
+def _checkpoint_for_selection(current):
+    info = sd_models.get_closet_checkpoint_match(current)
+    if info is not None and info.name == current:
+        return info
+    return sd_models.get_closet_checkpoint_match(current, from_infotext=True)
+
+
+def saved_checkpoint_value(current):
+    """Restore a dropdown label, never a coincidental hash or flattened API alias."""
+    info = _checkpoint_for_selection(current)
+    if info is not None and (
+        current in (info.name, info.filename, info.name_for_extra, info.short_title)
+        or (info.shorthash and os.path.basename(current) == os.path.basename(info.title))
+    ):
+        return info.tile(shared.opts.sd_checkpoint_dropdown_use_short)
+    return current
+
+
 def refresh_checkpoint_selection(current, choices):
     if current in choices:
         return gr.update(choices=choices, value=current)
-    info = sd_models.get_closet_checkpoint_match(current)
-    if info is None or info.name != current:
-        info = sd_models.get_closet_checkpoint_match(current, from_infotext=True)
+    info = _checkpoint_for_selection(current)
     value = info.tile(shared.opts.sd_checkpoint_dropdown_use_short) if info is not None else choices[0]
     return gr.update(choices=choices, value=value if value in choices else choices[0])
 
@@ -580,7 +596,7 @@ def make_checkpoint_manager_ui():
     ui_forge_unet_dtype = gr.Dropdown(label="Diffusion in Low Bits", value=None, choices=list(forge_unet_storage_dtype_options.keys()), elem_id="forge_ui_dtype")
 
     ui_checkpoint.input(checkpoint_change, inputs=[ui_checkpoint, ui_forge_preset], queue=False, show_progress=False)
-    ui_vae.input(modules_change, inputs=[ui_vae, ui_forge_preset], queue=False, show_progress=False)
+    ui_vae.input(modules_from_input, inputs=[ui_vae, ui_forge_preset], outputs=ui_vae, queue=False, show_progress=False)
     ui_forge_unet_dtype.input(dtype_change, inputs=[ui_forge_unet_dtype, ui_forge_preset], queue=False, show_progress=False)
 
 
@@ -696,25 +712,41 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
 
 
 def resolve_loading_modules(module_values: list) -> list:
-    """Use existing registrations for a temporary Hires pass."""
+    """Resolve selected modules without importing files."""
     if not module_values:
         return []
     ensure_module_registry()
     return resolve_module_values([value.strip().strip('"') if isinstance(value, str) else value for value in module_values])
 
 
-def modules_change(module_values: list, preset: str, save=True, refresh=True) -> bool:
-    """Resolve every selector before atomically updating the active and preset module paths."""
+def modules_from_input(module_values: list, preset: str):
+    """Only the model selector may add new local files to the library."""
     from modules_forge.local_assets import local_path, remember
 
-    module_values = [value.strip().strip('"') if isinstance(value, str) else value for value in module_values or []]
-    external = [str(local_path(value)) for value in module_values or []
-                if isinstance(value, str) and os.path.isabs(value) and os.path.isfile(value)
-                and _normalize_module_path(value) not in _module_path_to_selector]
+    values = [str(value or "").strip().strip('"') for value in module_values or []]
+    if not any(os.path.isabs(value) for value in values):
+        modules_change(values, preset)
+        return gr.skip()
+
+    paths, external = [], []
+    for value in values:
+        if os.path.isabs(value) and _normalize_module_path(value) not in _module_path_to_selector:
+            path = str(local_path(value))
+            external.append(path)
+        else:
+            # A new file with the same basename can change the old selector.
+            path = resolve_module_value(value)
+        paths.append(path)
     if external:
         remember("forge_module", external)
         _rebuild_module_registry(_ordered_module_roots())
-    modules = resolve_module_values(module_values)
+    modules_change(paths, preset)
+    return gr.update(choices=module_dropdown_choices(), value=module_values_to_ui_selectors(paths))
+
+
+def modules_change(module_values: list, preset: str, save=True, refresh=True) -> bool:
+    """Resolve every selector before atomically updating the active and preset module paths."""
+    modules = resolve_loading_modules(module_values)
     current_modules = getattr(shared.opts, "forge_additional_modules", [])
     active_changed = modules != current_modules
     preset_name = f"forge_additional_modules_{preset}" if preset is not None else None

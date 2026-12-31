@@ -845,6 +845,51 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
                         self.main_entry.resolve_generation_module_values([value])
                     self.assertEqual(caught.exception.reason, reason)
 
+    def test_applying_modules_cannot_import_an_unregistered_file(self):
+        from modules_forge import local_assets
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            external = root / "external.safetensors"
+            external.touch()
+            self.build_registry(root / "vae", root / "encoders")
+            with mock.patch.object(self.main_entry.paths, "models_path", str(root / "models")):
+                with self.assertRaises(self.main_entry.ModuleResolutionError):
+                    self.main_entry.modules_change([str(external)], None, save=False, refresh=False)
+                self.assertFalse(self.opts.set_calls)
+                self.assertNotIn(str(external), local_assets.library().get("forge_module", ()))
+
+    def test_manual_entry_imports_once_and_preserves_the_previous_selection_when_names_collide(self):
+        from modules_forge import local_assets
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            models = root / "models"
+            internal = models / "VAE" / "same.safetensors"
+            internal.parent.mkdir(parents=True)
+            internal.touch()
+            external = root / internal.name
+            external.touch()
+            ui = self.main_entry
+            self.build_registry(internal.parent, models / "text_encoder")
+            with (
+                mock.patch.object(ui.paths, "models_path", str(models)),
+                mock.patch.object(ui, "refresh_model_loading_parameters"),
+                mock.patch.object(local_assets, "remember", wraps=local_assets.remember) as remember,
+                mock.patch.object(ui, "_rebuild_module_registry", wraps=ui._rebuild_module_registry) as rebuild,
+            ):
+                with self.assertRaises(ui.ModuleResolutionError):
+                    ui.modules_from_input([str(external), "not-listed.safetensors"], "krea")
+                remember.assert_not_called()
+                updated = ui.modules_from_input([internal.name, f'"{external}"'], "krea")
+                expected = {str(internal), str(external)}
+                self.assertEqual(set(self.opts.data["forge_additional_modules"]), expected)
+                self.assertEqual(set(ui.resolve_module_values(updated["value"])), expected)
+                self.assertEqual(updated["choices"], ui.module_dropdown_choices())
+                ui.modules_from_input(updated["value"], "krea")
+                remember.assert_called_once_with("forge_module", [str(external)])
+                rebuild.assert_called_once()
+
     def test_hires_uses_registered_modules_without_importing_files(self):
         from modules_forge import local_assets
 

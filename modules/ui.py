@@ -266,6 +266,7 @@ def _create_generation_interfaces(txt2img, img2img):
                                     checkpoints_list, modules_list = _refresh_models()
 
                                     hr_checkpoint_name = gr.Dropdown(label="Hires Checkpoint", elem_id="hr_checkpoint", choices=checkpoints_list, value="Use same checkpoint", scale=2)
+                                    hr_checkpoint_name.resolve_saved_value = main_entry.saved_checkpoint_value
 
                                     hr_additional_modules = gr.Dropdown(label="Hires VAE / Text Encoder", elem_id="hr_vae_te", choices=modules_list, value=["Use same choices"], multiselect=True, scale=3)
 

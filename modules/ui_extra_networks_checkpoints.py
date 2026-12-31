@@ -26,6 +26,9 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
         item["onclick"] = self._checkpoint_onclick(lookup_name, item["user_metadata"])
 
     def create_item(self, name, index=None, enable_filter=True, possible_directories=None):
+        # A single-card refresh receives the displayed stem, which may also be another model's alias.
+        if not enable_filter and (listed := self.items.get(name)) is not None:
+            name = listed.get("_checkpoint_lookup_name", name)
         checkpoint = sd_models.checkpoint_aliases.get(name)
         if checkpoint is None:
             return

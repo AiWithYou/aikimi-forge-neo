@@ -281,7 +281,11 @@ def set_config(
                 should_refresh_model_loading_params = True
                 changed_keys.append(k)
         elif k == "forge_additional_modules":
-            modules_changed = main_entry.modules_change(v, preset=None, save=False, refresh=False)
+            if not is_api and not save_config:
+                # Restore the captured paths even if a refresh has removed a module from the list.
+                modules_changed = shared.opts.set(k, v, run_callbacks=run_callbacks)
+            else:
+                modules_changed = main_entry.modules_change(v, preset=None, save=False, refresh=False)
             if modules_changed:
                 should_refresh_model_loading_params = True
                 changed_keys.append(k)

@@ -646,6 +646,45 @@ class CheckpointPathIdentityTests(unittest.TestCase):
             self.assertIs(match(updated["value"]), match(base))
             self.assertEqual(ui.checkpoint_from_infotext(current, default), default)
 
+    def test_saved_dropdown_values_resolve_after_first_hash_without_reusing_a_replaced_model(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+        from tools.tests.test_ui_loadsave_selection import gr, load_add_component
+
+        ui, opts, _ = load_main_entry()
+        ui.sd_models.get_closet_checkpoint_match = self.namespace["get_closet_checkpoint_match"]
+        add_component = load_add_component()
+        self.files = [str(self.make_file(self.models))]
+        tiles = self.namespace["checkpoint_tiles"]
+        for short in (False, True):
+            opts.sd_checkpoint_dropdown_use_short = short
+            self.hashes.sha256_from_cache = lambda *_: None
+            self.list_models()
+            unhashed = tiles(short)[0]
+            self.hashes.sha256_from_cache = lambda *_: "a" * 64
+            self.list_models()
+            hashed = tiles(short)[0]
+            for default in ("Use same checkpoint", "None"):
+                for saved, expected in ((unhashed, hashed), (hashed, hashed), (hashed.replace("a" * 10, "b" * 10), default)):
+                    with self.subTest(short=short, default=default, saved=saved):
+                        dropdown = gr.Dropdown(choices=[default, hashed], value=default)
+                        dropdown.resolve_saved_value = ui.saved_checkpoint_value
+                        loader = SimpleNamespace(finalized_ui=False, ui_settings={"model/value": saved}, component_mapping={})
+                        add_component(loader, "model", dropdown)
+                        self.assertEqual(dropdown.preprocess(dropdown.value), expected)
+
+    def test_saved_dropdown_names_are_not_resolved_as_hashes_or_flattened_paths(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        ui, _, _ = load_main_entry()
+        ui.sd_models.get_closet_checkpoint_match = self.namespace["get_closet_checkpoint_match"]
+        self.files = [str(self.make_file(self.models / "sub", "base.ckpt"))]
+        self.namespace["model_hash"] = lambda _: "deadbeef"
+        self.hashes.sha256_from_cache = lambda *_: "a" * 64
+        self.list_models()
+        for value in ("deadbeef", "sub_base", "base.ckpt"):
+            with self.subTest(value=value):
+                self.assertEqual(ui.saved_checkpoint_value(value), value)
+
     def test_refresh_keeps_the_selected_model_after_hashing_and_moving_it(self):
         from tools.tests.test_additional_module_identity import load_main_entry
 

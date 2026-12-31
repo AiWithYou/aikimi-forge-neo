@@ -3,7 +3,12 @@ import torch
 
 from modules import scripts, shared
 from modules.infotext_utils import PasteField
-from modules_forge.main_entry import checkpoint_from_infotext, on_refresh_checkpoint, refresh_checkpoint_selection
+from modules_forge.main_entry import (
+    checkpoint_from_infotext,
+    on_refresh_checkpoint,
+    refresh_checkpoint_selection,
+    saved_checkpoint_value,
+)
 from modules.ui_components import InputAccordion
 
 
@@ -37,6 +42,7 @@ class ScriptRefiner(scripts.ScriptBuiltinUI):
                     elem_id=self.elem_id("checkpoint"),
                     choices=self.ckpts,
                 )
+                refiner_checkpoint.resolve_saved_value = saved_checkpoint_value
                 on_refresh_checkpoint(self.refresh_checkpoints, inputs=[refiner_checkpoint], outputs=[refiner_checkpoint])
             with gr.Row():
                 refiner_switch_at = gr.Slider(
