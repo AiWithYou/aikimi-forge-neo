@@ -55,6 +55,10 @@ class UiLoadsave:
                     return
 
             saved_value = self.ui_settings.get(key, None)
+            if field == "value" and type(obj) is gr.Dropdown and isinstance(saved_value, str):
+                resolve = getattr(obj, "resolve_saved_value", None)
+                if resolve is not None and not obj.multiselect and saved_value not in radio_choices(obj):
+                    saved_value = resolve(saved_value)
 
             if isinstance(obj, gr.Accordion) and isinstance(x, InputAccordionImpl) and field == "value":
                 field = "open"

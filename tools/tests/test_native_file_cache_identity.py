@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import struct
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext, redirect_stdout
@@ -415,7 +416,7 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         files = []
         ns = load_definitions(
             "modules/sd_models.py",
-            {"CheckpointInfo", "replace_key", "list_models", "model_hash"},
+            {"CheckpointInfo", "_CheckpointList", "_checkpoint_index", "_scan_checkpoints", "list_models", "model_hash"},
             {
                 "os": os,
                 "cmd_opts": SimpleNamespace(ckpt_dirs=[]),
@@ -427,6 +428,8 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
                 "read_metadata_from_safetensors": self.read_metadata,
                 "errors": Mock(),
                 "hashes": self.hashes,
+                "_checkpoint_lock": threading.Lock(),
+                "_pending_registrations": None,
                 "checkpoints_list": {},
                 "checkpoint_aliases": {},
             },
@@ -562,7 +565,7 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         reads = Mock(side_effect=self.read_metadata)
         checkpoint = load_definitions(
             "modules/sd_models.py",
-            {"CheckpointInfo", "replace_key"},
+            {"CheckpointInfo", "_CheckpointList", "_checkpoint_index"},
             {
                 "os": os,
                 "cmd_opts": SimpleNamespace(ckpt_dirs=[files[1].parent]),
@@ -571,6 +574,8 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
                 "cache": SimpleNamespace(cached_data_for_file=self.cached),
                 "read_metadata_from_safetensors": reads,
                 "hashes": self.hashes,
+                "_checkpoint_lock": threading.Lock(),
+                "_pending_registrations": None,
                 "checkpoints_list": {},
                 "checkpoint_aliases": {},
             },

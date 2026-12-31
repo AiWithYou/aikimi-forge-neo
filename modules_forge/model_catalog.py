@@ -34,10 +34,10 @@ def _path(value) -> Path:
     return (path if path.is_absolute() else ROOT / path).resolve()
 
 
-def _unique(paths):
+def _unique(paths, *, preserve_absolute=False):
     result = {}
     for value in paths:
-        path = _path(value)
+        path = Path(value) if preserve_absolute and os.path.isabs(value) else _path(value)
         result.setdefault(os.path.normcase(str(path)), path)
     return tuple(result.values())
 
@@ -113,14 +113,14 @@ def _label_suffix_depths(records) -> dict[str, int]:
     return depths
 
 
-def choice_labels(paths, roots=(), current: str = "") -> list[tuple[str, str]]:
-    """Use relative display labels and canonical path values, including a missing selection."""
+def choice_labels(paths, roots=(), current: str = "", *, preserve_absolute=False) -> list[tuple[str, str]]:
+    """Use canonical values unless a registry needs its original absolute filenames."""
     candidates = list(paths)
     if current and current.strip():
         candidates.append(current)
     roots = sorted(_unique(roots), key=lambda path: len(path.parts), reverse=True)
     records = []
-    for path in _unique(candidates):
+    for path in _unique(candidates, preserve_absolute=preserve_absolute):
         parent = path.parent
         label = path.name
         for root in roots:

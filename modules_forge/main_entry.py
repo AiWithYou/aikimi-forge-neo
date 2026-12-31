@@ -12,7 +12,6 @@ from gradio.context import Context
 from rich import print_json
 
 from backend import memory_management
-from backend.args import dynamic_args
 from backend.logging import setup_logger
 from modules import (
     infotext_utils,
@@ -551,6 +550,66 @@ _refresh_callbacks = []
 MODULE_SELECTION_QUEUE = {"queue": True, "concurrency_id": "forge-module-selection", "concurrency_limit": 1}
 
 
+def _keep_checkpoint_hash(info, title, tile):
+    # A display label may fall back to a bare filename when two titles collide.
+    if title in (info.hash, info.sha256) or title.endswith(f" [{info.hash}]"):
+        return True
+    suffix = f" [{info.shorthash}]"
+    return info.shorthash and (title == info.shorthash or title.endswith(suffix)) and not tile.endswith(suffix)
+
+
+def checkpoint_from_infotext(title, default):
+    if not title or title == default:
+        return title
+    info = sd_models.get_closet_checkpoint_match(title, from_infotext=True)
+    if info is None:
+        # Returning Python None would leave the previous checkpoint selected.
+        return default
+    short = shared.opts.sd_checkpoint_dropdown_use_short
+    value = info.tile(short)
+    keep_hash = _keep_checkpoint_hash(info, title, value)
+    if keep_hash:
+        value = title
+    if info.shorthash or keep_hash:
+        # Keep the verified request available to the dropdown and the API.
+        choices = [default, *sd_models.checkpoint_tiles(short)]
+        if value not in choices:
+            choices.append(value)
+        return gr.update(value=value, choices=choices)
+    return value
+
+
+def _checkpoint_for_selection(current):
+    info = sd_models.get_closet_checkpoint_match(current)
+    if info is not None and info.name == current:
+        return info
+    return sd_models.get_closet_checkpoint_match(current, from_infotext=True)
+
+
+def saved_checkpoint_value(current):
+    """Restore a dropdown label, never a coincidental hash or flattened API alias."""
+    return _saved_checkpoint_value(current, _checkpoint_for_selection(current))
+
+
+def _saved_checkpoint_value(current, info):
+    if info is not None and (
+        current in (info.name, info.filename, info.name_for_extra, info.short_title)
+        or (info.shorthash and os.path.basename(current) == os.path.basename(info.title))
+    ):
+        return info.tile(shared.opts.sd_checkpoint_dropdown_use_short)
+    return current
+
+
+def refresh_checkpoint_selection(current, choices):
+    if current in choices:
+        return gr.update(choices=choices, value=current)
+    info = _checkpoint_for_selection(current)
+    if info is not None and _keep_checkpoint_hash(info, current, info.tile(shared.opts.sd_checkpoint_dropdown_use_short)):
+        return gr.update(choices=[*choices, current], value=current)
+    value = _saved_checkpoint_value(current, info)
+    return gr.update(choices=choices, value=value if value in choices else choices[0])
+
+
 def on_refresh_checkpoint(callback, inputs=None, outputs=None):
     _refresh_callbacks.append((callback, inputs, outputs))
 
@@ -629,7 +688,7 @@ def make_checkpoint_manager_ui():
 
     ui_forge_unet_dtype = gr.Dropdown(label="Diffusion in Low Bits", value=None, choices=list(forge_unet_storage_dtype_options.keys()), elem_id="forge_ui_dtype")
 
-    ui_checkpoint.input(checkpoint_change, inputs=[ui_checkpoint, ui_forge_preset], queue=False, show_progress=False)
+    ui_checkpoint.input(checkpoint_from_input, inputs=[ui_checkpoint, ui_forge_preset], queue=False, show_progress=False)
     ui_vae.input(
         modules_from_input, inputs=[ui_vae, ui_forge_preset], outputs=ui_vae,
         trigger_mode="always_last", show_progress=False, api_visibility="private", **MODULE_SELECTION_QUEUE,
@@ -652,6 +711,15 @@ def refresh_models() -> None:
     refresh_module_registry()
 
 
+def model_loading_parameters(checkpoint_info, additional_modules=None):
+    dtype, online_lora = forge_unet_storage_dtype_options.get(shared.opts.forge_unet_storage_dtype, (None, False))
+    modules = shared.opts.forge_additional_modules if additional_modules is None else additional_modules
+    return dict(
+        checkpoint_info=checkpoint_info, additional_modules=list(modules), unet_storage_dtype=dtype,
+        online_lora=online_lora or checkpoint_info.filename.lower().endswith(".gguf"),
+    )
+
+
 def refresh_model_loading_parameters(*, refresh: bool = True):
     if not refresh:
         return
@@ -672,73 +740,73 @@ def refresh_model_loading_parameters(*, refresh: bool = True):
         logger.critical('You do not have any model... Please download models to "models/Stable-diffusion"')
         return
 
-    unet_storage_dtype, lora_fp16 = forge_unet_storage_dtype_options.get(shared.opts.forge_unet_storage_dtype, (None, False))
-
-    model_data.forge_loading_parameters = dict(checkpoint_info=checkpoint_info, additional_modules=shared.opts.forge_additional_modules, unet_storage_dtype=unet_storage_dtype)
-
+    parameters = model_loading_parameters(checkpoint_info)
+    model_data.forge_loading_parameters = parameters
     ckpt: str = checkpoint_info.filename
-    modules: list[str] = [os.path.basename(x) for x in shared.opts.forge_additional_modules]
-    dtype = str(unet_storage_dtype or [torch.float16, torch.bfloat16])
+    modules: list[str] = [os.path.basename(x) for x in parameters["additional_modules"]]
+    dtype = str(parameters["unet_storage_dtype"] or [torch.float16, torch.bfloat16])
 
     logger.info("Model Selected:")
     print_json(data=dict(checkpoint=os.path.basename(ckpt), modules=modules, dtype=dtype))
 
-    if ckpt.endswith(("gguf", "GGUF")) and not lora_fp16:
+    lora_fp16 = parameters["online_lora"]
+    if ckpt.lower().endswith(".gguf") and not forge_unet_storage_dtype_options.get(shared.opts.forge_unet_storage_dtype, (None, False))[1]:
         logger.warning("GGUF requires fp16 LoRA ; overriding option")
-        lora_fp16 = True
 
-    dynamic_args.online_lora = lora_fp16
     logger.info(f"Patch LoRAs on-the-fly: {lora_fp16}")
-    if not ckpt.endswith(("gguf", "GGUF")) and lora_fp16:
+    if not ckpt.lower().endswith(".gguf") and lora_fp16:
         logger.warning("on-the-fly WILL be slower ; enable only if you know what you are doing")
 
     processing.need_global_unload = True
 
 
-def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> bool:
-    """Accept aliases and save the preset even when the active checkpoint is unchanged."""
+def checkpoint_from_input(ckpt_name: str, preset: str):
+    """An explicit selection in the model picker may add an external file."""
     candidate = ckpt_name.strip().strip('"') if isinstance(ckpt_name, str) else ckpt_name
-    remember_paths = ()
-    if isinstance(candidate, str) and os.path.isabs(candidate) and os.path.isfile(candidate):
-        ckpt_name = str(local_assets.local_path(candidate, suffixes=(".ckpt", ".safetensors", ".gguf")))
-        info = sd_models.get_closet_checkpoint_match(ckpt_name)
-        if info is None:
-            info = sd_models.CheckpointInfo(ckpt_name)
-            info.register()
-        remember_paths = (ckpt_name,)
+    if isinstance(candidate, str) and os.path.isabs(candidate):
+        ckpt_name = candidate
+        if sd_models.get_closet_checkpoint_match(candidate) is None:
+            ckpt_name = str(local_assets.local_path(candidate, suffixes=(".ckpt", ".safetensors", ".gguf")))
+            if sd_models.get_closet_checkpoint_match(ckpt_name) is None:
+                sd_models.CheckpointInfo(ckpt_name).register()
+    checkpoint_change(ckpt_name, preset)
+
+
+def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> bool:
+    """Accept registered aliases and save the preset even if the active file is unchanged."""
     new_ckpt_info = sd_models.get_closet_checkpoint_match(ckpt_name)
     if new_ckpt_info is None:
         raise ValueError(f"The selected checkpoint is not available: {ckpt_name}")
-    ckpt_name = new_ckpt_info.filename
-    current_ckpt_info = sd_models.get_closet_checkpoint_match(getattr(shared.opts, "sd_model_checkpoint", ""))
-    active_changed = new_ckpt_info != current_ckpt_info
+    remember = os.path.isabs(ckpt_name)
+    # A relative registration can also be another checkpoint's root-relative alias.
+    ckpt_name = os.path.abspath(new_ckpt_info.filename)
+    current_name = getattr(shared.opts, "sd_model_checkpoint", "")
+    current_ckpt_info = sd_models.get_closet_checkpoint_match(current_name)
+    active_changed = current_ckpt_info is None or os.path.abspath(current_ckpt_info.filename) != ckpt_name
+    path_changed = current_name != ckpt_name
     preset_name = f"forge_checkpoint_{preset}" if preset is not None else None
     preset_changed = preset_name is not None and ckpt_name != getattr(shared.opts, preset_name, None)
     if save:
         selected_preset = preset or shared.opts.forge_preset
-        checkpoint = str(Path(ckpt_name).resolve())
 
         def update_checkpoint(saved):
-            saved.setdefault("checkpoints", {})[selected_preset] = checkpoint
+            saved.setdefault("checkpoints", {})[selected_preset] = ckpt_name
             return saved
 
         local_assets.update_selection(
-            "forge", update_checkpoint, remember_category="forge_checkpoint", remember_paths=remember_paths
+            "forge", update_checkpoint, remember_category="forge_checkpoint", remember_paths=(ckpt_name,) if remember else ()
         )
-    if not active_changed and not preset_changed:
-        refresh_model_loading_parameters(refresh=refresh)
-        return False
-
-    if active_changed:
+    # A retired hash title may still identify this file, but cannot be loaded by exact lookup.
+    if path_changed:
         shared.opts.set("sd_model_checkpoint", ckpt_name)
     if preset_changed:
         shared.opts.set(preset_name, ckpt_name)
 
-    if save:
+    if save and (path_changed or preset_changed):
         shared.opts.save(shared.config_filename)
-    if active_changed:
+    if active_changed or not preset_changed:
         refresh_model_loading_parameters(refresh=refresh)
-    return True
+    return active_changed or preset_changed
 
 
 def _loading_module_path(value: str, additions: dict[str, str] | None) -> str:

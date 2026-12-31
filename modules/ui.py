@@ -266,14 +266,17 @@ def _create_generation_interfaces(txt2img, img2img):
                                     checkpoints_list, modules_list = _refresh_models()
 
                                     hr_checkpoint_name = gr.Dropdown(label="Hires Checkpoint", elem_id="hr_checkpoint", choices=checkpoints_list, value="Use same checkpoint", scale=2)
+                                    hr_checkpoint_name.resolve_saved_value = main_entry.saved_checkpoint_value
 
                                     hr_additional_modules = gr.Dropdown(label="Hires VAE / Text Encoder", elem_id="hr_vae_te", choices=modules_list, value=["Use same choices"], multiselect=True, scale=3)
 
-                                    def refresh_model_and_modules():
+                                    def refresh_model_and_modules(current):
                                         checkpoints_list, modules_list = _refresh_models()
-                                        return gr.update(choices=checkpoints_list), gr.update(choices=modules_list)
+                                        return main_entry.refresh_checkpoint_selection(current, checkpoints_list), gr.update(choices=modules_list)
 
-                                    main_entry.on_refresh_checkpoint(refresh_model_and_modules, outputs=[hr_checkpoint_name, hr_additional_modules])
+                                    main_entry.on_refresh_checkpoint(
+                                        refresh_model_and_modules, inputs=[hr_checkpoint_name], outputs=[hr_checkpoint_name, hr_additional_modules]
+                                    )
 
                                 with FormRow(elem_id="txt2img_hires_fix_row3b", variant="compact", visible=shared.opts.hires_fix_show_sampler) as hr_sampler_container:
                                     hr_sampler_name = gr.Dropdown(label="Hires sampling method", elem_id="hr_sampler", choices=["Use same sampler"] + sd_samplers.visible_sampler_names(), value="Use same sampler")
@@ -428,7 +431,11 @@ def _create_generation_interfaces(txt2img, img2img):
                 PasteField(hr_second_pass_steps, "Hires steps", api="hr_second_pass_steps"),
                 PasteField(hr_resize_x, "Hires resize-1", api="hr_resize_x"),
                 PasteField(hr_resize_y, "Hires resize-2", api="hr_resize_y"),
-                PasteField(hr_checkpoint_name, "Hires checkpoint", api="hr_checkpoint_name"),
+                PasteField(
+                    hr_checkpoint_name,
+                    lambda d: main_entry.checkpoint_from_infotext(d.get("Hires checkpoint"), "Use same checkpoint"),
+                    api="hr_checkpoint_name",
+                ),
                 PasteField(hr_additional_modules, "Hires VAE/TE", api="hr_additional_modules"),
                 PasteField(hr_sampler_name, sd_samplers.get_hr_sampler_from_infotext, api="hr_sampler_name"),
                 PasteField(hr_scheduler, sd_samplers.get_hr_scheduler_from_infotext, api="hr_scheduler"),

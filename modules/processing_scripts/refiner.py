@@ -1,9 +1,14 @@
 import gradio as gr
 import torch
 
-from modules import scripts, sd_models, shared
+from modules import scripts, shared
 from modules.infotext_utils import PasteField
-from modules_forge.main_entry import on_refresh_checkpoint
+from modules_forge.main_entry import (
+    checkpoint_from_infotext,
+    on_refresh_checkpoint,
+    refresh_checkpoint_selection,
+    saved_checkpoint_value,
+)
 from modules.ui_components import InputAccordion
 
 
@@ -19,12 +24,12 @@ class ScriptRefiner(scripts.ScriptBuiltinUI):
         return scripts.AlwaysVisible if shared.opts.show_refiner else None
 
     @classmethod
-    def refresh_checkpoints(cls):
+    def refresh_checkpoints(cls, current="None"):
         from modules.shared_items import list_checkpoint_tiles
 
         ckpt_list = list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short)
         cls.ckpts = ["None"] + ckpt_list
-        return gr.update(choices=cls.ckpts)
+        return refresh_checkpoint_selection(current, cls.ckpts)
 
     def ui(self, is_img2img):
         self.refresh_checkpoints()
@@ -37,7 +42,8 @@ class ScriptRefiner(scripts.ScriptBuiltinUI):
                     elem_id=self.elem_id("checkpoint"),
                     choices=self.ckpts,
                 )
-                on_refresh_checkpoint(self.refresh_checkpoints, outputs=[refiner_checkpoint])
+                refiner_checkpoint.resolve_saved_value = saved_checkpoint_value
+                on_refresh_checkpoint(self.refresh_checkpoints, inputs=[refiner_checkpoint], outputs=[refiner_checkpoint])
             with gr.Row():
                 refiner_switch_at = gr.Slider(
                     value=0.875,
@@ -87,13 +93,9 @@ Use this setting to load different LoRAs between the normal pass and the refiner
                 )
                 replacements.do_not_save_to_config = True
 
-        def lookup_checkpoint(title):
-            info = sd_models.get_closet_checkpoint_match(title)
-            return None if info is None else info.short_title
-
         self.infotext_fields = [
             PasteField(enable_refiner, lambda d: "Refiner" in d),
-            PasteField(refiner_checkpoint, lambda d: lookup_checkpoint(d.get("Refiner")), api="refiner_checkpoint"),
+            PasteField(refiner_checkpoint, lambda d: checkpoint_from_infotext(d.get("Refiner"), "None"), api="refiner_checkpoint"),
             PasteField(refiner_switch_at, "Refiner switch at", api="refiner_switch_at"),
             PasteField(refiner_cfg, "Refiner CFG scale", api="refiner_cfg"),
         ]

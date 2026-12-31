@@ -45,16 +45,10 @@ opt_f = 8
 _INPAINT_FULL_RES_OVERLAY_MASK = "inpaint_full_res_overlay_mask"
 
 
-def _change_hires_modules_if_needed(hr_additional_modules: list | None) -> bool:
+def _hires_loading_modules(hr_additional_modules: list | None) -> list | None:
     if hr_additional_modules is None or "Use same choices" in hr_additional_modules:
-        return False
-
-    return main_entry.modules_change(
-        hr_additional_modules,
-        preset=None,
-        save=False,
-        refresh=False,
-    )
+        return None
+    return main_entry.resolve_loading_modules(hr_additional_modules)
 
 
 def setup_color_correction(image: Image.Image) -> np.ndarray:
@@ -1000,9 +994,8 @@ def process_images_inner(p: StableDiffusionProcessing) -> Processed:
         p.tiling = opts.tiling
 
     if p.refiner_checkpoint not in (None, "", "None", "none"):
-        p.refiner_checkpoint_info = sd_models.get_closet_checkpoint_match(p.refiner_checkpoint)
-        if p.refiner_checkpoint_info is None:
-            raise Exception(f"Could not find checkpoint with name {p.refiner_checkpoint}")
+        p.refiner_selection = sd_models.CheckpointSelection(p.refiner_checkpoint)
+        p.refiner_checkpoint_info = p.refiner_selection.info
 
     if hasattr(shared.sd_model, "fix_dimensions"):
         p.width, p.height = shared.sd_model.fix_dimensions(p.width, p.height)
@@ -1431,20 +1424,21 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
     def init(self, all_prompts, all_seeds, all_subseeds):
         if self.enable_hr:
 
+            self.hr_selection = None
             if self.hr_checkpoint_name and self.hr_checkpoint_name != "Use same checkpoint":
-                self.hr_checkpoint_info = sd_models.get_closet_checkpoint_match(self.hr_checkpoint_name)
-                if self.hr_checkpoint_info is None:
-                    raise ValueError(f'Could not find checkpoint with name "{self.hr_checkpoint_name}"')
+                self.hr_selection = sd_models.CheckpointSelection(self.hr_checkpoint_name)
+                self.hr_checkpoint_info = self.hr_selection.info
+                self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.infotext_title()
 
-                self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.short_title
-
+            self.hr_loading_modules = None
             if isinstance(self.hr_additional_modules, list):
+                self.hr_loading_modules = _hires_loading_modules(self.hr_additional_modules)
                 if self.hr_additional_modules == []:
                     self.extra_generation_params["Hires Module 1"] = "Built-in"
                 elif "Use same choices" in self.hr_additional_modules:
                     self.extra_generation_params["Hires Module 1"] = "Use same choices"
                 else:
-                    for i, m in enumerate(self.hr_additional_modules):
+                    for i, m in enumerate(self.hr_loading_modules):
                         self.extra_generation_params[f"Hires Module {i+1}"] = main_entry.module_infotext_reference(m)
 
             if self.hr_scheduler is None:
@@ -1525,26 +1519,15 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
             else:
                 decoded_samples = None
 
-        fp_checkpoint = getattr(shared.opts, "sd_model_checkpoint")
-        fp_additional_modules = getattr(shared.opts, "forge_additional_modules")
-
-        reload = False
-        if _change_hires_modules_if_needed(self.hr_additional_modules):
-            reload = True
-
-        if self.hr_checkpoint_name and self.hr_checkpoint_name != "Use same checkpoint":
-            checkpoint_changed = main_entry.checkpoint_change(self.hr_checkpoint_name, preset=None, save=False, refresh=False)
-            if checkpoint_changed:
-                reload = True
-
-        if reload:
-            try:
-                main_entry.refresh_model_loading_parameters()
-                sd_models.forge_model_reload()
-            finally:
-                main_entry.modules_change(fp_additional_modules, preset=None, save=False, refresh=False)
-                main_entry.checkpoint_change(fp_checkpoint, preset=None, save=False, refresh=False)
-                main_entry.refresh_model_loading_parameters()
+        selection = self.hr_selection
+        target = selection.current() if selection is not None else None
+        modules = self.hr_loading_modules
+        switch = target is not None and (self.firstpass_image is not None or not selection.is_loaded(self.sd_model))
+        if switch or (modules is not None and modules != shared.opts.forge_additional_modules):
+            loaded, _ = sd_models.forge_model_reload(selection=selection, additional_modules=modules)
+            if selection is not None:
+                self.hr_checkpoint_info = loaded.sd_checkpoint_info
+                self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.infotext_title()
 
         return self.sample_hr_pass(samples, decoded_samples, seeds, subseeds, subseed_strength, prompts)
 

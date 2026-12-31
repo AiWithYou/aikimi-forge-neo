@@ -298,6 +298,49 @@ class XYZCheckpointTests(unittest.TestCase):
             self.grid("X", [self.b.title])
         self.assertEqual(events, [("changed", self.b), ("sample", self.b), ("changed", self.a)])
 
+    def test_selection_and_api_preserve_the_registered_link_including_extensionless_targets(self):
+        from modules_forge import local_assets, model_catalog
+
+        link = Path(self.b.filename)
+        link.unlink()
+        payload = self.root / "payload"
+        payload.touch()
+        try:
+            link.symlink_to(payload)
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        self.assertEqual(model_catalog.choice_labels([link])[0][1], str(payload))
+        self.assertIn(self.b.filename, dict(sd_models.checkpoint_choices()).values())
+        with (
+            patch.object(local_assets, "LIBRARY", self.root / "local-library.json"),
+            patch.object(shared.opts, "save"),
+            patch.object(local_assets, "local_path", side_effect=AssertionError("already registered")),
+        ):
+            self.assertEqual(processing.set_config({"sd_model_checkpoint": self.b.title}, is_api=True), ["sd_model_checkpoint"])
+            self.assertIs(sd_models.select_checkpoint(), self.b)
+            main_entry.checkpoint_change(self.b.filename, "xl", refresh=False)
+            self.assertEqual(local_assets.selection("forge")["checkpoints"]["xl"], self.b.filename)
+            self.assertEqual(local_assets.library()["forge_checkpoint"], [self.b.filename])
+            self.assertIsNone(sd_models.get_closet_checkpoint_match(str(payload)))
+
+    def test_ambiguous_api_alias_does_not_apply_any_option(self):
+        from modules.sysinfo import InvalidOptionTypeError
+
+        self.assertIsNone(sd_models.checkpoint_aliases["base.ckpt"])
+        before = shared.opts.CLIP_stop_at_last_layers
+        with patch.object(shared.opts, "save"), self.assertRaises(InvalidOptionTypeError):
+            processing.set_config({"CLIP_stop_at_last_layers": before + 1, "sd_model_checkpoint": "base.ckpt"}, is_api=True)
+        self.assertEqual(shared.opts.CLIP_stop_at_last_layers, before)
+
+    def test_failed_checkpoint_change_is_not_reported_as_applied(self):
+        with (
+            patch.object(shared.opts, "save"),
+            patch.object(shared.opts, "set", return_value=False),
+        ):
+            self.assertEqual(processing.set_config({"sd_model_checkpoint": self.b.title}, is_api=True), [])
+            self.assertEqual(shared.opts.sd_model_checkpoint, self.a.filename)
+            main_entry.refresh_model_loading_parameters.assert_not_called()
+
     def test_persistent_override_keeps_the_regular_setting_path(self):
         self.p.override_settings.update(sd_model_checkpoint=self.b.title)
         self.p.override_settings_restore_afterwards = False
