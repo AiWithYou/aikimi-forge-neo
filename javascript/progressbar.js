@@ -207,6 +207,9 @@ function requestProgress(id_task, progressbarContainer, gallery, atEnd, onProgre
                             livePreview = document.createElement("div");
                             livePreview.className = "livePreview";
                             gallery.insertBefore(livePreview, gallery.firstElementChild);
+                            if (typeof setupImageForLightbox === "function" && gallery.classList.contains("gradio-gallery")) {
+                                setupImageForLightbox(livePreview);
+                            }
                         }
 
                         livePreview.appendChild(img);

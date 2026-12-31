@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from .outpaint import Plan, _integer, prepare, stitch
+from .outpaint import Plan, _integer, prepare_source, reference_image, stitch
 
 
 def validate_options(values: dict) -> None:
@@ -33,13 +33,13 @@ def validate_options(values: dict) -> None:
     _integer(values.get("outpaint_feather", 32), "境界幅", 0, 128)
 
 
-def source_plan(source: str, values: dict):
+def source_plan(source: str, values: dict) -> tuple[Image.Image, Plan]:
     with Image.open(source) as image:
-        original, canvas, plan = prepare(image, *values["outpaint_margins"])
+        original, plan = prepare_source(image, *values["outpaint_margins"])
     if plan.size != (values["width"], values["height"]):
         raise ValueError("Outpaintの完成サイズと元画像・余白が一致しません。")
     _integer(values["outpaint_feather"], "境界ぼかし", 0, min(128, (min(original.size) - 1) // 2))
-    return original, canvas, plan
+    return original, plan
 
 
 def outside_mask(plan):
@@ -50,10 +50,11 @@ def outside_mask(plan):
 
 def snapshot(payload: dict, directory: Path) -> None:
     source = payload["clean_input_images"][0]
-    original, canvas, plan = source_plan(source, payload)
+    original, plan = source_plan(source, payload)
     original.save(source, format="PNG")
     reference = directory / "outpaint-reference.png"
-    canvas.save(reference, format="PNG")
+    reference_image(original, plan).save(reference, format="PNG")
+    del original
     payload["input_images"] = [str(reference)]
     payload["outpaint"] = {"source": source, "plan": asdict(plan), "feather": payload["outpaint_feather"]}
     control = payload.get("control_image")
@@ -62,7 +63,7 @@ def snapshot(payload: dict, directory: Path) -> None:
             raise ValueError("Outpaintの制御画像はジョブ内へコピーしてから使用してください。")
         with Image.open(control) as image:
             image = image.convert("RGB")
-            if image.size == original.size:
+            if image.size == (plan.source_width, plan.source_height):
                 expanded = Image.new("RGB", plan.size, "black")
                 expanded.paste(image, (plan.left, plan.top))
                 image = expanded
@@ -97,12 +98,17 @@ def validate_snapshot(values: dict, job: Path) -> None:
         raise ValueError("Outpaintの画像はジョブ内の保存画像を使用してください。")
     if source.is_symlink() or reference.is_symlink():
         raise ValueError("Outpaintの保存画像にシンボリックリンクは使用できません。")
-    _, expected, plan = source_plan(str(source), values)
+    original, plan = source_plan(str(source), values)
     if data["plan"] != asdict(plan) or data["feather"] != values["outpaint_feather"]:
         raise ValueError("Outpaintの保存情報が要求と一致しません。")
     with Image.open(reference) as image:
-        if image.mode != "RGB" or image.size != plan.size or image.tobytes() != expected.tobytes():
+        if (
+            image.mode != "RGB"
+            or image.size != plan.size
+            or image.tobytes() != reference_image(original, plan).tobytes()
+        ):
             raise ValueError("Outpaintの参照画像が元画像・余白と一致しません。")
+    del original
     control = values.get("control_image")
     if control:
         path = Path(control)

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import types
 import unittest
+import weakref
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -99,6 +100,15 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare(None)
 
+    def test_invalid_padding_precedes_decode_and_decode_precedes_geometry(self):
+        stream = io.BytesIO()
+        self.source.save(stream, format="PNG")
+        with Image.open(io.BytesIO(stream.getvalue()[:100])) as truncated:
+            with self.assertRaisesRegex(ValueError, "左"):
+                prepare(truncated, -1, 0, 0, 0)
+            with self.assertRaisesRegex(ValueError, "画像を読み込めません"):
+                prepare(truncated, 0, 0, 0, 0)
+
     def test_source_pixel_limit_without_large_allocation(self):
         image = Image.new("RGB", (1, 1))
         with patch.object(type(image), "width", new_callable=unittest.mock.PropertyMock, return_value=50_000_000):
@@ -117,6 +127,17 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(original.size, (288, 256))
         self.assertEqual(normalize_image(original).size, original.size)
         self.assertEqual(plan.size, (320, 256))
+
+    def test_reference_uses_aligned_origin_after_exif_and_blends_only_the_reference(self):
+        source = Image.new("RGBA", (256, 288), (1, 2, 3, 0))
+        source.putpixel((0, 287), (255, 0, 128, 128))
+        source.getexif()[274] = 6
+        original, reference, plan = prepare(source, 1, 1, 0, 0)
+        self.assertEqual(plan.box, (32, 32, 320, 288))
+        self.assertEqual(original.getpixel((0, 0)), (255, 0, 128, 128))
+        self.assertEqual(original.getpixel((1, 0)), (1, 2, 3, 0))
+        self.assertEqual(reference.getpixel((32, 32)), (192, 64, 128))
+        self.assertEqual(reference.getpixel((33, 32)), (128, 128, 128))
 
     def test_animated_image_rejected(self):
         stream = io.BytesIO()
@@ -392,6 +413,25 @@ class UIContractTests(unittest.TestCase):
             (8, True),
         )
 
+    def test_preview_readiness_and_start_do_not_build_a_reference_before_snapshot(self):
+        source = Image.new("RGBA", (256, 256), (11, 22, 33, 44))
+        browser = gr.Request(session_hash="start")
+        pads = (32, 0, 32, 0)
+
+        def start(request, owner):
+            request.resolved()
+            return "job"
+
+        with (
+            patch.object(self.ui, "native_studio", return_value=types.SimpleNamespace(start=start)),
+            patch.object(Image, "new", wraps=Image.new) as allocate,
+        ):
+            self.assertTrue(self.ui.preview_for_native(source, *pads)[2])
+            self.assertTrue(self.ui.native_readiness(source, *pads, "", browser)[0]["interactive"])
+            result = self.ui.start_native(source, *pads, "none", "", 0, 25, 42, "int8", "", browser)
+            self.assertEqual(result[0], "job", result[1])
+        self.assertNotIn(("RGB", (320, 256)), [call.args[:2] for call in allocate.call_args_list])
+
     def test_control_readiness_uses_the_same_exif_orientation_as_job_copy(self):
         from modules_forge.qwen_image21.core import Request, copy_control_image
         from modules_forge.qwen_image21.outpaint_profile import FIELDS
@@ -410,7 +450,21 @@ class UIContractTests(unittest.TestCase):
             profile = Request("test", control_kind="canny", control_image=str(path)).to_dict()
             profile["lora_strengths"] = []
             studio = types.SimpleNamespace(runtime=directory)
-            with patch.object(self.ui, "native_studio", return_value=studio):
+            snapshots = []
+
+            def track_snapshot(image):
+                original = normalize_image(image)
+                snapshots.append(weakref.ref(original))
+                return original
+
+            def check_loras(runtime, values):
+                self.assertEqual([snapshot() for snapshot in snapshots], [None])
+
+            with (
+                patch.object(self.ui, "native_studio", return_value=studio),
+                patch("modules_forge.qwen_image21.outpaint.normalize_image", track_snapshot),
+                patch("modules_forge.qwen_image21.style_lora.validate_installed", check_loras),
+            ):
                 button, _ = self.ui.native_readiness(
                     source,
                     64,
@@ -423,6 +477,7 @@ class UIContractTests(unittest.TestCase):
                     *[profile[name] for name in FIELDS],
                 )
             self.assertTrue(button["interactive"])
+            self.assertEqual(len(snapshots), 1)
 
     def test_real_gradio_tab_build_and_private_callbacks(self):
         tabs = self.ui.on_ui_tabs()

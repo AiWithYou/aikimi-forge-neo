@@ -25,26 +25,36 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--group-size", type=int, default=256)
     args = parser.parse_args(argv)
-    if header_precision(local_assets.read_header(args.source)) != "bf16":
-        raise ValueError("MOSS conversion requires an unquantized merged source")
     source = args.source.resolve()
     before = local_assets.file_version(source)
+    if header_precision(local_assets.read_header(source)) != "bf16":
+        raise ValueError("MOSS conversion requires an unquantized merged source")
     source_sha = local_assets._digest(str(source), *before)
+
+    def validate_source() -> None:
+        message = "The merged source changed during MOSS quantization"
+        if local_assets.file_version(source) != before:
+            raise ValueError(message)
+        if before[2] is None:
+            # Without a reliable change time, _digest bypasses both caches.
+            final_sha = local_assets._digest(str(source), *before)
+            if local_assets.file_version(source) != before or final_sha != source_sha:
+                raise ValueError(message)
+
     convert_checkpoint(
-        args.source,
+        source,
         args.output,
         torch.device(args.device),
         args.group_size,
         quantized_weight_keys=QUANTIZED_KEYS,
         profile_name="MOSS Image",
+        before_publish=validate_source,
         metadata_updates={
             "forge.quantization.profile": MOSS_PROFILE,
             "modelspec.architecture": "moss-image",
             "forge.quantization.source_sha256": source_sha,
         },
     )
-    if before != local_assets.file_version(source):
-        raise ValueError("The merged source changed during MOSS quantization")
     write_sha256_sidecar(args.output)
 
 
