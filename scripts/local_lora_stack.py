@@ -55,6 +55,7 @@ def _unrelated_file(source, target_name):
     # changed. Resolve links, Windows short names and uncertain cases as usual.
     if (
         source.name.casefold() == target_name
+        or not source.name.isprintable()  # A split UTF-16 pair can resolve to a single character on Windows.
         or source.suffix.casefold() != ".safetensors"
         or not source.is_absolute()
         or source.drive.startswith("\\\\")
@@ -65,14 +66,19 @@ def _unrelated_file(source, target_name):
         info = os.lstat(source)
     except OSError:
         return False
-    return stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    attributes = getattr(info, "st_file_attributes", None if os.name == "nt" else 0)
+    return (
+        stat.S_ISREG(getattr(info, "st_mode", 0))
+        and attributes is not None
+        and not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
-def _registered_alias(available_networks, path, multiple):
+def _registered_alias(available_networks, path):
     target_name = path.name.casefold()
     for name, entry in available_networks.items():
         source = Path(entry.filename)
-        if multiple and _unrelated_file(source, target_name):
+        if _unrelated_file(source, target_name):
             continue
         if source.resolve() == path:
             return name
@@ -104,7 +110,7 @@ def apply_selections(processing, names, rows):
         seen.add(path)
         if path in anima_paths:
             raise ValueError(f"Anima欄とLoRA選択欄に同じファイルがあります: {path.name}")
-        alias = _registered_alias(networks.available_networks, path, len(settings) > 1)
+        alias = _registered_alias(networks.available_networks, path)
         if alias is None:
             local_name = "local_" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
             if local_name not in networks.available_networks and local_name not in networks.available_network_aliases:
