@@ -8,7 +8,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import chdir, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -476,6 +476,23 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.namespace["shared"].opts.sd_model_checkpoint = str(self.root / "missing/model.ckpt")
         with self.assertRaisesRegex(FileNotFoundError, "selected checkpoint"):
             self.namespace["select_checkpoint"]()
+
+    def test_preset_round_trip_after_relative_registration_keeps_the_same_file(self):
+        selected = self.make_file(self.models)
+        nested = self.make_file(self.models / "models")
+        self.checkpoint_info(str(selected)).register()
+        self.checkpoint_info(str(nested)).register()
+        match = self.namespace["get_closet_checkpoint_match"]
+        with chdir(self.root):
+            registered = self.checkpoint_info(os.path.relpath(selected))
+            registered.register()
+            self.assertIs(match(str(selected)), registered)
+            self.assertIs(match(match(str(selected)).filename), registered)
+        self.assertEqual(registered.filename, str(selected))
+        self.assertEqual(registered.name, selected.name)
+        self.hashes.sha256 = Mock(return_value="a" * 64)
+        registered.calculate_shorthash()
+        self.hashes.sha256.assert_called_once_with(str(selected), registered.cache_key(str(selected)))
 
     def test_relative_custom_root_is_resolved_before_naming(self):
         custom = self.root / "custom"

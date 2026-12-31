@@ -68,17 +68,17 @@ class CheckpointInfo:
     def __init__(
         self, filename, *, prefetched_metadata=..., prefetched_sha256_entry=..., pending_metadata_writes=None
     ):
+        filename = os.path.abspath(filename)
         self.filename = filename
-        abspath: str = os.path.abspath(filename)
         abs_ckpt_dirs: list[str] = [os.path.abspath(_dir) for _dir in (*cmd_opts.ckpt_dirs, model_path)]
 
         self.is_safetensors = os.path.splitext(filename)[1].lower() == ".safetensors"
 
         # Initial fallback to prevent UnboundLocalError if no directory matches
-        name: str = abspath
+        name: str = filename
         for _dir in abs_ckpt_dirs:
             try:
-                relative_name = os.path.relpath(abspath, _dir)
+                relative_name = os.path.relpath(filename, _dir)
             except ValueError:  # A configured root can be on another Windows drive.
                 continue
             if relative_name != os.pardir and not relative_name.startswith(os.pardir + os.sep):
@@ -112,8 +112,8 @@ class CheckpointInfo:
         self.model_name = os.path.splitext(name.replace("/", "_").replace("\\", "_"))[0]
         self.hash = model_hash(filename)
 
-        self._abspath = abspath
-        self._path_key = os.path.normcase(abspath)
+        self._abspath = filename
+        self._path_key = os.path.normcase(filename)
         self._hash_request = self._hash_applied = 0
         self._set_hash(hashes.sha256_from_cache(self.filename, cache_key, False, prefetched_sha256_entry))
 
