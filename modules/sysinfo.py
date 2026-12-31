@@ -293,7 +293,8 @@ def set_config(
         # If values for these options change, call refresh_model_loading_parameters()
         if k == "sd_model_checkpoint":
             if registered_checkpoint:
-                checkpoint_changed = shared.opts.set(k, v, is_api=is_api, run_callbacks=run_callbacks or not temporary_checkpoint)
+                # Mirror checkpoint_change: extensions must see the active model before sampling.
+                checkpoint_changed = shared.opts.set(k, v, is_api=is_api)
             else:
                 checkpoint_changed = main_entry.checkpoint_change(v, preset=None, save=False, refresh=False)
             if checkpoint_changed:

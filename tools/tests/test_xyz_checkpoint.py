@@ -281,6 +281,23 @@ class XYZCheckpointTests(unittest.TestCase):
                 self.assertIs(sd_models.select_checkpoint(), model)
                 self.assertIsNone(sd_models.checkpoint_aliases.get(str(target)))
 
+    def test_generation_notifies_extensions_before_sampling_and_after_restore(self):
+        events = []
+
+        def changed():
+            events.append(("changed", sd_models.select_checkpoint()))
+
+        def sample(p):
+            events.append(("sample", sd_models.select_checkpoint()))
+            return self.render_cell(p)
+
+        with (
+            patch.object(shared.opts.data_labels["sd_model_checkpoint"], "onchange", changed),
+            patch.object(processing, "process_images_inner", sample),
+        ):
+            self.grid("X", [self.b.title])
+        self.assertEqual(events, [("changed", self.b), ("sample", self.b), ("changed", self.a)])
+
     def test_persistent_override_keeps_the_regular_setting_path(self):
         self.p.override_settings.update(sd_model_checkpoint=self.b.title)
         self.p.override_settings_restore_afterwards = False
