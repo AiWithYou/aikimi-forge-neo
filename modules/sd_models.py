@@ -226,18 +226,50 @@ class CheckpointInfo:
                 return self.shorthash
             self._hash_applied = request
             self._hash_entry = None
-            registered = checkpoint_aliases.get(self._path_key) is self
-            if registered and _pending_registrations is not None:
+            current = checkpoint_aliases.get(self._path_key)
+            if _pending_registrations is not None and (current is self or (current and not current.sha256 and sha256)):
                 # The scan may have read a previous cache entry, even for an identical digest.
                 _pending_registrations.setdefault(self._path_key, None)
             if sha256 == self.sha256:
                 return self.shorthash
             old_ids = self.ids
             self._set_hash(sha256, version=version)
-            # A refresh may have removed or replaced this instance while hashing.
-            if registered:
+            if current is self:
                 checkpoints_list, checkpoint_aliases = _checkpoint_index(
                     checkpoints_list.values(), changed=self, old_ids=old_ids
+                )
+                return self.shorthash
+            if not sha256 or current is None or current.sha256 or current.hash != self.hash:
+                return self.shorthash
+            pending = current._hash_request, current._hash_applied, current._selected_version
+
+        # A scan finished before the first digest reached the cache. Update only
+        # its still-unhashed entry, never put the old instance back in the list.
+        try:
+            key = self.cache_key(current.filename)
+            entry = cache.cache("hashes").get(key)
+            stamp = entry and entry.get("file_identity")
+            if (
+                not stamp or len(stamp) != 7 or stamp[-1] is None or entry.get("sha256") != sha256
+                or hashes.sha256_from_cache(current.filename, key, False, entry) != sha256
+                or current.file_version() != stamp
+            ):
+                return self.shorthash
+        except Exception:
+            # Failure to refresh a second entry must not fail the completed calculation.
+            return self.shorthash
+        with _checkpoint_lock:
+            if (
+                checkpoint_aliases.get(self._path_key) is current and current.sha256 is None
+                and request == self._hash_applied == self._hash_request
+                and pending == (current._hash_request, current._hash_applied, current._selected_version)
+                and current._selected_version in (None, stamp)
+            ):
+                old_ids = current.ids
+                current._hash_entry = entry
+                current._set_hash(sha256, version=stamp)
+                checkpoints_list, checkpoint_aliases = _checkpoint_index(
+                    checkpoints_list.values(), changed=current, old_ids=old_ids
                 )
             return self.shorthash
 
@@ -253,8 +285,12 @@ class CheckpointInfo:
 
     def infotext_title(self):
         # Never save the absolute path used to disambiguate a dropdown.
+        owner = self
         if self.shorthash:
-            if checkpoint_aliases.get(self.short_title) is self:
+            current = checkpoint_aliases.get(self._path_key)
+            if current is not None and current.sha256 == self.sha256:
+                owner = current
+            if checkpoint_aliases.get(self.short_title) is owner:
                 return self.short_title
         elif (
             checkpoint_aliases.get(self.short_title) is self
@@ -264,7 +300,7 @@ class CheckpointInfo:
             return self.short_title
         basename = os.path.basename(self.filename)
         title = f"{basename} [{self.shorthash}]" if self.shorthash else basename
-        return title if get_closet_checkpoint_match(title, from_infotext=True) is self else self.short_title
+        return title if get_closet_checkpoint_match(title, from_infotext=True) is owner else self.short_title
 
     def __str__(self):
         return str(dict(filename=self.filename, hash=self.hash))

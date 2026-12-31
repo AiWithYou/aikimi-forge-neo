@@ -136,6 +136,77 @@ class CheckpointPathIdentityTests(unittest.TestCase):
                 self.assertIs(self.namespace["checkpoint_aliases"].get(filename), current)
                 self.assertNotIn(old.sha256, self.namespace["checkpoint_aliases"])
 
+    def test_paste_uses_a_verified_first_digest_completed_after_the_scan(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        ui, opts, _ = load_main_entry()
+        match = ui.sd_models.get_closet_checkpoint_match = self.namespace["get_closet_checkpoint_match"]
+        ui.sd_models.checkpoint_tiles = self.namespace["checkpoint_tiles"]
+        path = str(self.make_file(self.models, "detail.ckpt"))
+        self.files = [path, str(self.make_file(self.models, "base.ckpt"))]
+        digest = "e" * 64
+        self.list_models()
+        old = match(path)
+        with self.paused_call(old.calculate_shorthash, self.hashes, "sha256", digest):
+            self.list_models()
+            fresh = match(path)
+            self.assertIsNot(fresh, old)
+            self.assertIsNone(fresh.sha256)
+            self.hash_cache.get.return_value = {"file_identity": fresh.file_version(), "sha256": digest}
+            self.hashes.sha256_from_cache = lambda *_: digest
+        for short in (False, True):
+            opts.sd_checkpoint_dropdown_use_short = short
+            for default in ("None", "Use same checkpoint"):
+                with self.subTest(short=short, default=default):
+                    update = ui.checkpoint_from_infotext(old.infotext_title(), default)
+                    self.assertIsInstance(update, dict)
+                    self.assertEqual(update["choices"].count(update["value"]), 1)
+                    selection = self.selection(update["value"])
+                    self.assertIs(selection.current(), fresh)
+                    self.assertEqual(selection.sha256, digest)
+        self.assertEqual(len(self.namespace["checkpoints_list"]), 2)
+        self.assertIs(match(path), fresh)
+        self.checkpoint_info(str(self.make_file(self.models, "detail.gguf"))).register()
+        self.assertEqual(old.infotext_title(), f"detail.ckpt [{digest[:10]}]")
+        self.assertIs(match(old.infotext_title(), from_infotext=True), fresh)
+
+    def test_late_digest_must_still_match_the_current_file_and_registration(self):
+        match = self.namespace["get_closet_checkpoint_match"]
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        digest = "a" * 64
+        for reason in ("changed", "replaced", "superseded", "unreadable"):
+            with self.subTest(reason=reason):
+                self.hashes.sha256_from_cache = lambda *_: None
+                self.list_models()
+                old = match(str(path))
+                self.list_models()
+                fresh = match(str(path))
+
+                inspections = []
+
+                def check(_filename, _key, _addnet, entry, *, reason=reason, fresh=fresh, inspections=inspections):
+                    inspections.append(self.namespace["_checkpoint_lock"].locked())
+                    if reason == "changed":
+                        path.write_bytes(b"replaced")
+                    elif reason == "replaced":
+                        with patch.object(self.hashes, "sha256_from_cache", return_value=None):
+                            self.checkpoint_info(str(path)).register()
+                    elif reason == "superseded":
+                        with patch.object(self.hashes, "sha256", return_value="b" * 64):
+                            fresh.calculate_shorthash()
+                    else:
+                        raise OSError("cache unavailable")
+                    return entry["sha256"]
+
+                self.hash_cache.get.return_value = {"sha256": digest, "file_identity": fresh.file_version()}
+                with patch.object(self.hashes, "sha256_from_cache", side_effect=check) as lookup:
+                    self.assertEqual(old.calculate_shorthash(), digest[:10])
+                lookup.assert_called_once()
+                self.assertEqual(inspections, [False])
+                self.assertNotEqual(match(str(path)).sha256, digest)
+                self.assertNotIn(digest, self.namespace["checkpoint_aliases"])
+
     def test_late_hash_returns_latest_applied_result_for_the_same_instance(self):
         old = "a" * 64
         for cached, latest in ((None, "b" * 64), (None, "a" * 10 + "b" * 54), ("c" * 64, "c" * 64), (None, None)):
