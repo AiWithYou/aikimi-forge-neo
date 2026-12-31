@@ -76,6 +76,8 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
                 input.focus(); key('ArrowDown'); key('Enter'); await tick();
                 root.querySelector('.token .token-remove').click(); await tick();
                 input.focus(); key('ArrowDown'); key('Enter'); await tick();
+                fill('B'); key('Enter'); await tick();
+                fill('B'); key('Enter'); await tick();
                 fill('Beta'); key('Enter'); await tick();
                 fill('Alpha'); input.blur(); await tick();
                 return {draft, inputs: window.inputs};
