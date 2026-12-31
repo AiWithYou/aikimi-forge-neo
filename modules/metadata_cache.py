@@ -101,16 +101,18 @@ class MetadataCache(MutableMapping):
     def get_many(self, keys):
         """Fetch each chunk before decoding its values."""
         originals = {self._key(key): key for key in keys}
+        if not originals:
+            return {}
         encoded = list(originals)
         result = {}
-        for start in range(0, len(encoded), _CHUNK_SIZE):
-            chunk = encoded[start : start + _CHUNK_SIZE]
-            placeholders = ",".join("?" for _ in chunk)
-            with self._connection() as connection:
+        with self._connection() as connection:
+            for start in range(0, len(encoded), _CHUNK_SIZE):
+                chunk = encoded[start : start + _CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
                 query = f"SELECT key, value FROM metadata WHERE key IN ({placeholders})"  # noqa: S608 - only ? markers
                 rows = connection.execute(query, chunk).fetchall()
-            for key, value in rows:
-                result[originals[key]] = _unpack(json.loads(value))
+                for key, value in rows:
+                    result[originals[key]] = _unpack(json.loads(value))
         return result
 
     def __setitem__(self, key, value):
@@ -119,17 +121,20 @@ class MetadataCache(MutableMapping):
             connection.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", (self._key(key), encoded))
 
     def set_many(self, items):
-        """Encode a mapping or key-value pairs before opening any write transaction."""
+        """Encode all entries before connecting, then commit each chunk independently."""
         if isinstance(items, Mapping):
             items = items.items()
         encoded = [
             (self._key(key), json.dumps(_pack(value), ensure_ascii=True, separators=(",", ":")))
             for key, value in items
         ]
-        for start in range(0, len(encoded), _CHUNK_SIZE):
-            chunk = encoded[start : start + _CHUNK_SIZE]
-            with self._connection() as connection, connection:
-                connection.executemany("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", chunk)
+        if not encoded:
+            return
+        with self._connection() as connection:
+            for start in range(0, len(encoded), _CHUNK_SIZE):
+                chunk = encoded[start : start + _CHUNK_SIZE]
+                with connection:
+                    connection.executemany("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", chunk)
 
     def __delitem__(self, key):
         with self._connection() as connection, connection:
