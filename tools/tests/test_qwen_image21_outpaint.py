@@ -493,6 +493,26 @@ class UIContractTests(unittest.TestCase):
             [event["trigger_after"] for event in events(self.ui.native_readiness)], [event["id"] for event in previews]
         )
 
+    def test_canvas_thumbnail_only_follows_source_changes_and_margins_stay_in_the_browser(self):
+        tab = self.ui.on_ui_tabs()[0][0]
+        self.addCleanup(tab.close)
+        controls = {getattr(item, "elem_id", None): item for item in tab.blocks.values()}
+        source = controls["qwen21-outpaint-source"]
+        margins = [controls[f"qwen21-outpaint-{side}"] for side in ("left", "top", "right", "bottom")]
+        canvas = controls["qwen21-outpaint-canvas"]
+        renderers = [fn for fn in tab.fns.values() if fn.fn and canvas in fn.outputs]
+        self.assertEqual([fn.fn for fn in renderers], [self.ui.canvas_markup])
+        self.assertEqual(renderers[0].targets, [(source._id, "change")])
+        self.assertEqual(renderers[0].inputs, [source])
+        local = [fn for fn in tab.fns.values() if fn.js and fn.fn is None and fn.inputs == margins]
+        self.assertEqual(
+            {target for fn in local for target in fn.targets},
+            {(control._id, "change") for control in [source, *margins]},
+        )
+        for fn in local:
+            if any(target[0] != source._id for target in fn.targets):
+                self.assertEqual(fn.outputs, [])
+
     def test_native_start_snapshots_inputs_and_passes_owner_and_selected_model(self):
         studio = types.SimpleNamespace(
             start=lambda generation, owner: captured.update(request=generation, owner=owner) or "job-1"

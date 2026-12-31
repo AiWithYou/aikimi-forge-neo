@@ -981,15 +981,26 @@ def on_ui_tabs(profile_controls=None):
                 ],
                 **PRIVATE,
             )
-        # Forge wraps event methods for compatibility; gr.on() cannot consume
-        # those wrappers. Bind through each component's supported event method.
+        # Discard the old controls while the replacement thumbnail is in flight.
+        margins = [left, top, right, bottom]
+        source.change(
+            fn=None,
+            inputs=margins,
+            outputs=[canvas],
+            js="(...pads) => { window.qwen21OutpaintMargins(pads, true); return ['']; }",
+            **PRIVATE,
+        )
+        source.change(canvas_markup, inputs=[source], outputs=[canvas], **PRIVATE)
+        # Gradio knows the values even before the numeric accordion has been opened.
+        gr.on(
+            triggers=[side.change for side in margins],
+            fn=None,
+            inputs=margins,
+            outputs=[],
+            js="(...pads) => window.qwen21OutpaintMargins(pads)",
+            **PRIVATE,
+        )
         for component in (source, left, top, right, bottom):
-            component.change(
-                canvas_markup,
-                inputs=[source, left, top, right, bottom],
-                outputs=[canvas],
-                **PRIVATE,
-            )
             component.change(
                 preview_for_native,
                 inputs=[source, left, top, right, bottom],

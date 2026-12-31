@@ -10,7 +10,7 @@ from PIL import Image
 from .outpaint import normalize_image
 
 
-def canvas_markup(source, left, top, right, bottom):
+def canvas_markup(source):
     if source is None:
         return ""
     try:
@@ -22,13 +22,7 @@ def canvas_markup(source, left, top, right, bottom):
     buffer = io.BytesIO()
     thumb.save(buffer, format="PNG")
     data = base64.b64encode(buffer.getvalue()).decode("ascii")
-    pads = []
-    for value in (left, top, right, bottom):
-        try:
-            pads.append(max(0, min(4096, int(value))))
-        except (TypeError, ValueError, OverflowError):
-            pads.append(0)
-    layout = escape(json.dumps({"w": original.width, "h": original.height, "pads": pads}), quote=True)
+    layout = escape(json.dumps({"w": original.width, "h": original.height}), quote=True)
     handles = "".join(
         f'<button type="button" class="qoc-h qoc-h-{key}" data-h="{key}" '
         f'aria-label="{label}をドラッグして広げる" title="{label}を広げる"></button>'
