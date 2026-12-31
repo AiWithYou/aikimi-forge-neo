@@ -13,7 +13,16 @@ import gradio as gr
 from PIL import Image
 
 from modules_forge.qwen_image21.capabilities import recommended_steps, sampling_recommendations
-from modules_forge.qwen_image21.outpaint import MAX_SIDE, WEIGHTS, Plan, normalize_image, prepare, recipe, stitch
+from modules_forge.qwen_image21.outpaint import (
+    MAX_SIDE,
+    WEIGHTS,
+    Plan,
+    normalize_image,
+    prepare,
+    prepare_source,
+    recipe,
+    stitch,
+)
 from modules_forge.qwen_image21.outpaint_gui import canvas_markup, parse_canvas_commit
 from modules_forge.qwen_image21.ui_shared import register_outpaint
 
@@ -101,12 +110,13 @@ def preview_canvas(source, left, top, right, bottom):
     if source is None:
         return gr.update(visible=False), "", False
     try:
-        original, _, plan = prepare(source, left, top, right, bottom)
+        plan = prepare_source(source, left, top, right, bottom)[1]
     except (OSError, ValueError) as exc:
         return gr.update(visible=True), f"**余白を調整してください。** {exc}", False
     width, height = plan.size
     caption = (
-        f"元画像 {original.width} × {original.height} → **完成 {width} × {height} px**  \n斜線に描き足す / 橙枠が元画像"
+        f"元画像 {plan.source_width} × {plan.source_height} → **完成 {width} × {height} px**  \n"
+        "斜線に描き足す / 橙枠が元画像"
     )
     adjustments = [
         f"{side} +{actual - margin(entered)} px"
@@ -424,7 +434,7 @@ def start_native(
     from modules_forge.qwen_image21.core import Request
 
     try:
-        original, _, plan = prepare(source, left, top, right, bottom)
+        original, plan = prepare_source(source, left, top, right, bottom)
         settings = recipe(plan, version, scene)
         from modules_forge.qwen_image21.outpaint_profile import resolve
 
@@ -440,6 +450,8 @@ def start_native(
             outpaint_margins=(left, top, right, bottom),
             outpaint_feather=feather,
         )
+        # The service reopens the saved PNG during validation and job creation.
+        del original
         identifier = native_studio().start(generation, native_owner(request))
         for message in sampling_recommendations(generation.to_dict()):
             gr.Warning(message)
@@ -543,7 +555,7 @@ def native_readiness(source, left, top, right, bottom, identifier, request: gr.R
         except JobNotFound:
             pass
     try:
-        prepare(source, left, top, right, bottom)
+        plan = prepare_source(source, left, top, right, bottom)[1]
     except (OSError, ValueError):
         return gr.update(interactive=False), (
             "元画像を選ぶと生成できます。" if source is None else "広げる範囲を調整してください。"
@@ -559,7 +571,6 @@ def native_readiness(source, left, top, right, bottom, identifier, request: gr.R
                 if not profile["control_image"] or not Path(profile["control_image"]).is_file():
                     raise ValueError("画像生成のControlNetで制御画像を選んでください。")
                 with Image.open(profile["control_image"]) as control:
-                    _, _, plan = prepare(source, left, top, right, bottom)
                     size = control.size[::-1] if control.getexif().get(274) in {5, 6, 7, 8} else control.size
                     if size not in {(plan.source_width, plan.source_height), plan.size}:
                         raise ValueError("制御画像は元画像または広げたキャンバスと同じサイズにしてください。")
