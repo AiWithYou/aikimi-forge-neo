@@ -61,6 +61,14 @@ workaroundはsite-packagesやwheelを変更せず、FastAPIの完全一致route�
 
 固定されたtab構成の初期表示、複数回の切替、keyboard focusとactivation、`gr.render`によるtab追加、ブラウザーreloadはChromium回帰テストの対象です。一方、backendから既存`Tab.visible`だけを更新してtab buttonを増減する動作は、patchを適用しないGradio 6.17.3でも反映されません。Aikimi Forge Neoの固定tabはこの動作へ依存しませんが、extensionは既存tabの動的な表示切替を前提にしないでください。この制約は、Gradio 6.18.0以降へ移行する際に再評価します。
 
+### VAE / Text Encoder の複数選択
+
+「モデル詳細」の「VAE / Text Encoder」では、入力した値を Enter またはフォーカス移動で確定すると、`input` を1回送ります。候補の選択・解除、個別削除、全消去、入力欄が空のときの Backspace で選択が変わった場合も同様です。空白だけの入力や IME 変換中の Enter では確定せず、全消去では入力途中の文字を登録しません。プログラムから値を復元しても `input` は送りません。
+
+`always_last` で同じ欄の次の入力が送信待ちのときは、先に送った入力の応答で選択を上書きしません。「一覧を更新」または「UI Preset」の変更でこの欄を復元する場合だけ、復元前の送信待ちを取り消します。他の操作が `gr.skip()` を返しても送信待ちは残ります。`gr.on` で複数の欄が共有する処理には、Gradio 標準の送信順を使います。
+
+この処理は `setting_sd_modules` に限定しています。Gradio 6.17.3 の複数選択とイベント処理の JavaScript は、元ファイルの SHA-256 と各置換箇所の出現数を確認し、配信時にメモリ上で置き換えます。固定条件に一致しない場合は起動を停止します。
+
 ## Gradio 6の静的asset route
 
 WebUIとForge Canvasがheadへ埋め込むJavaScriptとCSSは、Gradio 6の`API_PREFIX`から作る相対URL `gradio_api/file=`を使います。相対URLにより、WebUIをrootへ置いた場合もsubpathへmountした場合も、同じmount prefixのfile routeへ接続できます。

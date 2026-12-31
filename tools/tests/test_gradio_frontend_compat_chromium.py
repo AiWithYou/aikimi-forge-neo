@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 import unittest
 
@@ -7,6 +8,184 @@ import gradio as gr
 
 from modules import gradio_frontend_compat
 from tools.tests.chromium_helpers import _wait_expression, cdp_page, find_chromium, reserve_local_port
+
+
+class GradioModuleInputChromiumTests(unittest.TestCase):
+    def open_demo(self, demo):
+        chromium = find_chromium()
+        if not chromium:
+            self.skipTest("Chrome or Chromium is not installed")
+        module = gradio_frontend_compat
+        app = module.create_gradio_compatibility_app(module.build_patched_tabs_asset())
+        self.addCleanup(demo.close)
+        _, url, _ = demo.launch(
+            server_name="127.0.0.1", server_port=reserve_local_port(), prevent_thread_lock=True, quiet=True, _app=app
+        )
+        page = self.enterContext(cdp_page(chromium, url))
+        self.assertTrue(page.wait_for("#setting_sd_modules input", "document.readyState === 'complete'"))
+        return page
+
+    def choose(self, page, field, index):
+        page.evaluate(f"document.querySelector('#{field} input').focus()")
+        option = f'#{field} li[data-index="{index}"]'
+        self.assertTrue(page.wait_for(option, "true", 5000), page.exceptions)
+        page.evaluate(
+            f"document.querySelector('{option}').dispatchEvent("
+            "new MouseEvent('mousedown', {bubbles: true, cancelable: true}))"
+        )
+
+    def test_module_input_actions_dispatch_once_and_leave_other_multiselects_alone(self):
+        with gr.Blocks(analytics_enabled=False) as demo:
+            options = dict(choices=["A", "B"], value=[], multiselect=True, allow_custom_value=True, interactive=True)
+            modules = gr.Dropdown(elem_id="setting_sd_modules", **options)
+            other = gr.Dropdown(elem_id="other", **options)
+            for field in (modules, other):
+                field.input(None, inputs=field, js="v => { window.inputs.push(v) }")
+            gr.Button("Restore", elem_id="restore").click(None, outputs=modules, js='() => [["A","B"]]')
+
+        page = self.open_demo(demo)
+        self.assertTrue(page.wait_for("#restore", "true"))
+        result = page.evaluate(
+            """
+            (async () => {
+                window.inputs = [];
+                const tick = () => new Promise(requestAnimationFrame);
+                const root = document.querySelector('#setting_sd_modules');
+                const input = root.querySelector('input');
+                const fill = (value, field = input) => {
+                    field.focus();
+                    field.value = value;
+                    field.dispatchEvent(new Event('input', {bubbles: true}));
+                };
+                const key = (key, extra = {}) => document.activeElement.dispatchEvent(
+                    new KeyboardEvent('keydown', {key, bubbles: true, ...extra})
+                );
+                fill('other', document.querySelector('#other input')); key('Enter');
+                fill('   '); key('Enter'); key('Backspace');
+                fill('draft'); key('Enter', {isComposing: true}); key('Enter', {keyCode: 229});
+                await tick();
+                const draft = input.value;
+                fill('first'); key('Enter'); input.blur(); await tick();
+                fill('second'); input.blur(); await tick();
+                input.focus(); key('Backspace'); await tick();
+                fill('discard');
+                const clear = root.querySelector('.remove-all');
+                if (clear.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}))) input.blur();
+                clear.click(); await tick();
+                document.querySelector('#restore').click(); await tick();
+                input.focus(); key('ArrowDown'); key('Enter'); await tick();
+                root.querySelector('.token .token-remove').click(); await tick();
+                input.focus(); key('ArrowDown'); key('Enter'); await tick();
+                return {draft, inputs: window.inputs};
+            })()
+            """
+        )
+        self.assertEqual(result["draft"], "draft")
+        self.assertEqual(result["inputs"], [["first"], ["first", "second"], ["first"], [], ["B"], [], ["A"]])
+        self.assertEqual(page.exceptions, [])
+
+    def test_pending_module_input_survives_skip_but_not_explicit_restores(self):
+        started, release = threading.Event(), threading.Event()
+        saved = []
+
+        def save(values, previous):
+            saved.append(values)
+            started.set()
+            if not release.wait(15):
+                raise TimeoutError("Module input test did not release the save")
+            # The previous response must still update outputs other than the module field.
+            return gr.update(value=values, choices=["A", "B"]), f"{previous}/{len(saved)}"
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            modules = gr.Dropdown(
+                ["A", "B"],
+                value=[],
+                multiselect=True,
+                allow_custom_value=True,
+                interactive=True,
+                elem_id="setting_sd_modules",
+            )
+            status = gr.Textbox("ready", elem_id="save-status")
+            refresh = gr.Button("Refresh", elem_id="forge_refresh_checkpoint")
+            preset = gr.Dropdown(["one", "two"], value="one", interactive=True, elem_id="forge_ui_preset")
+            skip = gr.Button("Skip", elem_id="skip")
+            serial = dict(
+                queue=True, show_progress="hidden", concurrency_limit=1, concurrency_id="forge-module-selection"
+            )
+            modules.input(
+                save,
+                [modules, status],
+                [modules, status],
+                trigger_mode="always_last",
+                js="(v, s) => { window.submissions.push(v); return [v, s] }",
+                **serial,
+            )
+            refresh.click(lambda: (["B"], "refresh"), outputs=[modules, status], **serial)
+            preset.change(lambda: (["B"], "preset"), outputs=[modules, status], **serial)
+            skip.click(lambda: (gr.skip(), "skip"), outputs=[modules, status], queue=False)
+
+        page = self.open_demo(demo)
+        self.addCleanup(release.set)
+
+        for action in ("skip", "refresh", "preset"):
+            with self.subTest(action=action):
+                if action != "skip":
+                    page.send("Page.reload")
+                self.assertTrue(page.wait_for("#skip", "!window.submissions && document.readyState === 'complete'"))
+                saved.clear()
+                started.clear()
+                release.clear()
+                page.evaluate("window.submissions = []")
+                self.choose(page, "setting_sd_modules", 0)
+                self.assertTrue(started.wait(5))
+                self.choose(page, "setting_sd_modules", 1)
+                if action == "preset":
+                    self.choose(page, "forge_ui_preset", 1)
+                elif action == "refresh":
+                    page.evaluate("document.querySelector('#forge_refresh_checkpoint').click()")
+                else:
+                    page.evaluate("document.querySelector('#skip').click()")
+                    self.assertTrue(page.wait_for("#save-status textarea", "element.value === 'skip'"))
+                release.set()
+                expected = "ready/1/2" if action == "skip" else action
+                self.assertTrue(page.wait_for("#save-status textarea", f"element.value === '{expected}'"))
+                self.assertEqual(saved, [["A"], ["A", "B"]] if action == "skip" else [["A"]])
+                self.assertEqual(page.evaluate("window.submissions"), saved)
+                self.assertEqual(page.exceptions, [])
+
+    def test_refresh_preserves_other_input_on_a_shared_listener(self):
+        started, release = threading.Event(), threading.Event()
+        saved = []
+
+        def record(values):
+            saved.append(values)
+            started.set()
+            if not release.wait(15):
+                raise TimeoutError("Shared input test did not release the save")
+            return gr.skip()
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            options = dict(choices=["A", "B"], value=[], multiselect=True, allow_custom_value=True, interactive=True)
+            modules = gr.Dropdown(elem_id="setting_sd_modules", **options)
+            other = gr.Dropdown(elem_id="other", **options)
+            refresh = gr.Button("Refresh", elem_id="forge_refresh_checkpoint")
+            gr.on(
+                [modules.input, other.input], record, other, other, trigger_mode="always_last", show_progress="hidden"
+            )
+            refresh.click(lambda: ["A"], outputs=modules, queue=False)
+
+        page = self.open_demo(demo)
+        self.addCleanup(release.set)
+        self.assertTrue(page.wait_for("#forge_refresh_checkpoint", "true"))
+        self.choose(page, "other", 0)
+        self.assertTrue(started.wait(5))
+        self.choose(page, "other", 1)
+        page.evaluate("document.querySelector('#forge_refresh_checkpoint').click()")
+        self.assertTrue(page.wait_for("#setting_sd_modules .token", "true"))
+        started.clear()
+        release.set()
+        self.assertTrue(started.wait(5), saved)
+        self.assertEqual(saved, [["A"], ["A", "B"]])
 
 
 class GradioFrontendCompatibilityChromiumTests(unittest.TestCase):

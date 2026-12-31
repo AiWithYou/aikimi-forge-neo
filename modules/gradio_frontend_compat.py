@@ -28,6 +28,72 @@ COMPONENT_STATE_ASSET_NAME = "i18n-Cp0K4Pzb.js"
 COMPONENT_STATE_ORIGINAL_SHA256 = "99437b42b17ce80dbfbeefd72eca67ab4bf971a8e3e6ef350be6eab9e69997a6"
 COMPONENT_STATE_ROUTE_NAME = "aikimi_gradio_component_state_compat"
 
+# In the compiled multiselect, L adds an item, z removes one and already
+# dispatches input, and n holds the draft. Keep programmatic updates silent.
+_MULTISELECT_EDITS = (
+    (
+        b"let i=_(pe);",
+        b'let i=_(pe);const isModules=r.shared.elem_id==="setting_sd_modules";'
+        b'function commitDraft(){if(!isModules||t(n).trim()){L(t(n));if(isModules)r.dispatch("input")}o(n,"")}',
+    ),
+    (b't(n)!==""&&(L(t(n)),o(n,""))', b't(n)!==""&&commitDraft()'),
+    (b'r.props.allow_custom_value&&(L(t(n)),o(n,""))', b"r.props.allow_custom_value&&commitDraft()"),
+    (
+        b'function F(e){t(i).includes(e)?z(e):L(e),o(n,""),o(h,null),r.dispatch("input")}',
+        b'function F(e){const remove=t(i).includes(e);remove?z(e):L(e),o(n,""),o(h,null),'
+        b'(!isModules||!remove)&&r.dispatch("input")}',
+    ),
+    # Keep the input focused until the clear button has discarded the draft.
+    (b'k("click",y,H)', b'isModules&&k("mousedown",y,e=>e.preventDefault()),k("click",y,H)'),
+    (b"r.props.value=[],e.preventDefault()", b'r.props.value=[],isModules&&r.dispatch("input"),e.preventDefault()'),
+    (b"function fe(e){if(", b"function fe(e){if(isModules&&(e.isComposing||e.keyCode===229))return;if("),
+    (
+        b'e.key==="Backspace"&&t(n)===""){const a=t(i).slice(0,-1);r.props.value=a.map(l=>typeof l=="number"?t(g)[l]:l)',
+        b'e.key==="Backspace"&&t(n)===""&&(!isModules||t(i).length)){const a=t(i).slice(0,-1);'
+        b'r.props.value=a.map(l=>typeof l=="number"?t(g)[l]:l),isModules&&r.dispatch("input")',
+    ),
+)
+
+# always_last gathers the current inputs only after applying the previous
+# response. Leave just the superseded output undefined (handle_data skips it).
+_BLOCKS_EDITS = (
+    (
+        b"this.dependencies_by_fn=o,this.client=n,",
+        b"this.dependencies_by_fn=o,this.client=n,"
+        b'this.forgeModules=n.config?.components?.find(c=>c.props?.elem_id==="setting_sd_modules")?.id,',
+    ),
+    (
+        b"await this.handle_data(t.outputs,_.data)",
+        b"await this.handle_data(t.outputs,this.queue.has(t.id)&&t.targets.length===1&&"
+        b'e.event_name==="input"&&e.target_id===this.forgeModules'
+        b"?_.data.map((v,i)=>t.outputs[i]===this.forgeModules?void 0:v):_.data)",
+    ),
+    # Only the two explicit restores can supersede a deferred module save.
+    # Other dependencies may return gr.skip(). A shared gr.on queue can
+    # contain a pending event from a different component.
+    (
+        b"this.cancel(t.cancels);const n=gi(",
+        b"this.cancel(t.cancels);"
+        b"if(this.queue.size&&this.forgeModules!=null&&t.outputs.includes(this.forgeModules)&&"
+        b"this.client.config.components.some(c=>c.id===e.target_id&&("
+        b'e.event_name==="click"&&c.props.elem_id==="forge_refresh_checkpoint"||'
+        b'e.event_name==="change"&&c.props.elem_id==="forge_ui_preset")))'
+        b'for(const dep of this.dependencies_by_event.get("input-"+this.forgeModules)||[])'
+        b"if(dep.targets.length===1)this.queue.delete(dep.id);"
+        b"const n=gi(",
+    ),
+)
+
+_MODULE_INPUT_ASSETS = (
+    (
+        "multiselect",
+        "Index-B9iPztGM.js",
+        "7a9deb0317c28bc1cd17fae79af0d222d3186cda410802ba840c142f2a0a24df",
+        _MULTISELECT_EDITS,
+    ),
+    ("blocks", "Blocks-IWJfIfJH.js", "1f09b368cfae845a73452e3514724e89b07eb9769d20201b9a5db69f4f636b09", _BLOCKS_EDITS),
+)
+
 # Component callbacks update mounted state separately from the source props.
 # Reapplying unchanged source fields would overwrite newer callback/user values.
 # Snapshot raw source fields after initialization and compare only source changes.
@@ -152,10 +218,24 @@ def _sha256(content: bytes) -> str:
 def _replace_exact(source: bytes, old: bytes, new: bytes, description: str) -> bytes:
     if source.count(old) != 1:
         raise GradioFrontendCompatibilityError(
-            f"The audited Gradio tabs {description} snippet was not found exactly once; "
+            f"The audited Gradio {description} snippet was not found exactly once; "
             "the compatibility patch was not applied."
         )
     return source.replace(old, new, 1)
+
+
+def _build_module_input_asset(
+    filename: str, digest: str, edits: tuple[tuple[bytes, bytes], ...]
+) -> PatchedFrontendAsset:
+    if gradio.__version__ != SUPPORTED_VERSION:
+        raise GradioFrontendCompatibilityError("Unsupported Gradio version for the module input compatibility patch.")
+    path = Path(gradio.__file__).resolve().parent / "templates/frontend/assets" / filename
+    content = path.read_bytes()
+    if _sha256(content) != digest:
+        raise GradioFrontendCompatibilityError(f"The Gradio {filename} asset does not match the audited SHA-256.")
+    for index, (old, new) in enumerate(edits, 1):
+        content = _replace_exact(content, old, new, f"{filename} #{index}")
+    return PatchedFrontendAsset(filename, content, digest, _sha256(content))
 
 
 def _asset_path() -> Path:
@@ -340,5 +420,8 @@ def create_gradio_compatibility_app(
     prepared_app = App(debug=debug, **prepared_kwargs)
     _install_asset_route(prepared_app, build_patched_dataframe_asset(), DATAFRAME_ROUTE_NAME)
     _install_asset_route(prepared_app, build_patched_component_state_asset(), COMPONENT_STATE_ROUTE_NAME)
+    for name, filename, digest, edits in _MODULE_INPUT_ASSETS:
+        asset_patch = _build_module_input_asset(filename, digest, edits)
+        _install_asset_route(prepared_app, asset_patch, f"aikimi_gradio_{name}_compat")
     install_gradio_tabs_compatibility_route(prepared_app, asset)
     return prepared_app
