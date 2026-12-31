@@ -24,6 +24,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         names = {
             "CheckpointInfo",
+            "checkpoint_tiles",
             "_CheckpointList",
             "_checkpoint_index",
             "_scan_checkpoints",
@@ -292,6 +293,111 @@ class CheckpointPathIdentityTests(unittest.TestCase):
                 self.assertEqual((current.sha256, current.hash), (saved[key], "updated"))
                 self.assertIs(self.namespace["checkpoint_aliases"][saved[key]], current)
                 self.assertEqual(reads, [[key, self.checkpoint_info.cache_key(second)], [key]])
+
+    def test_bracketed_version_prefers_the_literal_filename_fragment(self):
+        match = self.namespace["get_closet_checkpoint_match"]
+        plain = self.make_file(self.models)
+        for label in ("v1", "日本語", "v123456789"):
+            with self.subTest(label=label):
+                name = f"model [{label}]"
+                target = self.make_file(self.models, name + ".fp16.ckpt")
+                self.files = [str(plain), str(target)]
+                self.list_models()
+                self.assertEqual(match(name).filename, str(target))
+                self.files.append(str(self.make_file(self.models, name + ".int8.ckpt")))
+                self.list_models()
+                self.assertIsNone(match(name))
+
+    def test_checkpoint_tiles_can_be_selected_when_titles_collide(self):
+        other = self.root / "other"
+        self.cmd_opts.ckpt_dirs = [str(other)]
+        first = self.make_file(self.models)
+        twin = self.make_file(other)
+        bracketed = self.make_file(self.models, "model [deadbeef00].ckpt")
+        self.files = [str(first), str(twin), str(bracketed)]
+        self.list_models()
+        tiles = self.namespace["checkpoint_tiles"]
+        match = self.namespace["get_closet_checkpoint_match"]
+        for short in (True, False):
+            with self.subTest(short=short):
+                self.assertCountEqual(tiles(short), [str(first), str(twin), bracketed.name])
+                self.assertCountEqual([match(tile).filename for tile in tiles(short)], self.files)
+
+    def test_refiner_switch_keeps_the_selected_path_when_the_short_title_is_reserved(self):
+        self.files = [str(self.make_file(self.models)), str(self.make_file(self.models, "model [deadbeef00].ckpt"))]
+        self.hashes.sha256_from_cache = lambda path, *_: "a" * 64 if path == self.files[0] else None
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        target = match(self.files[1])
+        self.assertIsNone(match(target.short_title))
+        source = ROOT / "modules/sd_samplers_common.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        tree.body = [node for node in tree.body if getattr(node, "name", None) == "apply_refiner"]
+        change = Mock(return_value=False)
+        self.namespace.update(
+            torch=Mock(),
+            ORIGINAL_CHECKPOINT=None,
+            main_entry=SimpleNamespace(checkpoint_change=change),
+            opts=SimpleNamespace(refiner_use_steps=False, refiner_fast_sd=False),
+            sampling_cleanup=Mock(),
+        )
+        self.namespace["shared"].sd_model = Mock()
+        exec(compile(tree, str(source), "exec"), self.namespace)  # noqa: S102
+        params = SimpleNamespace(refiner_checkpoint_info=target, refiner_switch_at=0.85, extra_generation_params={})
+        self.namespace["apply_refiner"](SimpleNamespace(p=params), None, 0.5)
+        change.assert_called_once_with(target.filename, preset=None, save=False, refresh=False)
+        self.assertNotIn(str(self.root), params.extra_generation_params["Refiner"])
+        self.assertIs(match(params.extra_generation_params["Refiner"]), target)
+
+    def test_hires_reopens_a_unique_basename_after_the_first_hash_in_both_display_modes(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        model = self.make_file(self.models / "sub", "base [deadbeef].ckpt")
+        self.files = [str(self.make_file(self.models, "base.ckpt")), str(model)]
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        target = match(str(model))
+        ui, opts, shared = load_main_entry()
+        ui.sd_models.get_closet_checkpoint_match = match
+        ui.sd_models.checkpoint_tiles = self.namespace["checkpoint_tiles"]
+        shared.latent_upscale_modes = {}
+        shared.latent_upscale_default_mode = "nearest"
+        source = ROOT / "modules/processing.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        owner = next(x for x in tree.body if getattr(x, "name", None) == "StableDiffusionProcessingTxt2Img")
+        tree.body = [x for x in owner.body if getattr(x, "name", None) == "init"]
+        env = {"shared": shared, "sd_models": ui.sd_models, "state": SimpleNamespace(processing_has_refined_job_count=True)}
+        exec(compile(tree, str(source), "exec"), env)  # noqa: S102
+        params = SimpleNamespace(
+            enable_hr=True, hr_checkpoint_name=target.name, hr_additional_modules=None,
+            extra_generation_params={}, hr_scheduler="Automatic", hr_upscaler=None, calculate_target_resolution=Mock(),
+        )
+        env["init"](params, [], [], [])
+        title = params.extra_generation_params["Hires checkpoint"]
+        self.assertEqual(title, model.name)
+        target.calculate_shorthash()
+        for short in (False, True):
+            opts.sd_checkpoint_dropdown_use_short = short
+            for default in ("Use same checkpoint", "None"):
+                saved = ui.checkpoint_from_infotext(title, default)
+                if short:
+                    self.assertIn(saved["value"], saved["choices"])
+                    self.assertEqual(saved["choices"][0], default)
+                    saved = saved["value"]
+                self.assertIn(saved, ui.sd_models.checkpoint_tiles(short))
+                self.assertIs(match(saved), target)
+                self.assertEqual(ui.checkpoint_from_infotext(default, default), default)
+
+    def test_infotext_does_not_replace_an_ambiguous_name_with_a_different_models_basename(self):
+        name = "base [deadbeef].ckpt"
+        other = self.make_file(self.models, name)
+        model = self.make_file(self.models / "sub", name)
+        self.files = [str(other), str(model)]
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        target = match(str(model))
+        self.assertIsNot(match(model.name), target)
+        self.assertIsNone(match(target.infotext_title()))
 
     def test_flattened_model_name_can_end_in_a_version_label(self):
         for label in ("v1", "日本語", "1234567z", "v123456789"):

@@ -1,9 +1,9 @@
 import gradio as gr
 import torch
 
-from modules import scripts, sd_models, shared
+from modules import scripts, shared
 from modules.infotext_utils import PasteField
-from modules_forge.main_entry import on_refresh_checkpoint
+from modules_forge.main_entry import checkpoint_from_infotext, on_refresh_checkpoint
 from modules.ui_components import InputAccordion
 
 
@@ -87,13 +87,9 @@ Use this setting to load different LoRAs between the normal pass and the refiner
                 )
                 replacements.do_not_save_to_config = True
 
-        def lookup_checkpoint(title):
-            info = sd_models.get_closet_checkpoint_match(title)
-            return None if info is None else info.short_title
-
         self.infotext_fields = [
             PasteField(enable_refiner, lambda d: "Refiner" in d),
-            PasteField(refiner_checkpoint, lambda d: lookup_checkpoint(d.get("Refiner")), api="refiner_checkpoint"),
+            PasteField(refiner_checkpoint, lambda d: checkpoint_from_infotext(d.get("Refiner"), "None"), api="refiner_checkpoint"),
             PasteField(refiner_switch_at, "Refiner switch at", api="refiner_switch_at"),
             PasteField(refiner_cfg, "Refiner CFG scale", api="refiner_cfg"),
         ]

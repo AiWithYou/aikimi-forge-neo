@@ -209,6 +209,20 @@ class CheckpointInfo:
                 )
             return self.shorthash
 
+    def tile(self, use_short=False):
+        aliases = checkpoint_aliases
+        if use_short and aliases.get(self.short_title) is self:
+            return self.short_title
+        return self.name if aliases.get(self.name) is self else self.filename
+
+    def infotext_title(self):
+        # A disambiguated dropdown value may contain a private directory path.
+        aliases = checkpoint_aliases
+        basename = os.path.basename(self.filename)
+        if aliases.get(self.short_title) is not self and get_closet_checkpoint_match(basename) is self:
+            return basename
+        return self.short_title
+
     def __str__(self):
         return str(dict(filename=self.filename, hash=self.hash))
 
@@ -221,7 +235,8 @@ def setup_model():
 
 
 def checkpoint_tiles(use_short=False):
-    return [x.short_title if use_short else x.name for x in checkpoints_list.values()]
+    with _checkpoint_lock:
+        return [info.tile(use_short) for info in checkpoints_list.values()]
 
 
 def list_models():
@@ -376,9 +391,16 @@ def get_closet_checkpoint_match(search_string):
         return aliases.get(os.path.normcase(os.path.abspath(search_string)))
 
     # Do not interpret an unknown or retired checksum as part of another filename.
-    if _CheckpointList.checksum_base(search_string) == "":
+    query = search_string.rstrip()
+    checksum_base = _CheckpointList.checksum_base(query)
+    if checksum_base == "":
         return None
     name = _strip_checkpoint_checksum(search_string)
+    if name != search_string and checksum_base is None:
+        # A literal version label such as "[v1]" can be part of a longer filename.
+        literal = [info for info in listed.values() if query in info.name]
+        if literal:
+            return literal[0] if len(literal) == 1 else None
     if not name:
         return None
     if name != search_string:

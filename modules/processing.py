@@ -1416,7 +1416,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
                 if self.hr_checkpoint_info is None:
                     raise ValueError(f'Could not find checkpoint with name "{self.hr_checkpoint_name}"')
 
-                self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.short_title
+                self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.infotext_title()
 
             if isinstance(self.hr_additional_modules, list):
                 if self.hr_additional_modules == []:

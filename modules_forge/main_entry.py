@@ -438,6 +438,20 @@ def preset_checkpoint_selection(preset: str, *, warn: bool = False) -> dict:
 _refresh_callbacks = []
 
 
+def checkpoint_from_infotext(title, default):
+    if not title or title == default:
+        return title
+    info = sd_models.get_closet_checkpoint_match(title)
+    if info is None:
+        return title if default == "Use same checkpoint" else None
+    short = shared.opts.sd_checkpoint_dropdown_use_short
+    value = info.tile(short)
+    if short and info.shorthash:
+        # The hash may have changed since the dropdown was populated.
+        return gr.update(value=value, choices=[default, *sd_models.checkpoint_tiles(True)])
+    return value
+
+
 def on_refresh_checkpoint(callback, inputs=None, outputs=None):
     _refresh_callbacks.append((callback, inputs, outputs))
 

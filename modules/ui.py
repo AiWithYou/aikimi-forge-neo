@@ -428,7 +428,11 @@ def _create_generation_interfaces(txt2img, img2img):
                 PasteField(hr_second_pass_steps, "Hires steps", api="hr_second_pass_steps"),
                 PasteField(hr_resize_x, "Hires resize-1", api="hr_resize_x"),
                 PasteField(hr_resize_y, "Hires resize-2", api="hr_resize_y"),
-                PasteField(hr_checkpoint_name, "Hires checkpoint", api="hr_checkpoint_name"),
+                PasteField(
+                    hr_checkpoint_name,
+                    lambda d: main_entry.checkpoint_from_infotext(d.get("Hires checkpoint"), "Use same checkpoint"),
+                    api="hr_checkpoint_name",
+                ),
                 PasteField(hr_additional_modules, "Hires VAE/TE", api="hr_additional_modules"),
                 PasteField(hr_sampler_name, sd_samplers.get_hr_sampler_from_infotext, api="hr_sampler_name"),
                 PasteField(hr_scheduler, sd_samplers.get_hr_scheduler_from_infotext, api="hr_scheduler"),
