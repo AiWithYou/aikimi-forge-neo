@@ -517,12 +517,16 @@ def make_checkpoint_manager_ui():
     ui_forge_unet_dtype.input(dtype_change, inputs=[ui_forge_unet_dtype, ui_forge_preset], queue=False, show_progress=False)
 
 
+def refresh_module_choices() -> list[str | tuple[str, str]]:
+    _rebuild_module_registry(_ordered_module_roots())
+    initialize_module_options()
+    return module_dropdown_choices()
+
+
 def refresh_models() -> tuple[list[os.PathLike], list[str | tuple[str, str]]]:
     shared_items.refresh_checkpoints()
     ckpt_list = shared_items.list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short)
-    _rebuild_module_registry(_ordered_module_roots())
-    initialize_module_options()
-    return sorted(ckpt_list), module_dropdown_choices()
+    return sorted(ckpt_list), refresh_module_choices()
 
 
 def refresh_model_loading_parameters(*, refresh: bool = True):

@@ -57,8 +57,7 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         modules_list = ["Built in", *main_entry.module_dropdown_choices()]
 
         def refreshModules ():
-            _, modules = main_entry.refresh_models()
-            return gr.update(choices=["Built in", *modules])
+            return gr.update(choices=["Built in", *main_entry.refresh_module_choices()])
 
         self.create_default_editor_elems()
 
