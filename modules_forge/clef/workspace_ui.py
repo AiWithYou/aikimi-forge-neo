@@ -604,6 +604,13 @@ def workbench(profile, outputs_root, checkpoint):
     filters = [order, visibility, result_page]
     current = [profile, checkpoint, context, schema, pixels, length, collection]
     source_inputs = [source, images, text, text_mode, json_data, json_mode]
+    # Keep Gradio's State slots and any trailing judge inputs in the copied argument list.
+    input_payload_js = """(...args) => {
+        const source = args[0];
+        if (source === "image" || source === "json") args[2] = "";
+        if (source === "image" || source === "text") args[4] = "";
+        return args;
+    }"""
     result_outputs = [
         displayed,
         results,
@@ -805,6 +812,7 @@ def workbench(profile, outputs_root, checkpoint):
         submit,
         [*source_inputs, profile, checkpoint, context, schema, pixels, length],
         [active_job, status, judge, stop, timer, selection_state, selection, displayed, history, compare, collection],
+        js=input_payload_js,
         **view_events,
     )
 
@@ -1238,7 +1246,9 @@ def workbench(profile, outputs_root, checkpoint):
             return {"source": source, "items": [], "bytes": 0, "root": "", "skipped": [], "error": str(exc)}
 
     for control in source_inputs:
-        control.change(preview_input, source_inputs, collection, trigger_mode="always_last", **view_events)
+        control.change(
+            preview_input, source_inputs, collection, js=input_payload_js, trigger_mode="always_last", **view_events
+        )
     for tab, name in [(image_tab, "image"), (text_tab, "text"), (json_tab, "json")]:
         tab.select(fn=None, outputs=source, js=f"() => ['{name}']", queue=False, **PRIVATE)
 
