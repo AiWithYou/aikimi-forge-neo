@@ -7,7 +7,8 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 
 class ApplicationTests(unittest.TestCase):
@@ -17,6 +18,51 @@ class ApplicationTests(unittest.TestCase):
             "skimage.exposure", "spandrel", "spandrel_extra_arches", "torchsde", "transformers",
         }
         self.assertEqual(deferred & startup_modules, set())
+
+    def test_forge_loader_dispatches_bundled_components_without_importing_the_pipeline(self):
+        from backend import args, loader
+
+        indexes = list(Path(loader.HF).rglob("model_index.json"))
+        self.assertTrue(indexes)
+        for index in indexes:
+            guess = SimpleNamespace(huggingface_repo=str(index.parent.relative_to(loader.HF)))
+            weights = {"text_encoder": object(), "vae": object()}
+            specs = json.loads(index.read_text(encoding="utf-8"))
+            expected = [
+                call(guess, name, *spec, str(index.parent), weights.get(name))
+                for name, spec in specs.items()
+                if isinstance(spec, list) and len(spec) == 2
+            ]
+            engine = Mock(matched_guesses=[type(guess)])
+            with (
+                self.subTest(index=index),
+                patch.object(args, "dynamic_args"),
+                patch.object(loader, "split_state_dict", return_value=(weights, guess)),
+                patch.object(loader, "load_huggingface_component", return_value=None) as component,
+                patch.object(loader, "possible_models", [engine]),
+                patch.dict(sys.modules, {"diffusers": None}),
+            ):
+                self.assertIs(loader.forge_loader(self.root / "sample.safetensors"), engine.return_value)
+                self.assertEqual(component.call_args_list, expected)
+
+    def test_forge_loader_reports_missing_and_invalid_local_indexes(self):
+        from backend import args, loader
+
+        guess = SimpleNamespace(huggingface_repo="missing")
+        index = self.root / guess.huggingface_repo / "model_index.json"
+        with (
+            patch.object(args, "dynamic_args"),
+            patch.object(loader, "HF", self.root),
+            patch.object(loader, "split_state_dict", return_value=({}, guess)),
+            patch.dict(sys.modules, {"diffusers": None}),
+        ):
+            with self.assertRaisesRegex(FileNotFoundError, r"model_index\.json"):
+                loader.forge_loader(self.root / "sample.safetensors")
+            index.parent.mkdir()
+            for data in (b"{", b"\xff"):
+                index.write_bytes(data)
+                with self.subTest(data=data), self.assertRaisesRegex(OSError, r"model_index\.json"):
+                    loader.forge_loader(self.root / "sample.safetensors")
 
     def test_generation_request_models_keep_parameter_names_and_defaults(self):
         from modules.api.models import StableDiffusionImg2ImgProcessingAPI, StableDiffusionTxt2ImgProcessingAPI
