@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import psutil
 from websockets.exceptions import ConnectionClosedOK
@@ -103,12 +103,15 @@ class ChromiumPageLifecycleTests(unittest.TestCase):
     def test_expired_devtools_readiness_cleans_up_exact_owned_process(self):
         process, _, _ = self.start_page()
         self.endpoint.side_effect = OSError("not listening")
+        limit = 30 if chromium_helpers.os.name == "nt" else 10
         with (
-            patch.object(chromium_helpers.time, "monotonic", side_effect=[0, 0, 11]),
+            patch.object(chromium_helpers.time, "monotonic", side_effect=[0, limit - 0.25, limit]),
             self.assertRaisesRegex(TimeoutError, "DevTools did not start"),
             chromium_helpers.cdp_page("chrome", "http://127.0.0.1/fixture"),
         ):
             self.fail("unready Chrome must not yield a page")
+        self.endpoint.assert_called_once_with(ANY, timeout=0.25)
+        self.connect.assert_not_called()
         self.cleanup.assert_called_once_with(process, websocket=None, close_browser=None, owned_port=9222)
 
     def test_websocket_failure_still_cleans_up_owned_process(self):
