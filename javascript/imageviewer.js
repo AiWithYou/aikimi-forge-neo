@@ -183,15 +183,7 @@ function modalTileImageToggle(event) {
     event.stopPropagation();
 }
 
-onAfterUiUpdate(function () {
-    let fullImg_preview = gradioApp().querySelectorAll(
-        ".gradio-gallery > button > button > img, .gradio-gallery > .livePreview",
-    );
-    if (fullImg_preview != null) {
-        fullImg_preview.forEach(setupImageForLightbox);
-    }
-    updateOnBackgroundChange();
-});
+onAfterUiUpdate(updateOnBackgroundChange);
 
 document.addEventListener("DOMContentLoaded", function () {
     //const modalFragment = document.createDocumentFragment();
