@@ -147,12 +147,14 @@ def _duplicate_module_selector(basename: str, root_label: str, identity: str, us
     raise RuntimeError(f"Could not create a unique selector for additional module {basename!r}")
 
 
-def _rebuild_module_registry(module_roots: list[tuple[str, str]], extensions=MODULE_FILE_EXTENSIONS) -> None:
+def _rebuild_module_registry(
+    module_roots: list[tuple[str, str]], extensions=MODULE_FILE_EXTENSIONS, *, additions=(), selected=()
+) -> None:
     with _module_scan_lock:
-        _scan_module_registry(module_roots, extensions)
+        _scan_module_registry(module_roots, extensions, additions, selected)
 
 
-def _scan_module_registry(module_roots: list[tuple[str, str]], extensions) -> None:
+def _scan_module_registry(module_roots: list[tuple[str, str]], extensions, additions, selected) -> None:
     candidates: list[tuple[str, str, str, str]] = []
     seen_paths = set()
     for root_index, (root_label, root) in enumerate(module_roots):
@@ -167,14 +169,27 @@ def _scan_module_registry(module_roots: list[tuple[str, str]], extensions) -> No
             identity = f"{root_index}:{root_label.casefold()}:{relative}"
             candidates.append((root_label, full_path, normalized, identity))
 
-    from modules_forge.local_assets import library
-
-    for value in library().get("forge_module", []):
+    for value in local_assets.library().get("forge_module", []):
         full_path = _canonical_module_path(value)
         normalized = _normalize_module_path(full_path)
         if os.path.isfile(full_path) and normalized not in seen_paths:
             candidates.append(("Local", full_path, normalized, normalized))
             seen_paths.add(normalized)
+    if additions:
+        # A rescan can lose an old choice even if its symlink target still exists.
+        pending = []
+        for path in additions:
+            key = os.path.normcase(path)
+            if key not in seen_paths:
+                candidates.append(("Local", path, key, key))
+                seen_paths.add(key)
+                pending.append(path)
+        for path in selected:
+            if os.path.normcase(path) not in seen_paths or not os.path.isfile(path):
+                raise ModuleResolutionError(path, "missing")
+        if pending:
+            local_assets.remember("forge_module", pending)
+
     candidates.sort(key=lambda candidate: (portable_module_basename(candidate[1]).casefold(), candidate[0].casefold(), candidate[2]))
     with _module_registry_lock:
         _index_module_candidates(candidates)
@@ -525,7 +540,12 @@ def make_checkpoint_manager_ui():
         ui_checkpoint = model_catalog.configure_component(gr.Dropdown(label="チェックポイント", **checkpoint_selection, allow_custom_value=True, elem_id="setting_sd_model_checkpoint", elem_classes=["model_selection"], scale=4))
         refresh_button = gr.Button("一覧を更新", elem_id="forge_refresh_checkpoint", scale=0, min_width=105)
     with gr.Accordion("モデル詳細", open=False, elem_id="forge_model_details"):
-        ui_vae = gr.Dropdown(label="VAE / Text Encoder · フルパスも入力可", value=module_value, choices=vae_list, multiselect=True, allow_custom_value=True, elem_id="setting_sd_modules", elem_classes=["model_selection"])
+        local_input = not shared.cmd_opts.webui_is_non_local
+        ui_vae = gr.Dropdown(
+            label="VAE / Text Encoder" + (" · フルパスも入力可" if local_input else ""),
+            value=module_value, choices=vae_list, multiselect=True, allow_custom_value=local_input,
+            elem_id="setting_sd_modules", elem_classes=["model_selection"],
+        )
 
     def refresh_model_list():
         _, vae_list = refresh_models()
@@ -556,7 +576,10 @@ def make_checkpoint_manager_ui():
     ui_forge_unet_dtype = gr.Dropdown(label="Diffusion in Low Bits", value=None, choices=list(forge_unet_storage_dtype_options.keys()), elem_id="forge_ui_dtype")
 
     ui_checkpoint.input(checkpoint_change, inputs=[ui_checkpoint, ui_forge_preset], queue=False, show_progress=False)
-    ui_vae.input(modules_change, inputs=[ui_vae, ui_forge_preset], queue=False, show_progress=False)
+    ui_vae.input(
+        modules_from_input, inputs=[ui_vae, ui_forge_preset], outputs=ui_vae,
+        queue=False, show_progress=False, api_visibility="private",
+    )
     ui_forge_unet_dtype.input(dtype_change, inputs=[ui_forge_unet_dtype, ui_forge_preset], queue=False, show_progress=False)
 
 
@@ -665,33 +688,72 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
     return True
 
 
+def _loading_module_path(value: str, additions: dict[str, str] | None) -> str:
+    if "/" not in value and "\\" not in value:
+        return resolve_module_value(value)
+
+    selector = _module_path_to_selector.get(os.path.normcase(value))
+    if selector is None:
+        if shared.cmd_opts.webui_is_non_local or not Path(value).is_absolute() or "://" in value:
+            raise ModuleResolutionError(value, "path")
+        try:
+            target = Path(value).resolve(strict=True)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ModuleResolutionError(value, "missing") from error
+        key = os.path.normcase(target)
+        selector = _module_path_to_selector.get(key)
+        if selector is None:
+            if additions is None or target.suffix.lower() not in (".safetensors", ".gguf") or not target.is_file():
+                raise ModuleResolutionError(value, "missing")
+            return additions.setdefault(key, str(target))
+    return os.fspath(module_list[selector])
+
+
+def resolve_loading_modules(module_values: list, *, additions: dict[str, str] | None = None) -> list[str]:
+    """Resolve the current selectors before a new file can change their labels."""
+    if not module_values:
+        return []
+    ensure_module_registry()
+    values = dict.fromkeys(str(raw or "").strip().strip('"') for raw in module_values)
+    with _module_registry_lock:
+        paths = {_loading_module_path(value, additions) for value in values}
+    return sorted(paths, key=os.path.normcase)
+
+
+def modules_from_input(module_values: list, preset: str):
+    """Only a local model selector may register new files."""
+    additions = {}
+    modules = resolve_loading_modules(module_values, additions=additions)
+    _apply_loading_modules(modules, preset, additions=additions.values())
+    with _module_registry_lock:
+        selectors = [_module_path_to_selector[os.path.normcase(path)] for path in modules]
+        if not additions and selectors == module_values:
+            return gr.skip()
+        return gr.update(choices=module_dropdown_choices(), value=selectors)
+
+
 def modules_change(module_values: list, preset: str, save=True, refresh=True) -> bool:
-    """Resolve every selector before atomically updating the active and preset module paths."""
-    from modules_forge.local_assets import local_path, remember
+    """Apply registered modules without importing files."""
+    return _apply_loading_modules(resolve_loading_modules(module_values), preset, save=save, refresh=refresh)
 
-    module_values = [value.strip().strip('"') if isinstance(value, str) else value for value in module_values or []]
-    external = [str(local_path(value)) for value in module_values or []
-                if isinstance(value, str) and os.path.isabs(value) and os.path.isfile(value)
-                and _normalize_module_path(value) not in _module_path_to_selector]
-    if external:
-        remember("forge_module", external)
-        _rebuild_module_registry(_ordered_module_roots())
-    modules = resolve_module_values(module_values)
-    current_modules = getattr(shared.opts, "forge_additional_modules", [])
-    active_changed = modules != current_modules
-    preset_name = f"forge_additional_modules_{preset}" if preset is not None else None
-    preset_changed = preset_name is not None and modules != getattr(shared.opts, preset_name, [])
-    if not active_changed and not preset_changed:
+
+def _apply_loading_modules(modules, preset, *, save=True, refresh=True, additions=()) -> bool:
+    names = ["forge_additional_modules"]
+    if preset is not None:
+        names.append(f"forge_additional_modules_{preset}")
+    changed = [name for name in names if modules != getattr(shared.opts, name, [])]
+    if not changed and not additions:
         return False
-
-    if active_changed:
-        shared.opts.set("forge_additional_modules", modules)
-    if preset_changed:
-        shared.opts.set(preset_name, modules)
-
+    frozen = {key.strip() for key in (shared.cmd_opts.freeze_specific_settings or "").split(",")}
+    if shared.cmd_opts.freeze_settings or frozen.intersection(changed):
+        raise ValueError("Additional module settings are frozen")
+    if additions:
+        _rebuild_module_registry(_ordered_module_roots(), additions=additions, selected=modules)
+    for name in changed:
+        shared.opts.set(name, modules)
     if save:
         shared.opts.save(shared.config_filename)
-    if active_changed:
+    if "forge_additional_modules" in changed:
         refresh_model_loading_parameters(refresh=refresh)
     return True
 

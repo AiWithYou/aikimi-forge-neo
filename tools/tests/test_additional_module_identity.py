@@ -100,6 +100,8 @@ def load_main_entry():
         vae_dirs=[],
         text_encoder_dirs=[],
         freeze_settings=False,
+        freeze_specific_settings=None,
+        webui_is_non_local=False,
     )
     shared.config_filename = "config.json"
     module_stubs["modules.paths"].models_path = "models"
@@ -235,6 +237,128 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         with self.ui.gr.Blocks() as block:
             self.ui.make_checkpoint_manager_ui()
         self.addCleanup(block.close)
+        return block
+
+    def module_input(self):
+        self.enterContext(mock.patch.object(self.ui, "refresh_model_loading_parameters"))
+        block = self.build_header()
+        return next(event for event in block.fns.values() if (self.ui.ui_vae._id, "input") in event.targets)
+
+    def test_applying_modules_cannot_import_an_unregistered_file(self):
+        external = self.root / "external.safetensors"
+        external.touch()
+        with self.assertRaises(self.ui.ModuleResolutionError):
+            self.ui.modules_change([str(external)], None, save=False, refresh=False)
+        self.assertFalse(self.opts.set_calls)
+        self.assertFalse(self.ui.local_assets.library())
+
+    def test_module_input_registers_once_and_relabels_both_files_when_names_collide(self):
+        root = self.root.resolve()
+        installed = root / "models/VAE/same.safetensors"
+        installed.parent.mkdir(parents=True)
+        installed.touch()
+        external = root / installed.name
+        external.touch()
+        event = self.module_input()
+        self.assertEqual(event.api_visibility, "private")
+        self.assertTrue(self.ui.ui_vae.allow_custom_value)
+        with (
+            mock.patch.object(self.ui.local_assets, "remember", wraps=self.ui.local_assets.remember) as remember,
+            mock.patch.object(self.ui, "_rebuild_module_registry", wraps=self.ui._rebuild_module_registry) as rebuild,
+        ):
+            with self.assertRaises(self.ui.ModuleResolutionError):
+                event.fn([str(external), "unknown.safetensors"], "krea")
+            remember.assert_not_called()
+            updated = event.fn([installed.name, str(installed), f'"{external}"', str(external)], "krea")
+            self.assertEqual(event.outputs, [self.ui.ui_vae])
+            self.assertEqual(set(self.opts.forge_additional_modules), {str(installed), str(external)})
+            self.assertEqual(self.opts.forge_additional_modules_krea, self.opts.forge_additional_modules)
+            self.assertEqual(updated["value"], self.ui.module_values_to_ui_selectors(self.opts.forge_additional_modules))
+            self.assertEqual(updated["choices"], self.ui.module_dropdown_choices())
+            event.fn(updated["value"], "krea")
+            remember.assert_called_once_with("forge_module", [str(external)])
+            rebuild.assert_called_once()
+            self.assertEqual(self.opts.save_calls, ["config.json"])
+
+    def test_remote_module_input_only_uses_registered_choices_without_probing_supplied_paths(self):
+        cmd = self.ui.shared.cmd_opts
+        cmd.webui_is_non_local = True
+        root = self.root.resolve()
+        vae, encoder, saved = root / "vae/a.pt", root / "encoder/b.bin", root / "saved.gguf"
+        for path in (vae, encoder, saved):
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+        cmd.vae_dirs, cmd.text_encoder_dirs = [vae.parent], [encoder.parent]
+        self.ui.local_assets.remember("forge_module", [str(saved)])
+        event = self.module_input()
+        event.fn([vae.name, encoder.name, saved.name], "xl")
+        self.assertEqual(set(self.opts.forge_additional_modules), {str(vae), str(encoder), str(saved)})
+        with (
+            mock.patch.object(os.path, "realpath", side_effect=AssertionError("unexpected path resolution")),
+            mock.patch.object(os.path, "isfile", side_effect=AssertionError("unexpected file lookup")),
+            mock.patch.object(Path, "is_file", side_effect=AssertionError("unexpected file lookup")),
+        ):
+            self.assertFalse(self.ui.modules_change(self.opts.forge_additional_modules, "xl"))
+            for value in (str(root / "other.gguf"), "../other.gguf"):
+                with self.assertRaises(self.ui.ModuleResolutionError):
+                    event.fn([vae.name, value], "xl")
+        self.assertFalse(self.ui.ui_vae.allow_custom_value)
+        self.assertNotIn("フルパス", self.ui.ui_vae.label)
+        self.assertEqual(self.ui.local_assets.library()["forge_module"], [str(saved)])
+
+    def test_module_import_requires_every_selected_file_to_survive_the_scan(self):
+        selected, new = self.root / "extra/old.ckpt", self.root / "new.gguf"
+        selected.parent.mkdir()
+        selected.touch()
+        new.touch()
+        self.ui.shared.cmd_opts.vae_dirs = [selected.parent]
+        event = self.module_input()
+        self.ui.shared.cmd_opts.vae_dirs = []
+        with self.assertRaises(self.ui.ModuleResolutionError):
+            event.fn([selected.name, str(new)], "xl")
+        self.assertFalse(self.ui.local_assets.library())
+        self.assertFalse(self.opts.forge_additional_modules)
+        self.assertEqual(self.ui.module_dropdown_choices(), [selected.name])
+
+    def test_module_input_checks_registered_targets_before_restricting_new_file_types(self):
+        registered = self.root.resolve() / "models/VAE/legacy.pt"
+        registered.parent.mkdir(parents=True)
+        registered.touch()
+        alias = self.root / "alias.pt"
+        try:
+            alias.symlink_to(registered)
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        with mock.patch.object(self.ui, "refresh_model_loading_parameters"):
+            updated = self.ui.modules_from_input([str(alias), registered.name], "xl")
+            unsupported = self.root / "unlisted.bin"
+            unsupported.touch()
+            misleading = self.root / "alias.gguf"
+            misleading.symlink_to(unsupported)
+            with self.assertRaises(ValueError):
+                self.ui.modules_from_input([str(misleading)], "xl")
+        self.assertEqual(updated["value"], [registered.name])
+        self.assertEqual(self.opts.forge_additional_modules, [str(registered)])
+        self.assertFalse(self.ui.local_assets.library())
+
+    def test_invalid_or_frozen_module_input_leaves_the_library_and_settings_unchanged(self):
+        new, unsupported = self.root / "new.gguf", self.root / "unlisted.pt"
+        new.touch()
+        unsupported.touch()
+        event = self.module_input()
+        directory = self.root / "directory.gguf"
+        directory.mkdir()
+        for invalid in (str(unsupported), "relative/new.gguf", str(self.root / "missing.gguf"), str(directory)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                event.fn([str(new), invalid], "xl")
+        cmd = self.ui.shared.cmd_opts
+        for option, value in (("freeze_settings", True), ("freeze_specific_settings", "other, forge_additional_modules_xl")):
+            with mock.patch.object(cmd, option, value), self.assertRaises(ValueError):
+                event.fn([str(new)], "xl")
+        self.assertFalse(self.ui.local_assets.library())
+        self.assertFalse(self.opts.forge_additional_modules)
+        self.assertFalse(self.opts.forge_additional_modules_xl)
+        self.assertFalse(self.opts.save_calls)
 
     def build_editor(self, metadata=None, tab="txt2img"):
         page = SimpleNamespace(
