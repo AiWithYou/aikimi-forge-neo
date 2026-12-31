@@ -83,3 +83,125 @@ test('metadata hierarchy preserves false-like values and prototype-named keys', 
     assert.equal(flattened['constructor/child'], 3);
     assert.equal(flattened['toString/child'], 4);
 });
+
+function gamepadViewer(t) {
+    t.mock.timers.enable({apis: ['Date', 'setInterval', 'setTimeout']});
+    const pads = [];
+    const events = {};
+    const intervals = new Map();
+    const moves = [];
+    const record = (e, step) => moves.push([Date.now(), e.gamepad?.index ?? 'wheel', step]);
+    const context = load('imageviewerGamepad.js', {
+        Date, setTimeout, opts: {},
+        window: {addEventListener: (name, fn) => { events[name] = fn; }},
+        navigator: {getGamepads: () => pads},
+        onOptionsAvailable: fn => { events.available = fn; },
+        onOptionsChanged: fn => { events.changed = fn; },
+        setInterval(fn, ms) {
+            const id = setInterval(fn, ms);
+            intervals.set(id, fn);
+            return id;
+        },
+        clearInterval(id) {
+            intervals.delete(id);
+            clearInterval(id);
+        },
+        modalPrevImage: e => record(e, -1),
+        modalNextImage: e => record(e, 1),
+    });
+    return {
+        pads, intervals, moves,
+        options(enabled) {
+            const first = !Object.keys(context.opts).length;
+            context.opts = {js_modal_lightbox_gamepad: enabled, js_modal_lightbox_gamepad_repeat: 250};
+            if (first) events.available?.();
+            events.changed?.();
+        },
+        connect(index, x) {
+            pads[index] = {index, axes: [x]};
+            events.gamepadconnected({gamepad: pads[index]});
+        },
+        disconnect(index) {
+            const gamepad = pads[index];
+            pads[index] = null;
+            events.gamepaddisconnected({gamepad});
+        },
+        wheel: deltaX => events.wheel({deltaX}),
+        tick: ms => t.mock.timers.tick(ms),
+    };
+}
+
+test('gamepad polling follows settings without duplicating or restarting a held input', t => {
+    const viewer = gamepadViewer(t);
+    viewer.connect(0, 1);
+    assert.equal(viewer.intervals.size, 0);
+    viewer.options(true);
+    viewer.tick(10);
+    viewer.options(true);
+    viewer.tick(10);
+    assert.deepEqual(viewer.moves, [[10, 0, 1]]);
+    const stale = [...viewer.intervals.values()];
+    viewer.options(false);
+    assert.equal(viewer.intervals.size, 0);
+    viewer.connect(1, -1);
+    assert.equal(viewer.intervals.size, 0);
+    viewer.disconnect(1);
+    viewer.options(true);
+    stale.forEach(fn => fn());
+    viewer.tick(10);
+    viewer.pads[0].axes[0] = 0;
+    stale.forEach(fn => fn());
+    viewer.pads[0].axes[0] = 1;
+    viewer.tick(10);
+    assert.deepEqual(viewer.moves, [[10, 0, 1], [30, 0, 1]]);
+});
+
+test('disconnect and index reuse cancel only the affected gamepad, including repeat waits', t => {
+    const viewer = gamepadViewer(t);
+    viewer.options(true);
+    viewer.connect(0, 1);
+    viewer.tick(10);
+    const stale = [...viewer.intervals.values()];
+    viewer.connect(0, -1);
+    viewer.connect(2, 1);
+    stale.forEach(fn => fn());
+    viewer.tick(10);
+    viewer.disconnect(0);
+    viewer.pads[2].axes[0] = 0;
+    viewer.tick(20);
+    viewer.pads[2].axes[0] = -1;
+    viewer.tick(10);
+    assert.deepEqual(viewer.moves, [[10, 0, 1], [20, 0, -1], [20, 2, 1], [50, 2, -1]]);
+    viewer.disconnect(2);
+    assert.equal(viewer.intervals.size, 0);
+    viewer.tick(300);
+});
+
+test('missing gamepads stop safely before the disconnect event', t => {
+    const viewer = gamepadViewer(t);
+    viewer.options(true);
+    viewer.connect(0, 1);
+    viewer.tick(10);
+    viewer.connect(1, 0);
+    viewer.pads.fill(null);
+    viewer.tick(20);
+    assert.equal(viewer.intervals.size, 0);
+});
+
+test('gamepad repeat, neutral release and horizontal wheel keep their timing', async t => {
+    const viewer = gamepadViewer(t);
+    viewer.options(true);
+    viewer.connect(0, 0.3);
+    viewer.wheel(-0.6);
+    for (let elapsed = 10; elapsed <= 280; elapsed += 10) {
+        viewer.tick(10);
+        await Promise.resolve();
+        if (elapsed === 240 || elapsed === 250) viewer.wheel(0.6);
+    }
+    viewer.pads[0].axes[0] = 0;
+    viewer.tick(20);
+    await Promise.resolve();
+    viewer.pads[0].axes[0] = -0.3;
+    viewer.tick(10);
+    assert.deepEqual(viewer.moves, [[0, 'wheel', -1], [10, 0, 1], [250, 'wheel', 1], [280, 0, 1], [310, 0, -1]]);
+});

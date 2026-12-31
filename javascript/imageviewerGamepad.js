@@ -1,34 +1,72 @@
-let gamepads = [];
+(function () {
+    const gamepads = new Map();
 
-window.addEventListener("gamepadconnected", (e) => {
-    const index = e.gamepad.index;
-    let isWaiting = false;
-    gamepads[index] = setInterval(async () => {
-        if (!opts.js_modal_lightbox_gamepad || isWaiting) return;
+    function stop(state) {
+        clearInterval(state.poll);
+        clearInterval(state.wait);
+        state.poll = state.wait = null;
+    }
+
+    function disconnect(index) {
+        const state = gamepads.get(index);
+        if (!state) return;
+        stop(state);
+        gamepads.delete(index);
+    }
+
+    function readAxis(index) {
         const gamepad = navigator.getGamepads()[index];
-        const xValue = gamepad.axes[0];
-        if (xValue <= -0.3) {
-            modalPrevImage(e);
-            isWaiting = true;
-        } else if (xValue >= 0.3) {
-            modalNextImage(e);
-            isWaiting = true;
+        if (!gamepad) {
+            disconnect(index);
+            return;
         }
-        if (isWaiting) {
-            await sleepUntil(() => {
-                const xValue = navigator.getGamepads()[index].axes[0];
-                if (xValue < 0.3 && xValue > -0.3) {
-                    return true;
-                }
-            }, opts.js_modal_lightbox_gamepad_repeat);
-            isWaiting = false;
-        }
-    }, 10);
-});
+        return gamepad.axes[0];
+    }
 
-window.addEventListener("gamepaddisconnected", (e) => {
-    clearInterval(gamepads[e.gamepad.index]);
-});
+    function sync(state, index) {
+        if (!opts.js_modal_lightbox_gamepad) return stop(state);
+        if (state.poll !== null) return;
+
+        const poll = setInterval(() => {
+            if (state.poll !== poll || state.wait !== null) return;
+            const x = readAxis(index);
+            if (x <= -0.3) {
+                modalPrevImage(state.event);
+            } else if (x >= 0.3) {
+                modalNextImage(state.event);
+            } else {
+                return;
+            }
+            // The gallery click can stop this poll before the repeat timer is armed.
+            if (state.poll !== poll) return;
+
+            const start = Date.now();
+            const repeat = opts.js_modal_lightbox_gamepad_repeat;
+            const wait = setInterval(() => {
+                if (state.wait !== wait) return;
+                if (Math.abs(readAxis(index)) < 0.3 || Date.now() - start > repeat) {
+                    clearInterval(wait);
+                    state.wait = null;
+                }
+            }, 20);
+            state.wait = wait;
+        }, 10);
+        state.poll = poll;
+    }
+
+    window.addEventListener("gamepadconnected", (event) => {
+        const index = event.gamepad.index;
+        disconnect(index);
+        const state = { event, poll: null, wait: null };
+        gamepads.set(index, state);
+        sync(state, index);
+    });
+    window.addEventListener("gamepaddisconnected", (event) => disconnect(event.gamepad.index));
+
+    const syncAll = () => gamepads.forEach(sync);
+    onOptionsAvailable(syncAll);
+    onOptionsChanged(syncAll);
+})();
 
 /*
 Primarily for vr controller type pointer devices.
@@ -49,15 +87,3 @@ window.addEventListener("wheel", (e) => {
         isScrolling = false;
     }, opts.js_modal_lightbox_gamepad_repeat);
 });
-
-function sleepUntil(f, timeout) {
-    return new Promise((resolve) => {
-        const timeStart = new Date();
-        const wait = setInterval(function () {
-            if (f() || new Date() - timeStart > timeout) {
-                clearInterval(wait);
-                resolve();
-            }
-        }, 20);
-    });
-}
