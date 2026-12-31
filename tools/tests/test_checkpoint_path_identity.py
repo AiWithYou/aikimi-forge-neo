@@ -327,6 +327,78 @@ class CheckpointPathIdentityTests(unittest.TestCase):
                 self.assertEqual(match(remaining.stem).filename, str(remaining))
                 self.assertEqual(match(remaining.name).filename, str(remaining))
 
+    def test_reserved_flattened_name_cannot_be_claimed_by_a_different_short_title(self):
+        nested = str(self.make_file(self.models / "sdxl", "base [5dc27af287].ckpt"))
+        flat = str(self.make_file(self.models, "sdxl_base.ckpt"))
+        digest = "5dc27af287" + "0" * 54
+        self.hashes.sha256_from_cache = lambda path, *_: digest if path == flat else None
+        for order in ([nested, flat], [flat, nested]):
+            with self.subTest(order=order):
+                infos = [self.checkpoint_info(path) for path in order]
+                index = self.namespace["_checkpoint_index"]
+                self.namespace["checkpoints_list"], self.namespace["checkpoint_aliases"] = index(infos)
+                match = self.namespace["get_closet_checkpoint_match"]
+                old = match(flat)
+                self.assertEqual(match(nested).name_for_extra, "base [5dc27af287]")
+                self.assertIsNone(match(old.short_title))
+                self.assertIs(match(old.title), old)
+                self.assertIs(match(digest[:10]), old)
+                old.calculate_shorthash()
+                self.assertIsNone(match("sdxl_base [5dc27af287]"))
+                self.assertIsNone(match(digest[:10]))
+                self.hashes.sha256 = lambda *_args, digest=digest: digest
+                old.calculate_shorthash()
+                self.assertIsNone(match(old.short_title))
+                self.hashes.sha256 = lambda *_args: "a" * 64
+
+    def test_stale_checksum_cannot_match_part_of_a_different_filename(self):
+        for n in (8, 10, 64):
+            with self.subTest(length=n):
+                token = "d" * n
+                fragment = str(self.make_file(self.models, f"other [{token}].ckpt"))
+                exact = str(self.make_file(self.models, f"{token}.ckpt"))
+                self.files = [fragment]
+                self.list_models()
+                match = self.namespace["get_closet_checkpoint_match"]
+                self.assertIsNone(match(token))
+                self.assertEqual(match("other").filename, fragment)
+                self.files.append(exact)
+                self.list_models()
+                self.assertEqual(match(token).filename, exact)
+
+    def test_scan_retries_an_invalidated_digest_and_bounds_continuous_changes(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        key = self.checkpoint_info.cache_key(path)
+        digest = "a" * 64
+        for case, expected, count in (("same", digest, 2), ("replace", digest, 3), ("weak", None, 3), ("churn", None, 3)):
+            with self.subTest(case=case):
+                self.hashes.sha256_from_cache = lambda _file, _key, _addnet, entry: entry if isinstance(entry, str) else None
+                live = self.checkpoint_info(path)
+                live.register()
+                calls = []
+
+                def prefetch(keys, case=case, calls=calls, live=live):
+                    self.assertFalse(self.namespace["_checkpoint_lock"].locked())
+                    calls.append(list(keys))
+                    self.assertLessEqual(len(calls), 4)
+                    previous = live.sha256
+                    self.hashes.sha256 = lambda *_: "b" * 64 if case == "churn" and previous == digest else digest
+                    live.calculate_shorthash()
+                    if case == "weak" or (case == "replace" and len(calls) == 2):
+                        return {}
+                    return {key: previous}
+
+                self.namespace["cache"].cache = lambda _: SimpleNamespace(get_many=prefetch)
+                self.list_models()
+                current = self.namespace["checkpoint_aliases"][path]
+                self.assertEqual(current.sha256, expected)
+                self.assertEqual(calls, [[key]] * count)
+                if expected is None:
+                    self.assertIsNone(current.shorthash)
+                    self.assertNotIn(digest, self.namespace["checkpoint_aliases"])
+                    self.assertNotIn("b" * 64, self.namespace["checkpoint_aliases"])
+
     def test_slow_scan_cannot_overwrite_newer_scan(self):
         old = str(self.make_file(self.models, "old.ckpt"))
         self.files = [str(self.make_file(self.models, "new.ckpt"))]

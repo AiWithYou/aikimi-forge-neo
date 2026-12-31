@@ -51,6 +51,9 @@ def _checkpoint_index(infos, *, changed=None, old_ids=()):
         if changed is not None and info is not changed:
             continue
         aliases[info._path_key] = info
+        if info.model_name not in info.ids:
+            # A flattened name resembling a checksum must not resolve to another model's short title.
+            aliases[info.model_name] = None
         for alias in info.ids:
             if aliases.setdefault(alias, info) is not info:
                 aliases[alias] = None
@@ -187,7 +190,7 @@ def list_models():
         _pending_registrations = pending = {}
     try:
         candidates = _scan_checkpoints()
-        checked = {}
+        retries = {}
         while True:
             # Readers can keep iterating the previous dictionaries during file I/O.
             indexes = _checkpoint_index(candidates.values())
@@ -195,17 +198,26 @@ def list_models():
                 if _pending_registrations is not pending:
                     return
                 changed = {}
+                invalidated = False
                 for path, info in pending.copy().items():
                     if info is not None:
                         continue
                     del pending[path]
-                    if path in candidates:
-                        digest = checkpoint_aliases[path].sha256
-                        if path not in checked or checked[path] != digest:
-                            checked[path] = digest
-                            changed[path] = candidates[path].filename
+                    candidate = candidates.get(path)
+                    if candidate is None:
+                        continue
+                    attempts = retries.get(path, 0)
+                    if attempts and candidate.sha256 == checkpoint_aliases[path].sha256:
+                        continue
+                    if attempts >= 2:
+                        # Continuous replacements cannot keep the scan alive or publish an unverified digest.
+                        candidate._set_hash(None)
+                        invalidated = True
+                        continue
+                    retries[path] = attempts + 1
+                    changed[path] = candidate.filename
                 if not changed:
-                    if pending:
+                    if pending or invalidated:
                         candidates.update(pending)
                         indexes = _checkpoint_index(candidates.values())
                     checkpoints_list, checkpoint_aliases = indexes
@@ -320,6 +332,9 @@ def get_closet_checkpoint_match(search_string):
     if os.path.isabs(search_string):
         return aliases.get(os.path.normcase(os.path.abspath(search_string)))
 
+    # Do not interpret an unknown or retired checksum as part of another filename.
+    if len(search_string) in (8, 10, 64) and all(c in "0123456789abcdefABCDEF" for c in search_string):
+        return None
     name = _strip_checkpoint_checksum(search_string)
     if not name:
         return None
@@ -330,7 +345,7 @@ def get_closet_checkpoint_match(search_string):
             info for info in listed.values()
             if info.name == name or info.name.endswith(os.sep + name) or info.name_for_extra == name
         ]
-        if not candidates or any(info.model_name == search_string for info in listed.values()):
+        if not candidates:
             return None
         suffix = search_string[len(name):]
         matches = [info for info in candidates if info.name + suffix in info.ids] or candidates
