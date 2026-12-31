@@ -77,7 +77,7 @@ _BLOCKS_EDITS = (
         b"this.submissions.delete(t.id),isModuleInput&&this.queue.delete(t.id)&&"
         b'this.dispatch({...e,type:"fn",fn_index:t.id}),h.forEach(',
     ),
-    # Only the two explicit restores can supersede a deferred module save.
+    # Only explicit restores and preset recovery supersede a deferred save.
     # Other dependencies may return gr.skip(). A shared gr.on queue can
     # contain a pending event from a different component.
     (
@@ -85,13 +85,32 @@ _BLOCKS_EDITS = (
         b"this.cancel(t.cancels);"
         b'const isModuleInput=this.forgeModules!=null&&t.targets.length===1&&'
         b'e.event_name==="input"&&e.target_id===this.forgeModules;'
-        b"if(this.queue.size&&this.forgeModules!=null&&t.outputs.includes(this.forgeModules)&&"
-        b"this.client.config.components.some(c=>c.id===e.target_id&&("
-        b'e.event_name==="click"&&c.props.elem_id==="forge_refresh_checkpoint"||'
-        b'e.event_name==="change"&&c.props.elem_id==="forge_ui_preset")))'
+        b"const restoresModules=this.forgeModules!=null&&t.outputs.includes(this.forgeModules)&&!isModuleInput&&"
+        b"this.client.config.components.some(c=>"
+        b'c.id===e.target_id&&e.event_name==="click"&&c.props.elem_id==="forge_refresh_checkpoint"||'
+        b'c.props.elem_id==="forge_ui_preset"&&('
+        b'c.id===e.target_id&&(e.event_name==="change"||e.event_name==="input")||'
+        b'e.type==="fn"&&t.outputs.includes(c.id)&&'
+        b"this.client.config.dependencies.some(d=>d.id===t.id&&d.trigger_only_on_failure)));"
+        b"if(restoresModules&&this.queue.size)"
         b'for(const dep of this.dependencies_by_event.get("input-"+this.forgeModules)||[])'
         b"if(dep.targets.length===1)this.queue.delete(dep.id);"
         b"const n=gi(",
+    ),
+    # An edit of the previous preset can otherwise be saved under the new
+    # preset. Only accepted restores hold the field, through success or error.
+    (
+        b"this.queue.add(t.id);continue}t.functions.backend",
+        b"this.queue.add(t.id);continue}"
+        b'const field=restoresModules&&document.getElementById("setting_sd_modules");'
+        b"const hold=field&&(!field.inert||field.forgeRestores);"
+        b"if(hold){field.forgeRestores=(field.forgeRestores||0)+1;field.inert=true}"
+        b"try{t.functions.backend",
+    ),
+    (
+        b"}}}}create(e){const i=new Map",
+        b"}}finally{if(hold&&--field.forgeRestores===0){field.inert=false;delete field.forgeRestores}}"
+        b"}}}create(e){const i=new Map",
     ),
 )
 

@@ -159,6 +159,91 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
                 self.assertEqual(page.evaluate("window.submissions"), saved)
                 self.assertEqual(page.exceptions, [])
 
+    def test_module_edits_resume_after_the_last_restore_even_on_failure(self):
+        loading, apply = threading.Event(), threading.Event()
+        refreshing, fail = threading.Event(), threading.Event()
+        recovering, resume = threading.Event(), threading.Event()
+        saved = []
+
+        def restore():
+            loading.set()
+            if not apply.wait(15):
+                raise TimeoutError("Preset was not released")
+            return ["C"]
+
+        def refresh():
+            refreshing.set()
+            if not fail.wait(15):
+                raise TimeoutError("Refresh was not released")
+            raise gr.Error("Refresh failed")
+
+        def recover():
+            recovering.set()
+            if not resume.wait(15):
+                raise TimeoutError("Recovery was not released")
+            return "two", ["C"], "failed"
+
+        def save(values):
+            saved.append(values)
+            return values, "saved"
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            modules = gr.Dropdown(
+                ["A", "C"], value=["A"], multiselect=True, interactive=True, elem_id="setting_sd_modules"
+            )
+            preset = gr.Dropdown(["one", "two"], value="one", interactive=True, elem_id="forge_ui_preset")
+            reload = gr.Button("Refresh", elem_id="forge_refresh_checkpoint")
+            status = gr.Textbox("ready", elem_id="save-status")
+            serial = dict(queue=True, show_progress="hidden", concurrency_limit=1, concurrency_id="forge-module-selection")
+            modules.input(save, modules, [modules, status], trigger_mode="always_last", **serial)
+            preset.input(restore, outputs=modules, trigger_mode="multiple", **serial)
+            reload.click(refresh, outputs=modules, **serial).failure(recover, outputs=[preset, modules, status], **serial)
+
+        page = self.open_demo(demo)
+        self.addCleanup(apply.set)
+        self.addCleanup(fail.set)
+        self.addCleanup(resume.set)
+        self.assertTrue(page.wait_for("#forge_refresh_checkpoint", "document.querySelector('#forge_ui_preset input')?.value === 'one'"))
+        page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+
+        def clear():
+            # A programmatic click bypasses inert. Use the real hit target.
+            x, y = page.evaluate("""(() => {
+                const button = document.querySelector('#setting_sd_modules .remove-all');
+                button.scrollIntoView({block: 'center'});
+                const r = button.getBoundingClientRect();
+                return [r.x + r.width/2, r.y + r.height/2];
+            })()""")
+            for kind in ("mousePressed", "mouseReleased"):
+                page.send("Input.dispatchMouseEvent", dict(type=kind, x=x, y=y, button="left", clickCount=1))
+
+        self.choose(page, "forge_ui_preset", 1)
+        self.assertTrue(loading.wait(5))
+        clear()
+        self.assertEqual(page.evaluate("document.querySelector('#setting_sd_modules .token > span')?.textContent"), "A")
+        page.evaluate("document.querySelector('#forge_refresh_checkpoint').click()")
+        apply.set()
+        self.assertTrue(refreshing.wait(5))
+        self.assertTrue(page.wait_for("#setting_sd_modules .token > span", "element.textContent === 'C'"))
+        clear()
+        fail.set()
+        self.assertTrue(recovering.wait(5))
+        self.assertFalse(page.evaluate("""(() => {
+            const input = document.querySelector('#setting_sd_modules input');
+            input.focus();
+            return document.activeElement === input;
+        })()"""))
+        resume.set()
+        self.assertTrue(page.wait_for("#save-status textarea", "element.value === 'failed'"))
+        self.assertEqual(saved, [])
+        # The failure notification can cover the clear button. Verify keyboard editing as well.
+        page.evaluate("document.querySelector('#setting_sd_modules input').focus()")
+        for kind in ("keyDown", "keyUp"):
+            page.send("Input.dispatchKeyEvent", dict(type=kind, key="Backspace", code="Backspace", windowsVirtualKeyCode=8))
+        self.assertTrue(page.wait_for("#save-status textarea", "element.value === 'saved'"))
+        self.assertEqual(saved, [[]])
+        self.assertEqual(page.exceptions, [])
+
     def test_failed_module_input_sends_the_deferred_edit_only_once(self):
         started, release = threading.Event(), threading.Event()
         received = []
