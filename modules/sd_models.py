@@ -2,6 +2,7 @@ import gc
 import math
 import os.path
 import re
+import threading
 
 import torch
 
@@ -29,24 +30,24 @@ model_path = os.path.abspath(os.path.join(paths.models_path, model_dir))
 
 checkpoints_list: dict[str, "CheckpointInfo"] = {}
 checkpoint_aliases: dict[str, "CheckpointInfo | None"] = {}
+_checkpoint_lock = threading.Lock()
+_pending_registrations: dict[str, "CheckpointInfo"] | None = None
 
 
-def replace_key(d, key, new_key, value):
-    keys = list(d.keys())
-
-    d[new_key] = value
-
-    if key not in keys:
-        return d
-
-    index = keys.index(key)
-    keys[index] = new_key
-
-    new_d = {k: d[k] for k in keys}
-
-    d.clear()
-    d.update(new_d)
-    return d
+def _checkpoint_index(infos, *, newly_hashed=None):
+    # A first hash only adds aliases. A replacement can also disambiguate an old alias.
+    listed = {}
+    aliases = checkpoint_aliases.copy() if newly_hashed is not None else {}
+    for info in infos:
+        key = info.title if info.title not in listed else info._abspath
+        listed[key] = info
+        if newly_hashed is not None and info is not newly_hashed:
+            continue
+        aliases[info._path_key] = info
+        for alias in info.ids:
+            if aliases.setdefault(alias, info) is not info:
+                aliases[alias] = None
+    return listed, aliases
 
 
 class CheckpointInfo:
@@ -101,51 +102,45 @@ class CheckpointInfo:
         self.model_name = os.path.splitext(name.replace("/", "_").replace("\\", "_"))[0]
         self.hash = model_hash(filename)
 
-        self.sha256 = hashes.sha256_from_cache(self.filename, cache_key, False, prefetched_sha256_entry)
-        self.shorthash = self.sha256[0:10] if self.sha256 else None
+        self._abspath = abspath
+        self._path_key = os.path.normcase(abspath)
+        self._set_hash(hashes.sha256_from_cache(self.filename, cache_key, False, prefetched_sha256_entry))
 
-        self.title = name if self.shorthash is None else f"{name} [{self.shorthash}]"
-        self.short_title = self.name_for_extra if self.shorthash is None else f"{self.name_for_extra} [{self.shorthash}]"
-
-        self.ids = [abspath, self.hash, self.model_name, self.title, name, self.name_for_extra, f"{name} [{self.hash}]"]
+    def _set_hash(self, sha256):
+        self.sha256 = sha256
+        self.shorthash = sha256[:10] if sha256 else None
+        suffix = f" [{self.shorthash}]" if self.shorthash else ""
+        self.title = self.name + suffix
+        self.short_title = self.name_for_extra + suffix
+        self.ids = [
+            self._abspath, self.hash, self.model_name, self.name, self.name_for_extra, f"{self.name} [{self.hash}]"
+        ]
         if self.shorthash:
-            self.ids += [self.shorthash, self.sha256, f"{self.name} [{self.shorthash}]", f"{self.name_for_extra} [{self.shorthash}]"]
+            self.ids.extend((self.shorthash, self.sha256, self.title, self.short_title))
 
     def register(self):
-        key = self.title
-        if key in checkpoints_list and checkpoints_list[key].filename != self.filename:
-            key = os.path.abspath(self.filename)
-        checkpoints_list[key] = self
-        for id in self.ids:
-            previous = checkpoint_aliases.get(id)
-            checkpoint_aliases[id] = self if id not in checkpoint_aliases or previous is self or previous is not None and previous.filename == self.filename else None
+        global checkpoints_list, checkpoint_aliases
+        with _checkpoint_lock:
+            if _pending_registrations is not None:
+                _pending_registrations[self._path_key] = self
+            by_path = {info._path_key: info for info in checkpoints_list.values()}
+            by_path[self._path_key] = self
+            checkpoints_list, checkpoint_aliases = _checkpoint_index(by_path.values())
 
     def calculate_shorthash(self):
-        self.sha256 = hashes.sha256(self.filename, self.cache_key(self.filename))
-        if self.sha256 is None:
-            return
-
-        shorthash = self.sha256[0:10]
-        if self.shorthash == self.sha256[0:10]:
+        global checkpoints_list, checkpoint_aliases
+        sha256 = hashes.sha256(self.filename, self.cache_key(self.filename))
+        with _checkpoint_lock:
+            if sha256 == self.sha256:
+                return self.shorthash
+            first_hash = self.sha256 is None
+            self._set_hash(sha256)
+            # A refresh may have removed or replaced this instance while hashing.
+            if checkpoint_aliases.get(self._path_key) is self:
+                checkpoints_list, checkpoint_aliases = _checkpoint_index(
+                    checkpoints_list.values(), newly_hashed=self if first_hash else None
+                )
             return self.shorthash
-
-        self.shorthash = shorthash
-
-        if self.shorthash not in self.ids:
-            self.ids += [self.shorthash, self.sha256, f"{self.name} [{self.shorthash}]", f"{self.name_for_extra} [{self.shorthash}]"]
-
-        old_key = next((key for key, info in checkpoints_list.items() if info is self), None)
-        self.title = f"{self.name} [{self.shorthash}]"
-        self.short_title = f"{self.name_for_extra} [{self.shorthash}]"
-
-        new_key = self.title
-        if new_key in checkpoints_list and checkpoints_list[new_key].filename != self.filename:
-            new_key = os.path.abspath(self.filename)
-        if old_key is not None:
-            replace_key(checkpoints_list, old_key, new_key, self)
-        self.register()
-
-        return self.shorthash
 
     def __str__(self):
         return str(dict(filename=self.filename, hash=self.hash))
@@ -163,8 +158,28 @@ def checkpoint_tiles(use_short=False):
 
 
 def list_models():
-    checkpoints_list.clear()
-    checkpoint_aliases.clear()
+    global checkpoints_list, checkpoint_aliases, _pending_registrations
+    # Each scan owns its additions until a newer scan supersedes it.
+    with _checkpoint_lock:
+        _pending_registrations = pending = {}
+    try:
+        candidates = _scan_checkpoints()
+        # UI and API readers can keep iterating the previous dictionaries.
+        indexes = _checkpoint_index(candidates.values())
+        with _checkpoint_lock:
+            if _pending_registrations is not pending:
+                return
+            if pending:
+                candidates.update(pending)
+                indexes = _checkpoint_index(candidates.values())
+            checkpoints_list, checkpoint_aliases = indexes
+    finally:
+        with _checkpoint_lock:
+            if _pending_registrations is pending:
+                _pending_registrations = None
+
+
+def _scan_checkpoints():
     model_list: set[str] = set()
 
     for _dir in checkpoint_roots():
@@ -175,27 +190,30 @@ def list_models():
     model_list.update(path for path in selection("forge").get("checkpoints", {}).values() if os.path.isfile(path))
 
     if not model_list:
-        return
+        return {}
 
-    keys = {filename: CheckpointInfo.cache_key(filename) for filename in sorted(model_list, key=shared.natural_sort_key)}
-    metadata_keys = [key for filename, key in keys.items() if os.path.splitext(filename)[1].lower() == ".safetensors"]
+    candidates = {}
+    filenames = {
+        CheckpointInfo.cache_key(filename): filename for filename in sorted(model_list, key=shared.natural_sort_key)
+    }
+    metadata_keys = [key for key, path in filenames.items() if os.path.splitext(path)[1].lower() == ".safetensors"]
     try:
         metadata = cache.cache("safetensors-metadata").get_many(metadata_keys) if metadata_keys else {}
     except Exception:
         # Preserve per-file error handling if a metadata record cannot be decoded.
         metadata = None
-    sha256_entries = cache.cache("hashes").get_many(keys.values())
+    sha256_entries = cache.cache("hashes").get_many(filenames)
 
     pending_metadata_writes = {}
     try:
-        for filename, key in keys.items():
+        for key, filename in filenames.items():
             checkpoint_info = CheckpointInfo(
                 filename,
                 prefetched_metadata=metadata.get(key) if metadata is not None else ...,
                 prefetched_sha256_entry=sha256_entries.get(key),
                 pending_metadata_writes=pending_metadata_writes,
             )
-            checkpoint_info.register()
+            candidates[checkpoint_info._path_key] = checkpoint_info
     finally:
         if pending_metadata_writes:
             try:
@@ -209,6 +227,7 @@ def list_models():
                         errors.display(e, f"saving metadata for {key}")
             except Exception as e:
                 errors.display(e, "saving checkpoint metadata")
+    return candidates
 
 
 def checkpoint_roots():
@@ -244,17 +263,21 @@ def get_closet_checkpoint_match(search_string):
     if not search_string:
         return None
 
-    if search_string in checkpoint_aliases:
-        return checkpoint_aliases[search_string]
+    with _checkpoint_lock:
+        aliases, listed = checkpoint_aliases, checkpoints_list
+    if search_string in aliases:
+        return aliases[search_string]
     if os.path.isabs(search_string):
-        return None
+        return aliases.get(os.path.normcase(os.path.abspath(search_string)))
 
-    found = sorted([info for info in checkpoints_list.values() if search_string in info.title], key=lambda x: len(x.title))
+    found = sorted([info for info in listed.values() if search_string in info.title], key=lambda x: len(x.title))
     if found:
         return found[0]
 
     search_string_without_checksum = re.sub(re_strip_checksum, "", search_string)
-    found = sorted([info for info in checkpoints_list.values() if search_string_without_checksum in info.title], key=lambda x: len(x.title))
+    found = sorted(
+        [info for info in listed.values() if search_string_without_checksum in info.title], key=lambda x: len(x.title)
+    )
     if found:
         return found[0]
 
@@ -281,7 +304,10 @@ def select_checkpoint():
     """Raises `FileNotFoundError` if no checkpoints are found."""
     model_checkpoint = shared.opts.sd_model_checkpoint
 
-    checkpoint_info = checkpoint_aliases.get(model_checkpoint, None)
+    aliases = checkpoint_aliases
+    checkpoint_info = aliases.get(model_checkpoint)
+    if checkpoint_info is None and model_checkpoint and os.path.isabs(model_checkpoint):
+        checkpoint_info = aliases.get(os.path.normcase(os.path.abspath(model_checkpoint)))
     if checkpoint_info is not None:
         if not os.path.isfile(checkpoint_info.filename):
             raise FileNotFoundError(f"The selected checkpoint is not available: {checkpoint_info.filename}")
@@ -290,11 +316,7 @@ def select_checkpoint():
     if model_checkpoint:
         raise FileNotFoundError(f"The selected checkpoint is not available: {model_checkpoint}")
 
-    if len(checkpoints_list) == 0:
-        return None
-
-    checkpoint_info = next(iter(checkpoints_list.values()))
-    return checkpoint_info
+    return next(iter(checkpoints_list.values()), None)
 
 
 def read_metadata_from_safetensors(filename):

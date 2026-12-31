@@ -6,6 +6,7 @@ import ast
 import os
 import re
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -41,7 +42,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         tree = ast.parse((ROOT / "modules/sd_models.py").read_text(encoding="utf-8"))
         names = {
             "CheckpointInfo",
-            "replace_key",
+            "_checkpoint_index",
             "get_closet_checkpoint_match",
             "model_hash",
             "select_checkpoint",
@@ -55,6 +56,8 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             "cmd_opts": SimpleNamespace(ckpt_dirs=[]),
             "model_path": str(self.root),
             "hashes": SimpleNamespace(sha256_from_cache=lambda *_args: None),
+            "_checkpoint_lock": threading.Lock(),
+            "_pending_registrations": None,
             "checkpoints_list": {},
             "checkpoint_aliases": {},
             "shared": self.shared,

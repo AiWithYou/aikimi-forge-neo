@@ -1,14 +1,19 @@
-"""Checkpoint names must follow directory boundaries and platform path rules."""
+"""Checkpoint registration, path identity and hash updates during refreshes."""
 
 from __future__ import annotations
 
 import ast
 import os
-import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from modules_forge import local_assets
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -17,34 +22,199 @@ class CheckpointPathIdentityTests(unittest.TestCase):
     def setUp(self):
         source = ROOT / "modules/sd_models.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
-        nodes = [node for node in tree.body if getattr(node, "name", None) in {"CheckpointInfo", "replace_key", "select_checkpoint"}]
+        names = {
+            "CheckpointInfo",
+            "_checkpoint_index",
+            "_scan_checkpoints",
+            "get_closet_checkpoint_match",
+            "list_models",
+            "select_checkpoint",
+        }
+        nodes = [node for node in tree.body if getattr(node, "name", None) in names]
         self.temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.models = self.root / "models"
         self.models.mkdir()
         self.cmd_opts = SimpleNamespace(ckpt_dirs=[])
+        self.files = []
+        self.hashes = SimpleNamespace(sha256_from_cache=lambda *_args: None, sha256=lambda *_args: "a" * 64)
+        self.loader = SimpleNamespace(load_models=lambda **_kwargs: self.files)
+        self.enterContext(patch.object(local_assets, "library", return_value={}))
+        self.enterContext(patch.object(local_assets, "selection", return_value={}))
         self.namespace = {
             "os": os,
-            "sys": sys,
             "cmd_opts": self.cmd_opts,
             "model_path": str(self.models),
             "model_hash": lambda _filename: "fixture-hash",
-            "hashes": SimpleNamespace(sha256_from_cache=lambda *_args: None),
+            "hashes": self.hashes,
+            "checkpoint_roots": lambda: [self.models],
+            "modelloader": self.loader,
+            "cache": SimpleNamespace(cache=lambda _: SimpleNamespace(get_many=lambda _: {})),
+            "_checkpoint_lock": threading.Lock(),
+            "_pending_registrations": None,
             "checkpoints_list": {},
             "checkpoint_aliases": {},
-            "shared": SimpleNamespace(opts=SimpleNamespace(sd_model_checkpoint="")),
+            "shared": SimpleNamespace(opts=SimpleNamespace(sd_model_checkpoint=""), natural_sort_key=str.lower),
         }
-        exec(  # noqa: S102 - execute only the extracted repository checkpoint class and helper
+        exec(  # noqa: S102 - exercise real checkpoint definitions without importing the GPU application
             compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), self.namespace
         )
         self.checkpoint_info = self.namespace["CheckpointInfo"]
+        self.list_models = self.namespace["list_models"]
 
     def make_file(self, directory, name="model.ckpt"):
         path = Path(directory) / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
         return path
+
+    @contextmanager
+    def paused_call(self, action, owner, method, result):
+        started, resume = threading.Event(), threading.Event()
+
+        def pause(*_args, **_kwargs):
+            started.set()
+            self.assertTrue(resume.wait(5))
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with patch.object(owner, method, pause):
+                future = pool.submit(action)
+                self.assertTrue(started.wait(5))
+            try:
+                yield future
+            finally:
+                resume.set()
+            future.result(timeout=5)
+
+    def test_parallel_hashes_preserve_order_and_active_readers(self):
+        self.files = [str(self.make_file(self.models, f"{i}.ckpt")) for i in range(8)]
+        self.list_models()
+        infos = list(self.namespace["checkpoints_list"].values())
+        keys = self.namespace["checkpoints_list"].keys()
+        before = list(keys)
+        barrier = threading.Barrier(len(infos), timeout=5)
+
+        def digest(filename, _key):
+            barrier.wait()
+            return Path(filename).stem * 64
+
+        self.hashes.sha256 = digest
+        with ThreadPoolExecutor(max_workers=len(infos)) as pool:
+            self.assertEqual(
+                list(pool.map(lambda info: info.calculate_shorthash(), infos)), [str(i) * 10 for i in range(8)]
+            )
+        self.assertEqual(list(keys), before)
+        self.assertEqual(list(self.namespace["checkpoints_list"].items()), [(info.title, info) for info in infos])
+        for info in infos:
+            self.assertIs(self.namespace["checkpoint_aliases"][info.sha256], info)
+
+    def test_late_hash_does_not_restore_deleted_or_replaced_entry(self):
+        filename = str(self.make_file(self.models))
+        for files in ([], [filename]):
+            with self.subTest(files=files):
+                old = self.checkpoint_info(filename)
+                old.register()
+                with self.paused_call(old.calculate_shorthash, self.hashes, "sha256", "b" * 64) as future:
+                    self.files = files
+                    self.list_models()
+                    current = self.namespace["checkpoint_aliases"].get(filename)
+                self.assertEqual(future.result(), "b" * 10)
+                self.assertEqual(old.sha256, "b" * 64)
+                self.assertIsNot(current, old)
+                self.assertEqual(list(self.namespace["checkpoints_list"].values()), [current] if files else [])
+                self.assertIs(self.namespace["checkpoint_aliases"].get(filename), current)
+                self.assertNotIn(old.sha256, self.namespace["checkpoint_aliases"])
+
+    def test_same_path_registration_replaces_the_entry_and_detached_hash_stays_private(self):
+        filename = str(self.make_file(self.models))
+        first = self.checkpoint_info(filename)
+        first.register()
+        first.calculate_shorthash()
+        current = self.checkpoint_info(os.path.relpath(filename))
+        current.register()
+        self.assertEqual(list(self.namespace["checkpoints_list"].values()), [current])
+        self.assertNotIn(first.sha256, self.namespace["checkpoint_aliases"])
+        detached = self.checkpoint_info(filename)
+        self.assertEqual(detached.calculate_shorthash(), "a" * 10)
+        self.assertEqual(detached.sha256, "a" * 64)
+        self.assertIs(self.namespace["checkpoint_aliases"][filename], current)
+        self.assertNotIn(detached.sha256, self.namespace["checkpoint_aliases"])
+
+    def test_rehash_retires_only_obsolete_aliases_even_with_equal_short_hashes(self):
+        other = self.root / "other"
+        self.cmd_opts.ckpt_dirs = [str(other)]
+        self.hashes.sha256_from_cache = lambda *_args: "a" * 64
+        first, second = (self.checkpoint_info(str(self.make_file(folder))) for folder in (self.models, other))
+        first.register()
+        second.register()
+        self.assertIsNone(self.namespace["checkpoint_aliases"][first.title])
+        self.hashes.sha256 = lambda *_args: "a" * 10 + "b" * 54
+        self.assertEqual(first.calculate_shorthash(), "a" * 10)
+        self.assertIs(self.namespace["checkpoint_aliases"][first.sha256], first)
+        self.assertIs(self.namespace["checkpoint_aliases"][second.sha256], second)
+        self.assertNotIn(second.sha256, first.ids)
+        self.assertIsNone(self.namespace["get_closet_checkpoint_match"](first.shorthash))
+        old_ids = first.sha256, first.shorthash, first.title, first.short_title
+        self.hashes.sha256 = lambda *_args: "c" * 64
+        first.calculate_shorthash()
+        second.calculate_shorthash()
+        self.assertEqual(list(self.namespace["checkpoints_list"].values()), [first, second])
+        for alias in old_ids:
+            self.assertNotIn(alias, self.namespace["checkpoint_aliases"])
+        for alias in (first.title, first.name, first.sha256, first.shorthash):
+            self.assertIsNone(self.namespace["checkpoint_aliases"][alias])
+        for info in (first, second):
+            self.assertIs(self.namespace["checkpoint_aliases"][info.filename], info)
+
+    def test_slow_scan_cannot_overwrite_newer_scan(self):
+        old = str(self.make_file(self.models, "old.ckpt"))
+        self.files = [str(self.make_file(self.models, "new.ckpt"))]
+        with self.paused_call(self.list_models, self.loader, "load_models", [old]):
+            self.list_models()
+        self.assertEqual([info.filename for info in self.namespace["checkpoints_list"].values()], self.files)
+
+    def test_scan_reads_a_normalized_path_once_and_resolves_absolute_spellings(self):
+        filename = str(self.make_file(self.models))
+        alternate = os.path.join(str(self.models), ".", "model.ckpt")
+        if os.name == "nt":
+            alternate = alternate.upper()
+        self.files = [filename, alternate]
+        read = self.namespace["model_hash"] = Mock(return_value="legacy")
+        self.list_models()
+        read.assert_called_once()
+        (info,) = self.namespace["checkpoints_list"].values()
+        for path in self.files:
+            self.assertIs(self.namespace["get_closet_checkpoint_match"](path), info)
+            self.namespace["shared"].opts.sd_model_checkpoint = path
+            self.assertIs(self.namespace["select_checkpoint"](), info)
+
+    def test_failed_scan_leaves_previous_list_intact(self):
+        previous = self.checkpoint_info(str(self.make_file(self.models)))
+        previous.register()
+        self.files = [str(self.make_file(self.models, name)) for name in ("a.ckpt", "b.ckpt")]
+        self.namespace["model_hash"] = Mock(side_effect=["legacy", RuntimeError("interrupted")])
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.list_models()
+        self.assertEqual(list(self.namespace["checkpoints_list"].values()), [previous])
+        self.assertIs(self.namespace["checkpoint_aliases"][previous.filename], previous)
+
+    def test_scan_keeps_previous_list_visible_and_merges_manual_registration(self):
+        old = self.checkpoint_info(str(self.make_file(self.models, "old.ckpt")))
+        old.register()
+        hand = self.checkpoint_info(str(self.make_file(self.models, "manual.ckpt")))
+        extra = self.checkpoint_info(str(self.make_file(self.models, "outside.ckpt")))
+        scanned = str(self.make_file(self.models, "scanned.ckpt"))
+        with self.paused_call(self.list_models, self.loader, "load_models", [scanned, hand.filename]):
+            self.assertEqual(list(self.namespace["checkpoints_list"].values()), [old])
+            hand.register()
+            extra.register()
+        self.assertIs(self.namespace["checkpoint_aliases"][hand.filename], hand)
+        self.assertEqual(
+            [info.filename for info in self.namespace["checkpoints_list"].values()],
+            [hand.filename, scanned, extra.filename],
+        )
 
     def test_sibling_with_common_prefix_keeps_external_path(self):
         filename = self.make_file(self.root / "models-extra")
