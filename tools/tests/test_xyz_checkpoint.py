@@ -247,6 +247,40 @@ class XYZCheckpointTests(unittest.TestCase):
                 self.assertIs(sd_models.select_checkpoint(), self.b)
                 self.assertIsNone(sd_models.checkpoint_aliases.get(str(target)))
 
+    def test_csv_keeps_a_registered_unhashed_link_when_restore_is_off(self):
+        self.p.override_settings_restore_afterwards = False
+        root = self.root / "links"
+        root.mkdir()
+        link = root / "base.ckpt"
+        self.enterContext(patch.object(sd_models.cmd_opts, "ckpt_dirs", [*sd_models.cmd_opts.ckpt_dirs, str(root)]))
+        for target_name in ("payload", "elsewhere.ckpt"):
+            with self.subTest(target=target_name):
+                target = self.root / target_name
+                target.touch()
+                link.unlink(missing_ok=True)
+                try:
+                    link.symlink_to(target)
+                except OSError as exc:
+                    self.skipTest(f"Symlinks unavailable: {exc}")
+                with (
+                    patch.object(sd_models.hashes, "sha256_from_cache", return_value=None),
+                    patch.object(sd_models, "model_hash", return_value="1234abcd"),
+                ):
+                    model = sd_models.CheckpointInfo(str(link))
+                model.register()
+                self.assertIsNone(sd_models.checkpoint_aliases.get(model.title))
+                shared.opts.data["sd_model_checkpoint"] = model.hash
+                self.selected.clear()
+                self.grid("X", csv_value=xyz_grid.list_to_csv_string([model.filename]))
+                self.assertEqual(self.selected, [model])
+                self.assertEqual(shared.opts.sd_model_checkpoint, model.hash)
+                with patch.object(shared.opts.data_labels["sd_model_checkpoint"], "onchange") as changed:
+                    self.grid("X", csv_value=xyz_grid.list_to_csv_string([self.a.filename, model.filename]))
+                self.assertEqual(changed.call_count, 2)
+                self.assertEqual(self.selected, [model, self.a, model])
+                self.assertIs(sd_models.select_checkpoint(), model)
+                self.assertIsNone(sd_models.checkpoint_aliases.get(str(target)))
+
     def test_persistent_override_keeps_the_regular_setting_path(self):
         self.p.override_settings.update(sd_model_checkpoint=self.b.title)
         self.p.override_settings_restore_afterwards = False

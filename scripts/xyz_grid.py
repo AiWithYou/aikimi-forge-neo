@@ -105,15 +105,8 @@ def apply_checkpoint(p: StableDiffusionProcessing, x: str, _):
     if info is None:
         raise RuntimeError(f'Unknown Checkpoint: "{x}"')
 
-    aliases = sd_models.checkpoint_aliases
-    if aliases.get(info.name) is info and not os.path.isabs(info.name):
-        value = info.name
-    elif not p.override_settings_restore_afterwards and aliases.get(info.title) is info:
-        # The normal checkpoint setter treats absolute filenames as new imports.
-        value = info.title
-    else:
-        value = info.filename
-    p.override_settings["sd_model_checkpoint"] = value
+    name = info.name if sd_models.checkpoint_aliases.get(info.name) is info else info.filename
+    p.override_settings["sd_model_checkpoint"] = name
 
 
 def apply_vae_fast(p: StableDiffusionProcessing, x: str, _):
