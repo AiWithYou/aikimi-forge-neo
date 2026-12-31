@@ -1,7 +1,9 @@
 @echo off
+cd /d "%~dp0" || exit /b 1
 
-if exist webui.settings.bat (
-    call webui.settings.bat
+if exist .\webui.settings.bat (
+    call .\webui.settings.bat
+    cd /d "%~dp0" || exit /b 1
 )
 
 if not defined PYTHON (set PYTHON=python)
@@ -30,7 +32,8 @@ if errorlevel 1 echo Warning: Failed to upgrade PIP version
 
 :activate_venv
 set PYTHON="%VENV_DIR%\Scripts\Python.exe"
-call "%VENV_DIR%\Scripts\activate.bat"
+rem Expand the path only on CALL's second pass to preserve literal percent signs.
+call "%%VENV_DIR%%\Scripts\activate.bat"
 echo venv %PYTHON%
 
 :launch

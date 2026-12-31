@@ -1,9 +1,12 @@
 @echo off
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
 
 :: Keep personal settings in the ignored webui-user.local.bat. Never put
 :: passwords, API keys, or tunnel tokens in this tracked compatibility wrapper.
-if exist "%~dp0webui-user.local.bat" call "%~dp0webui-user.local.bat"
+if exist .\webui-user.local.bat (
+  call .\webui-user.local.bat
+  cd /d "%~dp0" || exit /b 1
+)
 
 if not defined VENV_DIR set "VENV_DIR=%~dp0venv"
 set "_AIKIMI_DEFAULT_ARGS=0"
@@ -13,4 +16,5 @@ if not defined COMMANDLINE_ARGS (
 )
 if "%_AIKIMI_DEFAULT_ARGS%"=="1" if exist "%~dp0forge_neo_model_paths.yaml" set "COMMANDLINE_ARGS=%COMMANDLINE_ARGS% --forge-ref-comfy-yaml forge_neo_model_paths.yaml"
 
-call webui.bat %*
+rem Chain directly so CALL cannot expand percent signs in the arguments again.
+.\webui.bat %*

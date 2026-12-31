@@ -14,47 +14,127 @@ from modules import launch_utils
 
 @unittest.skipUnless(os.name == "nt", "Windows batch launcher")
 class WindowsLauncherTests(unittest.TestCase):
+    def prepare_launcher(self, name="Forge", python_exit=0):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = workspace / name
+        root.mkdir()
+        for launcher in ("webui.bat", "webui-user.bat"):
+            shutil.copyfile(Path(launch_utils.script_path) / launcher, root / launcher)
+        # A bare uv probe must hit the recorder even when cmd skips the current directory.
+        tools = workspace / "bin"
+        tools.mkdir()
+        (tools / "uv.cmd").write_text('@echo uv>>"%ROOT%\\commands.txt"\n@exit /b 1\n', encoding="ascii")
+        (root / "python.cmd").write_text(f"@echo %MODE% %*>>commands.txt\n@exit /b {python_exit}\n", encoding="ascii")
+        env = {
+            "SYSTEMROOT": os.environ["SYSTEMROOT"],
+            "COMSPEC": os.environ["COMSPEC"],
+            "PATH": str(tools),
+            "PATHEXT": ".EXE;.BAT;.CMD",
+            "NoDefaultCurrentDirectoryInExePath": "1",
+            "PYTHON": r"call .\python.cmd",
+            "MODE": "system",
+            "ROOT": str(root),
+        }
+        return root, env
+
+    def run_batch(self, cwd, env, command, expected_exit):
+        result = subprocess.run(  # noqa: S603 - Run only the isolated Windows launcher fixture.
+            [env["COMSPEC"], "/d", "/c", command],
+            cwd=cwd,
+            env=env,
+            input=b"\n",
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+
     def run_launcher(self, *, existing=True, skip="", directory="test venv", python_exit=0):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            shutil.copyfile(Path(launch_utils.script_path) / "webui.bat", root / "webui.bat")
-            # Record probes and reject any attempt to use the system-wide uv.
-            (root / "uv.cmd").write_text("@echo uv>>commands.txt\n@exit /b 1\n", encoding="ascii")
-            (root / "python.cmd").write_text(f"@echo %MODE% %*>>commands.txt\n@exit /b {python_exit}\n", encoding="ascii")
-            env = dict(os.environ, PYTHON="call python.cmd", MODE="system", SKIP_VENV=skip, VENV_DIR=directory)
-            if existing:
-                scripts = root / (directory or "venv") / "Scripts"
+        root, env = self.prepare_launcher(python_exit=python_exit)
+        env.update(SKIP_VENV=skip, VENV_DIR=directory)
+        activate = '@set "PYTHON=call .\\python.cmd"\n@set MODE=venv\n'
+        if existing:
+            scripts = root / (directory or "venv") / "Scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "Python.exe").touch()
+            (scripts / "activate.bat").write_text(activate, encoding="ascii")
+        elif not python_exit:
+            # Simulate creation without installing Python or pip. The pip upgrade is optional.
+            (root / "activate.bat").write_text(activate, encoding="ascii")
+            (root / "create.cmd").write_text(
+                '@echo %MODE% %*>>commands.txt\n@mkdir "%~3\\Scripts"\n@copy .\\activate.bat "%~3\\Scripts" >nul\n',
+                encoding="ascii",
+            )
+            env["PYTHON"] = r"call .\create.cmd"
+        self.run_batch(root, env, r".\webui.bat --exit", python_exit)
+        self.assertFalse((root / "tmp/stdout.txt").exists())
+        self.assertFalse((root / "tmp/stderr.txt").exists())
+        return (root / "commands.txt").read_text("ascii").splitlines()
+
+    def test_local_settings_do_not_depend_on_command_search(self):
+        for entry, mode in (("webui.bat", "system"), ("webui-user.bat", "local")):
+            for value in (None, "0", "1"):
+                with self.subTest(entry=entry, search_setting=value):
+                    root, env = self.prepare_launcher()
+                    if value is None:
+                        del env["NoDefaultCurrentDirectoryInExePath"]
+                    else:
+                        env["NoDefaultCurrentDirectoryInExePath"] = value
+                    env["VENV_DIR"] = "-"
+                    (root / "webui-user.local.bat").write_text("@set MODE=local\n", encoding="ascii")
+                    (root / "webui.settings.bat").write_text(
+                        "@set MODE=%MODE%-settings-%NoDefaultCurrentDirectoryInExePath%\n", encoding="ascii"
+                    )
+                    self.run_batch(root, env, rf".\{entry} --exit", 0)
+                    self.assertEqual(
+                        (root / "commands.txt").read_text("ascii").splitlines(),
+                        [f"{mode}-settings-{value or ''} launch.py --exit"],
+                    )
+
+    def test_launch_from_parent_restores_script_directory_after_settings(self):
+        for entry, mode in (("webui.bat", "system"), ("webui-user.bat", "local")):
+            with self.subTest(entry=entry):
+                root, env = self.prepare_launcher("Forge %LABEL%", python_exit=9)
+                env.update(LABEL="expanded", VENV_DIR="-")
+                (root / "webui-user.local.bat").write_text("@set MODE=local\n@cd ..\n", encoding="ascii")
+                (root / "webui.settings.bat").write_text(
+                    '@set MODE=%MODE%-settings\n@set "VENV_DIR=%~dp0venv"\n@cd ..\n', encoding="ascii"
+                )
+                scripts = root / "venv/Scripts"
                 scripts.mkdir(parents=True)
                 (scripts / "Python.exe").touch()
-                (scripts / "activate.bat").write_text('@set "PYTHON=call python.cmd"\n@set MODE=venv\n', encoding="ascii")
-            elif not python_exit:
-                env.update(PYTHON=f'"{sys.executable}"', PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
-                (root / "launch.py").write_text(
-                    'import sys, pathlib\n'
-                    'assert pathlib.Path("test venv").samefile(sys.prefix), sys.prefix\n'
-                    'pathlib.Path("commands.txt").write_text("venv " + " ".join(sys.argv))\n',
+                (scripts / "activate.bat").write_text(
+                    '@set "PYTHON=call .\\python.cmd"\n@set MODE=%MODE%-venv\n', encoding="ascii"
+                )
+                (root.parent / "parent.cmd").write_text(
+                    f'@call "%%ROOT%%\\{entry}" --data-dir "test data"\n'
+                    '@set "STATUS=%ERRORLEVEL%"\n@echo returned>>commands.txt\n@exit /b %STATUS%\n',
                     encoding="ascii",
                 )
-            result = subprocess.run(  # noqa: S603 - Run the checked-in batch file in an isolated directory.
-                [os.environ["COMSPEC"], "/d", "/c", "webui.bat --exit"],
-                cwd=root,
-                env=env,
-                input=b"\n",
-                capture_output=True,
-                timeout=5 if python_exit else 90,
-                check=False,
-            )
-            self.assertEqual(result.returncode, python_exit, result.stdout + result.stderr)
-            self.assertFalse((root / "tmp/stdout.txt").exists())
-            self.assertFalse((root / "tmp/stderr.txt").exists())
-            return (root / "commands.txt").read_text("ascii").splitlines()
+                self.run_batch(root.parent, env, r".\parent.cmd", 9)
+                self.assertEqual(
+                    (root / "commands.txt").read_text("ascii").splitlines(),
+                    [f'{mode}-settings-venv launch.py --data-dir "test data"', "returned"],
+                )
+                self.assertFalse((root.parent / "tmp").exists())
+
+    def test_wrapper_forwards_literal_percent_arguments_once(self):
+        root, env = self.prepare_launcher()
+        del env["NoDefaultCurrentDirectoryInExePath"]
+        # A second CALL in the recorder itself would expand the literal argument again.
+        env.update(PYTHON=r".\python.cmd", VENV_DIR="-", LABEL="expanded")
+        (root / "parent.cmd").write_text('@.\\webui-user.bat --label "test %%LABEL%%"\n', encoding="ascii")
+        self.run_batch(root, env, r".\parent.cmd", 0)
+        self.assertEqual(
+            (root / "commands.txt").read_text("ascii").splitlines(), ['system launch.py --label "test %LABEL%"']
+        )
 
     def test_existing_venv_needs_no_system_python_or_uv_probe(self):
         self.assertEqual(self.run_launcher(), ["venv launch.py --exit"])
         self.assertEqual(self.run_launcher(directory=""), ["venv launch.py --exit"])
 
     def test_first_launch_creates_a_venv_in_the_selected_directory(self):
-        self.assertEqual(self.run_launcher(existing=False), ["venv launch.py --exit"])
+        self.assertEqual(self.run_launcher(existing=False), ['system -m venv "test venv"', "venv launch.py --exit"])
 
     def test_silent_venv_failure_stops_before_launch(self):
         self.assertEqual(self.run_launcher(existing=False, python_exit=7), ['system -m venv "test venv"'])
