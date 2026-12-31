@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import unittest
 from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -91,12 +92,19 @@ class ExtraNetworksPageTests(unittest.TestCase):
         checkpoints = {}
         for model in models:
             model.touch()
-            checkpoints[f"{model.name} [abc]"] = SimpleNamespace(
-                name_for_extra=model.stem, filename=str(model), sha256="abc123", shorthash="abc", metadata={}
+            title = f"{model.name} [abc]"
+            checkpoints[title] = SimpleNamespace(
+                title=title,
+                name_for_extra=model.stem,
+                filename=str(model),
+                sha256="abc123",
+                shorthash="abc",
+                metadata={},
             )
         module = load_definitions(
             ROOT / "modules/ui_extra_networks_checkpoints.py",
             {"ExtraNetworksPageCheckpoints"},
+            ContextVar=ContextVar,
             sd_models=SimpleNamespace(
                 checkpoints_list=checkpoints, checkpoint_aliases=checkpoints, model_path=str(self.root)
             ),
@@ -106,8 +114,37 @@ class ExtraNetworksPageTests(unittest.TestCase):
             html=html,
         )
         page = module.ExtraNetworksPageCheckpoints()
+        self.sd_models = module.sd_models
         self.module.extra_pages.append(page)
         return page
+
+    def test_checkpoint_listing_keeps_the_pending_card_across_a_rehash(self):
+        first, second = self.root / "one.ckpt", self.root / "two.ckpt"
+        page = self.checkpoint_page(first, second)
+        create = page.create_item
+        calls = []
+
+        def extension(name, index=None, enable_filter=True, possible_directories=None):
+            calls.append(name)
+            return create(name, index, enable_filter, possible_directories)
+
+        page.create_item = extension
+        cards = page.list_items()
+        self.assertEqual(next(cards)["filename"], str(first))
+        old_title = "two.ckpt [abc]"
+        info = self.sd_models.checkpoints_list[old_title]
+        info.title, info.shorthash, info.sha256 = "two.ckpt [def]", "def", "def456"
+        current = {entry.title: entry for entry in self.sd_models.checkpoints_list.values()}
+        self.sd_models.checkpoints_list = self.sd_models.checkpoint_aliases = current
+        with patch.object(self.sd_models, "checkpoint_aliases", wraps=current) as aliases:
+            remaining = list(cards)
+        aliases.get.assert_not_called()
+        self.assertEqual([card["filename"] for card in remaining], [str(second)])
+        self.assertEqual(remaining[0]["shorthash"], "def")
+        self.assertIn(info.title, remaining[0]["onclick"])
+        self.assertEqual(calls, ["one.ckpt [abc]", info.title])
+        self.assertIsNone(create(old_title))
+        self.assertEqual(create(info.title, enable_filter=False)["filename"], str(second))
 
     def test_checkpoint_listing_reuses_metadata_and_preview_directories(self):
         names = ("custom", "legacy", "text", "plain")

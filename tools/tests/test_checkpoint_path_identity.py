@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import tempfile
 import threading
 import unittest
@@ -44,6 +45,8 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.enterContext(patch.object(local_assets, "selection", return_value={}))
         self.namespace = {
             "os": os,
+            "re": re,
+            "re_strip_checksum": re.compile(r"\s*\[[^]]+]\s*$"),
             "cmd_opts": self.cmd_opts,
             "model_path": str(self.models),
             "model_hash": lambda _filename: "fixture-hash",
@@ -126,6 +129,54 @@ class CheckpointPathIdentityTests(unittest.TestCase):
                 self.assertEqual(list(self.namespace["checkpoints_list"].values()), [current] if files else [])
                 self.assertIs(self.namespace["checkpoint_aliases"].get(filename), current)
                 self.assertNotIn(old.sha256, self.namespace["checkpoint_aliases"])
+
+    def test_late_hash_returns_latest_applied_result_for_the_same_instance(self):
+        old = "a" * 64
+        for cached, latest in ((None, "b" * 64), (None, "a" * 10 + "b" * 54), ("c" * 64, "c" * 64), (None, None)):
+            with self.subTest(cached=cached, latest=latest):
+                self.hashes.sha256_from_cache = Mock(return_value=cached)
+                self.hashes.sha256 = Mock(return_value=latest)
+                info = self.checkpoint_info(str(self.make_file(self.models)))
+                info.register()
+                expected = latest and latest[:10]
+                with self.paused_call(info.calculate_shorthash, self.hashes, "sha256", old) as earlier:
+                    self.assertEqual(info.calculate_shorthash(), expected)
+                self.assertEqual(earlier.result(), expected)
+                self.assertEqual(info.sha256, latest)
+                self.assertNotIn(old, info.ids)
+                self.assertNotIn(old, self.namespace["checkpoint_aliases"])
+                self.assertEqual(list(self.namespace["checkpoints_list"]), [info.title])
+                if latest:
+                    self.assertIs(self.namespace["checkpoint_aliases"][latest], info)
+                    self.assertIs(self.namespace["get_closet_checkpoint_match"](earlier.result()), info)
+
+    def test_failed_newer_hash_does_not_discard_a_successful_result(self):
+        info = self.checkpoint_info(str(self.make_file(self.models)))
+        info.register()
+        self.hashes.sha256 = Mock(side_effect=OSError("read failed"))
+        with self.paused_call(info.calculate_shorthash, self.hashes, "sha256", "a" * 64) as earlier:
+            with self.assertRaisesRegex(OSError, "read failed"):
+                info.calculate_shorthash()
+        self.assertEqual(earlier.result(), "a" * 10)
+        self.assertIs(self.namespace["checkpoint_aliases"]["a" * 64], info)
+
+    def test_obsolete_title_cannot_select_another_model_with_the_same_name(self):
+        other = self.root / "other"
+        self.cmd_opts.ckpt_dirs = [str(other)]
+        self.hashes.sha256_from_cache = Mock(side_effect=["a" * 64, "b" * 64])
+        first, second = (self.checkpoint_info(str(self.make_file(folder))) for folder in (self.models, other))
+        first.register()
+        match = self.namespace["get_closet_checkpoint_match"]
+        self.assertIs(match(f"{first.name} [obsolete]"), first)
+        second.register()
+        old_title = second.title
+        self.assertIs(match(old_title), second)
+        self.hashes.sha256 = Mock(return_value="c" * 64)
+        second.calculate_shorthash()
+        self.assertIsNone(match(old_title))
+        self.assertIs(match(first.title), first)
+        self.assertIs(match(second.title), second)
+        self.assertIs(match(second.filename), second)
 
     def test_same_path_registration_replaces_the_entry_and_detached_hash_stays_private(self):
         filename = str(self.make_file(self.models))

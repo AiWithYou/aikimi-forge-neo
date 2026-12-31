@@ -34,14 +34,21 @@ _checkpoint_lock = threading.Lock()
 _pending_registrations: dict[str, "CheckpointInfo"] | None = None
 
 
-def _checkpoint_index(infos, *, newly_hashed=None):
-    # A first hash only adds aliases. A replacement can also disambiguate an old alias.
-    listed = {}
-    aliases = checkpoint_aliases.copy() if newly_hashed is not None else {}
+def _checkpoint_index(infos, *, changed=None, old_ids=()):
+    listed, aliases = {}, {}
+    if changed is not None:
+        retired = set(old_ids).difference(changed.ids)
+        if all(checkpoint_aliases.get(alias) is changed for alias in retired):
+            aliases = checkpoint_aliases.copy()
+            for alias in retired:
+                del aliases[alias]
+        else:
+            # Rebuild to find the remaining owner of a formerly ambiguous alias.
+            changed = None
     for info in infos:
         key = info.title if info.title not in listed else info._abspath
         listed[key] = info
-        if newly_hashed is not None and info is not newly_hashed:
+        if changed is not None and info is not changed:
             continue
         aliases[info._path_key] = info
         for alias in info.ids:
@@ -104,6 +111,7 @@ class CheckpointInfo:
 
         self._abspath = abspath
         self._path_key = os.path.normcase(abspath)
+        self._hash_request = self._hash_applied = 0
         self._set_hash(hashes.sha256_from_cache(self.filename, cache_key, False, prefetched_sha256_entry))
 
     def _set_hash(self, sha256):
@@ -129,16 +137,23 @@ class CheckpointInfo:
 
     def calculate_shorthash(self):
         global checkpoints_list, checkpoint_aliases
+        with _checkpoint_lock:
+            self._hash_request += 1
+            request = self._hash_request
         sha256 = hashes.sha256(self.filename, self.cache_key(self.filename))
         with _checkpoint_lock:
+            # A later request may already have confirmed even an unchanged digest.
+            if request < self._hash_applied:
+                return self.shorthash
+            self._hash_applied = request
             if sha256 == self.sha256:
                 return self.shorthash
-            first_hash = self.sha256 is None
+            old_ids = self.ids
             self._set_hash(sha256)
             # A refresh may have removed or replaced this instance while hashing.
             if checkpoint_aliases.get(self._path_key) is self:
                 checkpoints_list, checkpoint_aliases = _checkpoint_index(
-                    checkpoints_list.values(), newly_hashed=self if first_hash else None
+                    checkpoints_list.values(), changed=self, old_ids=old_ids
                 )
             return self.shorthash
 
@@ -270,11 +285,16 @@ def get_closet_checkpoint_match(search_string):
     if os.path.isabs(search_string):
         return aliases.get(os.path.normcase(os.path.abspath(search_string)))
 
+    search_string_without_checksum = re_strip_checksum.sub("", search_string)
+    if not search_string_without_checksum:
+        return None
+    if search_string_without_checksum in aliases:
+        return aliases[search_string_without_checksum]
+
     found = sorted([info for info in listed.values() if search_string in info.title], key=lambda x: len(x.title))
     if found:
         return found[0]
 
-    search_string_without_checksum = re.sub(re_strip_checksum, "", search_string)
     found = sorted(
         [info for info in listed.values() if search_string_without_checksum in info.title], key=lambda x: len(x.title)
     )
