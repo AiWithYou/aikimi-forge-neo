@@ -1,14 +1,143 @@
 """Checkpoint transitions and immutable generation identities."""
 
+import hashlib
 import json
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from modules_forge import local_assets, studio_checkpoints
+from modules_forge import file_stamp, local_assets, studio_checkpoints
 from modules_forge.minimax_h3_acceleration import H3Acceleration
+
+
+class SingleCheckpointChangeTime(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.path = root / "selected.safetensors"
+        self.path.write_bytes(b"first")
+        self.enterContext(patch.object(local_assets, "HASH_CACHE", root / "hashes.json"))
+        self.addCleanup(local_assets._cached_digest.cache_clear)
+        # Real files and fstat, with just the Windows clock and ChangeTime under test control.
+        self.enterContext(patch.object(file_stamp, "os", SimpleNamespace(name="nt", fstat=os.fstat)))
+        self.changed = self.enterContext(patch.object(file_stamp, "_change_time", return_value=None))
+        self.now = self.enterContext(patch.object(file_stamp, "_system_time", return_value=101))
+        self.timer = self.enterContext(patch.object(file_stamp, "time"))
+        self.timer.monotonic.return_value = 0.0
+        self.read = self.enterContext(patch.object(hashlib, "file_digest", wraps=hashlib.file_digest))
+
+    def snapshot(self, **kwargs):
+        return studio_checkpoints.snapshot_checkpoint(str(self.path), **kwargs)
+
+    def test_recovery_after_timeout_freezes_the_version_actually_read_without_caching(self):
+        self.changed.return_value = 100
+        self.now.side_effect = [100, 101, 101, 101, 101, 101]
+        self.timer.monotonic.side_effect = [0.0, 0.032]
+        with patch.object(local_assets, "_hash_cache_entry", wraps=local_assets._hash_cache_entry) as lookup:
+            snapshot = self.snapshot()
+        self.assertEqual(snapshot["versions"][""][2], 100)
+        self.assertEqual(snapshot["identity"]["sha256"], hashlib.sha256(b"first").hexdigest())
+        self.timer.sleep.assert_called_once_with(0.001)
+        self.read.assert_called_once()
+        lookup.assert_not_called()
+        self.assertFalse(local_assets.HASH_CACHE.exists())
+
+    def test_stalled_clock_does_not_restart_wait_for_each_check(self):
+        self.changed.return_value = self.now.return_value = 100
+        snapshot = self.snapshot()
+        self.assertIsNone(snapshot["versions"][""][2])
+        self.assertEqual(self.timer.sleep.call_count, 32)
+        self.read.assert_called_once()
+
+    def test_weak_snapshot_rechecks_bytes_after_recovery_and_keeps_original_identity(self):
+        snapshot = self.snapshot()
+        self.changed.return_value = 100
+        self.read.reset_mock()
+        with patch.object(local_assets, "_hash_cache_entry", wraps=local_assets._hash_cache_entry) as lookup:
+            self.assertIs(studio_checkpoints.verify_snapshot(snapshot), snapshot["identity"])
+        self.assertIsNone(snapshot["versions"][""][2])
+        self.read.assert_called_once()
+        lookup.assert_not_called()
+        self.assertFalse(local_assets.HASH_CACHE.exists())
+
+    def test_recovery_before_read_cannot_reuse_a_warm_hash(self):
+        snapshot = self.snapshot()
+        self.changed.return_value = 100
+        local_assets.file_identity(self.path)
+        original = self.path.stat()
+        self.path.write_bytes(b"other")
+        os.utime(self.path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.changed.side_effect = [None, 100, 100, 100]
+        self.read.reset_mock()
+        with self.assertRaisesRegex(ValueError, "変更"):
+            studio_checkpoints.verify_snapshot(snapshot)
+        self.read.assert_called_once()
+        self.changed.side_effect = [None, 100, 100, None]
+        with self.assertRaisesRegex(ValueError, "変更"):
+            self.snapshot()
+        self.assertEqual(self.read.call_count, 2)
+
+    def test_uncertain_start_still_requires_stable_read_and_final_check(self):
+        for changes in ([None, 100, 100, None], [None, 100, 99, 99], [None, 100, None, None], [None, None, 100, 100]):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "変更"):
+                self.changed.side_effect = changes
+                self.snapshot()
+        self.assertFalse(local_assets.HASH_CACHE.exists())
+
+    def test_weak_version_requires_same_size_mtime_and_inode_before_read(self):
+        snapshot = self.snapshot()
+        self.read.reset_mock()
+        for field in (0, 1, 3):
+            changed = list(snapshot["versions"][""])
+            changed[field] += 1
+            changed[2] = 100
+            with self.subTest(field=field), patch.object(local_assets, "file_version", return_value=tuple(changed)) as version:
+                with self.assertRaisesRegex(ValueError, "変更"):
+                    studio_checkpoints.verify_snapshot(snapshot)
+                # Start with an uncertain stamp. The real file handle has a different, now known version.
+                changed[2] = None
+                version.return_value = tuple(changed)
+                self.changed.return_value = 100
+                with self.assertRaisesRegex(ValueError, "変更"):
+                    self.snapshot()
+        self.read.assert_not_called()
+
+    def test_snapshot_rehashes_without_reliable_change_counter(self):
+        snapshot = self.snapshot()
+        original = self.path.stat()
+        self.path.write_bytes(b"other")
+        os.utime(self.path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(list(local_assets.file_version(self.path)), snapshot["versions"][""])
+        self.read.reset_mock()
+        with self.assertRaisesRegex(ValueError, "変更"):
+            studio_checkpoints.verify_snapshot(snapshot)
+        self.read.assert_called_once()
+        self.assertFalse(local_assets.HASH_CACHE.exists())
+
+    def test_recovered_read_remains_cancellable(self):
+        self.path.write_bytes(b"a" * (2 * 1024 * 1024))
+        self.changed.side_effect = [None, 100]
+        with self.assertRaises(InterruptedError):
+            self.snapshot(check_cancel=Mock(side_effect=[None, None, InterruptedError]))
+        self.assertFalse(local_assets.HASH_CACHE.exists())
+
+    def test_known_change_time_and_directory_versions_still_require_exact_matches(self):
+        self.changed.return_value = 100
+        snapshot = self.snapshot()
+        for change in (None, 99):
+            self.changed.return_value = change
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "変更"):
+                studio_checkpoints.verify_snapshot(snapshot)
+        self.changed.return_value = None
+        folder = self.path.parent / "models"
+        folder.mkdir()
+        (folder / "weights").write_bytes(b"first")
+        snapshot = studio_checkpoints.snapshot_checkpoint(str(folder), directory=True)
+        self.changed.return_value = 100
+        with self.assertRaisesRegex(ValueError, "変更"):
+            studio_checkpoints.verify_snapshot(snapshot)
 
 
 class CheckpointSnapshots(unittest.TestCase):
@@ -214,16 +343,6 @@ class CheckpointSnapshots(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "変更"):
                 studio_checkpoints.verify_snapshot(snapshot)
             self.assertEqual(snapshot["identity"], original)
-
-    def test_snapshot_rehashes_without_reliable_change_counter(self):
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "selected.safetensors"
-            path.write_bytes(b"first")
-            with patch.object(local_assets, "file_version", return_value=(5, 0, None, 1)):
-                snapshot = studio_checkpoints.snapshot_checkpoint(str(path))
-                path.write_bytes(b"other")
-                with self.assertRaisesRegex(ValueError, "変更"):
-                    studio_checkpoints.verify_snapshot(snapshot)
 
     def test_yue_worker_uses_supervisor_entry_and_snapshot(self):
         from dataclasses import asdict
