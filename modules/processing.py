@@ -670,6 +670,11 @@ class Processed:
 
         if include_saved_paths:
             obj["saved_paths"] = ui_tempdir.gallery_saved_paths(self.images + self.extra_images)
+            # Preserve the last seed in an empty gallery. Extra control rows have no generation info.
+            if self.infotexts and (self.images or self.extra_images) and len(self.infotexts) > len(self.images):
+                obj["infotexts"] = self.infotexts[: len(self.images)]
+            if getattr(self, "upscale_grid_indices", None) is not None:
+                obj["upscale_grid_indices"] = self.upscale_grid_indices
         return json.dumps(obj, default=lambda o: None)
 
     def infotext(self, p: StableDiffusionProcessing, index):
