@@ -21,3 +21,21 @@ function galleryInfotext(galleryId, generationInfo) {
         .replaceAll("\n", "<br>\n");
     return ["<p>" + content + "</p>"];
 }
+
+function galleryFolderInputs(galleryId, images, generationInfo) {
+    const index = selected_gallery_index_id(galleryId);
+    if (!Array.isArray(images) || !Number.isInteger(index) || index < 0 || !images[index]) return [[], -1, null];
+
+    const row = [images[index]];
+    // Extras keeps the original paths in the server-side session.
+    if (galleryId === "extras_gallery") return [row, index, null];
+
+    let paths;
+    try {
+        paths = JSON.parse(generationInfo)?.saved_paths;
+    } catch {
+        return [row, 0, null];
+    }
+    const path = Array.isArray(paths) ? paths[index] : null;
+    return [row, 0, typeof path === "string" ? JSON.stringify({ saved_paths: [path] }) : null];
+}
