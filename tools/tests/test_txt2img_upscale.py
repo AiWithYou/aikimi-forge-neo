@@ -211,6 +211,19 @@ for (const index of [2, -1]) {
         self.assert_unchanged(self.run_upscale(3))
         self.generate.assert_not_called()
 
+        record.images = []
+        record.extra_images = []
+        record.infotexts = ["grid", "Seed: 41", "Seed: 42"]
+        hidden = json.loads(serialize(record, include_saved_paths=True))
+        self.assertEqual(hidden["infotexts"], record.infotexts)
+        record.extra_images = [Image.new("RGB", (8, 8))]
+        for indices in ([1, 2], None):
+            with self.subTest(indices=indices):
+                record.upscale_grid_indices = indices
+                control = json.loads(serialize(record, include_saved_paths=True))
+                self.assertEqual(control["infotexts"], [])
+                self.assertEqual(len(control["saved_paths"]), 1)
+
     def test_single_result_keeps_source_position_only_in_replace_mode(self):
         self.opts.txt2img_upscale_same_seed = False
         self.opts.txt2img_upscale_single_batch = True
