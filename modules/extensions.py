@@ -4,7 +4,9 @@ import configparser
 import dataclasses
 import os
 import re
+import stat
 import threading
+from contextlib import ExitStack
 
 from rich import print
 
@@ -133,7 +135,7 @@ class Extension:
         for field in self.cached_fields:
             setattr(self, field, d[field])
 
-    def read_info_from_repo(self):
+    def read_info_from_repo(self, *, start_scope=None):
         if self.is_builtin or self.have_info_from_repo:
             return
 
@@ -147,9 +149,11 @@ class Extension:
         try:
             git_path = os.path.join(self.path, ".git")
             # Worktree/submodule refs change outside their stable .git pointer.
-            if os.path.isfile(git_path):
+            if stat.S_ISREG(os.stat(git_path).st_mode):
                 d = read_from_repo()
             else:
+                if start_scope is not None:
+                    start_scope()
                 d = cache.cached_data_for_file("extensions-git", self.name, git_path, read_from_repo)
             if d is not None:
                 self.from_dict(d)
@@ -231,6 +235,36 @@ class Extension:
         repo.git.fetch(all=True)
         repo.git.reset(commit, hard=True)
         self.have_info_from_repo = False
+
+
+def _can_share_git_connection(snapshot):
+    candidates = [ext for ext in snapshot if not ext.is_builtin and not ext.have_info_from_repo]
+    if len(candidates) < 2:
+        return False
+
+    found = False
+    for ext in candidates:
+        if os.path.isdir(os.path.join(ext.path, ".git")):
+            if found:
+                return True
+            found = True
+    return False
+
+
+def read_extensions_git_metadata(on_read=None):
+    snapshot = tuple(extensions)
+    with ExitStack() as stack:
+        def start_scope():
+            # Initialize inside the first directory's FileNotFoundError handler.
+            nonlocal pending
+            stack.enter_context(cache.cache("extensions-git").connection_scope())
+            pending = None
+
+        pending = start_scope if _can_share_git_connection(snapshot) else None
+        for ext in snapshot:
+            ext.read_info_from_repo(start_scope=pending)
+            if on_read is not None:
+                on_read(ext)
 
 
 def list_extensions():

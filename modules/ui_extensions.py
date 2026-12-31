@@ -549,8 +549,7 @@ def refresh_available_extensions_from_data(selected_tags: list[str], showing_typ
 
 
 def preload_extensions_git_metadata():
-    for extension in extensions.extensions:
-        extension.read_info_from_repo()
+    extensions.read_extensions_git_metadata()
 
 
 def create_ui():
