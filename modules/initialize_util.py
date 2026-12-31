@@ -178,8 +178,12 @@ def setup_middleware(app):
     from starlette.middleware.gzip import GZipMiddleware
 
     from modules.aikimi_security.gradio_file_guard import install_gradio_file_url_guard
+    from modules.shared_cmd_options import cmd_opts
 
-    app.user_middleware.insert(0, starlette.middleware.Middleware(GZipMiddleware, minimum_size=1000))
+    level = 9 if cmd_opts.webui_is_non_local or cmd_opts.nowebui else 6
+    app.user_middleware.insert(
+        0, starlette.middleware.Middleware(GZipMiddleware, minimum_size=1000, compresslevel=level)
+    )
     configure_cors_middleware(app)
     install_gradio_file_url_guard(app)
     app.middleware_stack = app.build_middleware_stack()  # rebuild middleware stack on-the-fly
