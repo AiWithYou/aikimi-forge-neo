@@ -1,8 +1,6 @@
-import json
-
 import gradio as gr
 
-from modules import errors, infotext_utils, scripts, ui
+from modules import infotext_utils, scripts, ui
 from modules.infotext_utils import PasteField
 from modules.shared import cmd_opts
 from modules.ui_components import ToolButton
@@ -60,8 +58,11 @@ class ScriptSeed(scripts.ScriptBuiltinUI):
             PasteField(seed_resize_from_h, "Seed resize from-2", api="seed_resize_from_h"),
         ]
 
-        self.on_after_component(lambda x: connect_reuse_seed(self.seed, reuse_seed, x.component, False), elem_id=f"generation_info_{self.tabname}")
-        self.on_after_component(lambda x: connect_reuse_seed(subseed, reuse_subseed, x.component, True), elem_id=f"generation_info_{self.tabname}")
+        def connect_reuse_buttons(event):
+            connect_reuse_seed(self.seed, reuse_seed, event.component, False, self.tabname)
+            connect_reuse_seed(subseed, reuse_subseed, event.component, True, self.tabname)
+
+        self.on_after_component(connect_reuse_buttons, elem_id=f"generation_info_{self.tabname}")
 
         return self.seed, seed_checkbox, subseed, subseed_strength, seed_resize_from_w, seed_resize_from_h
 
@@ -77,24 +78,34 @@ class ScriptSeed(scripts.ScriptBuiltinUI):
             p.seed_resize_from_h = seed_resize_from_h
 
 
-def connect_reuse_seed(seed: gr.Number, reuse_seed: gr.Button, generation_info: gr.Textbox, is_subseed):
-    """
-    Connects a "reuse (sub)seed" button's click event so that it copies last used (sub)seed value
-    from generation info the to the seed field. If copying subseed and subseed strength was 0,
-    i.e. no variation seed was used, it copies the normal seed value instead.
-    """
+def connect_reuse_seed(
+    seed: gr.Number | gr.Textbox, reuse_seed: gr.Button, generation_info: gr.Textbox, is_subseed: bool, tabname: str
+):
+    """Copy the selected image's seed, using its normal seed when variation was off."""
 
-    def copy_seed(gen_info_string: str, index):
-        res = -1
+    def copy_seed(infotext: str):
+        if not infotext:
+            return gr.skip()
+
         try:
-            gen_info = json.loads(gen_info_string)
-            infotext = gen_info.get("infotexts")[index]
-            gen_parameters = infotext_utils.parse_generation_parameters(infotext, [])
-            res = int(gen_parameters.get("Variation seed" if is_subseed else "Seed", gen_parameters.get("Seed", -1)))
+            params = infotext_utils.parse_generation_parameters(infotext, [])
+            key = "Variation seed" if is_subseed and "Variation seed" in params else "Seed"
+            value = int(params[key])
         except Exception:
-            if gen_info_string:
-                errors.report(f"Error retrieving seed from generation info: {gen_info_string}", exc_info=True)
+            gr.Warning("Could not read the seed from this image.")
+            return gr.skip()
 
-        return [res, gr.skip()]
+        if isinstance(seed, gr.Textbox):
+            return str(value)
+        if abs(value) > 2**53 - 1:
+            gr.Warning("This seed is too large to represent exactly in a number field.")
+            return gr.skip()
+        return value
 
-    reuse_seed.click(fn=copy_seed, _js="(x, y) => [x, selected_gallery_index()]", show_progress=False, inputs=[generation_info, seed], outputs=[seed, seed])
+    reuse_seed.click(
+        fn=copy_seed,
+        js=f"(info) => seedInfotext('{tabname}_gallery', info)",
+        inputs=generation_info,
+        outputs=seed,
+        show_progress="hidden",
+    )
