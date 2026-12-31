@@ -55,6 +55,17 @@ class LoraConditioningCacheTests(unittest.TestCase):
                 self.assertEqual(self.hires(), (("hires", hires), ("negative", hires)))
                 self.assertEqual(self.encode.call_count, encodes)
 
+    def test_first_pass_uses_the_restored_lora_after_precomputation(self):
+        self.p.hr_extra_network_data = self.p.extra_network_data
+        self.p.setup_conds()
+        for initial, restored in [("no LoRA", "A1"), ("A1", "A2"), ("A2", "no LoRA")]:
+            with self.subTest(initial=initial, restored=restored):
+                self.model.current_lora_hash = initial
+                self.versions["A"] = restored
+                self.p.setup_conds()
+                self.assertEqual(self.p.get_conds(), (("base", restored), ("negative", restored)))
+                self.assertEqual(self.hires(), (("hires", restored), ("negative", restored)))
+
     def test_hires_recovers_from_skipped_lora_during_precomputation(self):
         self.versions["B"] = "no LoRA"
         self.p.setup_conds()
@@ -74,6 +85,14 @@ class LoraConditioningCacheTests(unittest.TestCase):
         self.opts.hires_fix_use_firstpass_conds = True
         self.p.setup_conds()
         self.assertEqual(self.hires(), (("hires", "A1"), ("negative", "A1")))
+        self.assertEqual(self.encode.call_count, 4)
+
+    def test_quickbutton_does_not_reencode_the_unused_first_pass(self):
+        self.p.firstpass_image = object()
+        self.versions["A"] = "A2"
+        self.p.setup_conds()
+        self.assertEqual(self.model.current_lora_hash, "A2")
+        self.assertEqual(self.hires(), (("hires", "B1"), ("negative", "B1")))
         self.assertEqual(self.encode.call_count, 4)
 
     def test_no_reactivation_keeps_precomputed_conditions(self):

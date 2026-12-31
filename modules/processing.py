@@ -1765,6 +1765,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
             if shared.opts.hires_fix_use_firstpass_conds:
                 self.calculate_hr_conds()
             else:
+                first_hash = getattr(shared.sd_model, "current_lora_hash", None)
                 with devices.autocast():
                     extra_networks.activate(self, self.hr_extra_network_data)
 
@@ -1772,6 +1773,14 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
 
                 with devices.autocast():
                     extra_networks.activate(self, self.extra_network_data)
+
+                # A skipped or replaced LoRA can change the first pass while preparing Hires.
+                if (
+                    not self.disable_extra_networks
+                    and self.firstpass_image is None
+                    and first_hash != getattr(shared.sd_model, "current_lora_hash", None)
+                ):
+                    super().setup_conds()
 
     def get_conds(self):
         if self.is_hr_pass:
