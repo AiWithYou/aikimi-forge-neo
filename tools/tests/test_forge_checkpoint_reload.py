@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import os
-import re
 import tempfile
 import threading
 import unittest
@@ -43,6 +42,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         names = {
             "CheckpointInfo",
             "_checkpoint_index",
+            "_strip_checkpoint_checksum",
             "get_closet_checkpoint_match",
             "model_hash",
             "select_checkpoint",
@@ -52,7 +52,6 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         nodes = [node for node in tree.body if getattr(node, "name", None) in names]
         self.namespace = {
             "os": os,
-            "re_strip_checksum": re.compile(r"\s*\[[^]]+]\s*$"),
             "cmd_opts": SimpleNamespace(ckpt_dirs=[]),
             "model_path": str(self.root),
             "hashes": SimpleNamespace(sha256_from_cache=lambda *_args: None),

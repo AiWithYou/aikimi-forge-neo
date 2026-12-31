@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import os
-import re
 import tempfile
 import threading
 import unittest
@@ -27,6 +26,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
             "CheckpointInfo",
             "_checkpoint_index",
             "_scan_checkpoints",
+            "_strip_checkpoint_checksum",
             "get_closet_checkpoint_match",
             "list_models",
             "select_checkpoint",
@@ -45,8 +45,6 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.enterContext(patch.object(local_assets, "selection", return_value={}))
         self.namespace = {
             "os": os,
-            "re": re,
-            "re_strip_checksum": re.compile(r"\s*\[[^]]+]\s*$"),
             "cmd_opts": self.cmd_opts,
             "model_path": str(self.models),
             "model_hash": lambda _filename: "fixture-hash",
@@ -178,6 +176,24 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.assertIs(match(second.title), second)
         self.assertIs(match(second.filename), second)
 
+    def test_only_a_final_nonempty_checksum_is_removed(self):
+        strip = self.namespace["_strip_checkpoint_checksum"]
+        for title, expected in (
+            ("model.ckpt [1234567890]", "model.ckpt"),
+            ("dir [v1]/model.ckpt [abc] \t", "dir [v1]/model.ckpt"),
+            ("日本語　[旧名] [a[b]\n", "日本語　[旧名]"),
+            ("m [x] [y]", "m [x]"),
+            ("m[x\ny]", "m"),
+            ("[v1]", ""),
+            ("m []", "m []"),
+            ("m [x] copy.ckpt", "m [x] copy.ckpt"),
+            ("m   ", "m   "),
+            ("m [x]\t]", "m [x]\t]"),
+            ("m [x", "m [x"),
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(strip(title), expected)
+
     def test_moved_model_hash_in_the_title_takes_precedence_over_a_different_namesake(self):
         first = self.make_file(self.models)
         second = self.make_file(self.models / "archive")
@@ -243,6 +259,49 @@ class CheckpointPathIdentityTests(unittest.TestCase):
             self.assertIsNone(self.namespace["checkpoint_aliases"][alias])
         for info in (first, second):
             self.assertIs(self.namespace["checkpoint_aliases"][info.filename], info)
+
+    def test_scan_rechecks_only_models_hashed_after_prefetch(self):
+        first, second = [str(self.make_file(self.models, f"{i}.ckpt")) for i in range(2)]
+        key = self.checkpoint_info.cache_key(first)
+        for initial in (None, "a" * 64):
+            with self.subTest(initial=initial):
+                live = self.checkpoint_info(first)
+                live._set_hash(initial)
+                live.register()
+                self.files = [first, second]
+                saved = {}
+                reads = []
+
+                def fetch(keys, reads=reads, saved=saved):
+                    self.assertFalse(self.namespace["_checkpoint_lock"].locked())
+                    reads.append(list(keys))
+                    return saved.copy()
+
+                def legacy(filename, saved=saved, live=live):
+                    if filename == second:
+                        saved[key] = "a" * 64
+                        live.calculate_shorthash()
+                    return "updated" if saved else "old"
+
+                self.namespace["cache"].cache = lambda _: SimpleNamespace(get_many=fetch)
+                self.namespace["model_hash"] = legacy
+                self.hashes.sha256_from_cache = lambda _file, _key, _addnet, entry: entry if isinstance(entry, str) else None
+                self.list_models()
+                current = self.namespace["checkpoint_aliases"][first]
+                self.assertEqual((current.sha256, current.hash), (saved[key], "updated"))
+                self.assertIs(self.namespace["checkpoint_aliases"][saved[key]], current)
+                self.assertEqual(reads, [[key, self.checkpoint_info.cache_key(second)], [key]])
+
+    def test_checksum_cannot_match_a_flattened_path_after_deletion(self):
+        for suffix in ("", " [deadbeef00]"):
+            with self.subTest(suffix=suffix):
+                remaining = self.make_file(self.models / "sdxl", f"base{suffix}.ckpt")
+                self.files = [str(remaining)]
+                self.list_models()
+                match = self.namespace["get_closet_checkpoint_match"]
+                self.assertIsNone(match("sdxl_base [deadbeef00]"))
+                self.assertEqual(match(remaining.stem).filename, str(remaining))
+                self.assertEqual(match(remaining.name).filename, str(remaining))
 
     def test_slow_scan_cannot_overwrite_newer_scan(self):
         old = str(self.make_file(self.models, "old.ckpt"))

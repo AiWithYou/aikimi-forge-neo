@@ -583,8 +583,10 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
     if new_ckpt_info is None:
         raise ValueError(f"The selected checkpoint is not available: {ckpt_name}")
     ckpt_name = new_ckpt_info.filename
-    current_ckpt_info = sd_models.get_closet_checkpoint_match(getattr(shared.opts, "sd_model_checkpoint", ""))
-    active_changed = new_ckpt_info != current_ckpt_info
+    current_name = getattr(shared.opts, "sd_model_checkpoint", "")
+    current_ckpt_info = sd_models.get_closet_checkpoint_match(current_name)
+    active_changed = current_ckpt_info is None or current_ckpt_info.filename != ckpt_name
+    path_changed = current_name != ckpt_name
     preset_name = f"forge_checkpoint_{preset}" if preset is not None else None
     preset_changed = preset_name is not None and ckpt_name != getattr(shared.opts, preset_name, None)
     if save:
@@ -598,20 +600,17 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
         local_assets.update_selection(
             "forge", update_checkpoint, remember_category="forge_checkpoint", remember_paths=remember_paths
         )
-    if not active_changed and not preset_changed:
-        refresh_model_loading_parameters(refresh=refresh)
-        return False
-
-    if active_changed:
+    # A retired hash title may still identify this file, but cannot be loaded by exact lookup.
+    if path_changed:
         shared.opts.set("sd_model_checkpoint", ckpt_name)
     if preset_changed:
         shared.opts.set(preset_name, ckpt_name)
 
-    if save:
+    if save and (path_changed or preset_changed):
         shared.opts.save(shared.config_filename)
-    if active_changed:
+    if active_changed or not preset_changed:
         refresh_model_loading_parameters(refresh=refresh)
-    return True
+    return active_changed or preset_changed
 
 
 def modules_change(module_values: list, preset: str, save=True, refresh=True) -> bool:

@@ -1,7 +1,6 @@
 import gc
 import math
 import os.path
-import re
 import threading
 
 import torch
@@ -31,7 +30,8 @@ model_path = os.path.abspath(os.path.join(paths.models_path, model_dir))
 checkpoints_list: dict[str, "CheckpointInfo"] = {}
 checkpoint_aliases: dict[str, "CheckpointInfo | None"] = {}
 _checkpoint_lock = threading.Lock()
-_pending_registrations: dict[str, "CheckpointInfo"] | None = None
+# A registration replaces the scanned entry. None requests a new cache lookup.
+_pending_registrations: dict[str, "CheckpointInfo | None"] | None = None
 
 
 def _checkpoint_index(infos, *, changed=None, old_ids=()):
@@ -120,9 +120,10 @@ class CheckpointInfo:
         suffix = f" [{self.shorthash}]" if self.shorthash else ""
         self.title = self.name + suffix
         self.short_title = self.name_for_extra + suffix
-        self.ids = [
-            self._abspath, self.hash, self.model_name, self.name, self.name_for_extra, f"{self.name} [{self.hash}]"
-        ]
+        self.ids = [self._abspath, self.hash, self.name, self.name_for_extra, f"{self.name} [{self.hash}]"]
+        # A subdirectory joined with '_' must not impersonate a saved hash title.
+        if self.model_name != self.name_for_extra and not (self.model_name.endswith("]") and "[" in self.model_name):
+            self.ids.append(self.model_name)
         if self.shorthash:
             self.ids.extend((self.shorthash, self.sha256, self.title, self.short_title))
 
@@ -146,12 +147,16 @@ class CheckpointInfo:
             if request < self._hash_applied:
                 return self.shorthash
             self._hash_applied = request
+            registered = checkpoint_aliases.get(self._path_key) is self
+            if registered and _pending_registrations is not None:
+                # The scan may have read a previous cache entry, even for an identical digest.
+                _pending_registrations.setdefault(self._path_key, None)
             if sha256 == self.sha256:
                 return self.shorthash
             old_ids = self.ids
             self._set_hash(sha256)
             # A refresh may have removed or replaced this instance while hashing.
-            if checkpoint_aliases.get(self._path_key) is self:
+            if registered:
                 checkpoints_list, checkpoint_aliases = _checkpoint_index(
                     checkpoints_list.values(), changed=self, old_ids=old_ids
                 )
@@ -179,15 +184,35 @@ def list_models():
         _pending_registrations = pending = {}
     try:
         candidates = _scan_checkpoints()
-        # UI and API readers can keep iterating the previous dictionaries.
-        indexes = _checkpoint_index(candidates.values())
-        with _checkpoint_lock:
-            if _pending_registrations is not pending:
-                return
-            if pending:
-                candidates.update(pending)
-                indexes = _checkpoint_index(candidates.values())
-            checkpoints_list, checkpoint_aliases = indexes
+        checked = {}
+        while True:
+            # Readers can keep iterating the previous dictionaries during file I/O.
+            indexes = _checkpoint_index(candidates.values())
+            with _checkpoint_lock:
+                if _pending_registrations is not pending:
+                    return
+                changed = {}
+                for path, info in pending.copy().items():
+                    if info is not None:
+                        continue
+                    del pending[path]
+                    if path in candidates:
+                        digest = checkpoint_aliases[path].sha256
+                        if path not in checked or checked[path] != digest:
+                            checked[path] = digest
+                            changed[path] = candidates[path].filename
+                if not changed:
+                    if pending:
+                        candidates.update(pending)
+                        indexes = _checkpoint_index(candidates.values())
+                    checkpoints_list, checkpoint_aliases = indexes
+                    return
+
+            # Re-read metadata and the legacy hash together with the new digest.
+            keys = {path: CheckpointInfo.cache_key(filename) for path, filename in changed.items()}
+            entries = cache.cache("hashes").get_many(keys.values())
+            for path, filename in changed.items():
+                candidates[path] = CheckpointInfo(filename, prefetched_sha256_entry=entries.get(keys[path]))
     finally:
         with _checkpoint_lock:
             if _pending_registrations is pending:
@@ -260,7 +285,14 @@ def checkpoint_choices(current=""):
     return choice_labels([info.filename for info in checkpoints_list.values()], checkpoint_roots(), current)
 
 
-re_strip_checksum = re.compile(r"\s*\[[^]]+]\s*$")
+def _strip_checkpoint_checksum(title):
+    trimmed = title.rstrip()
+    if trimmed.endswith("]"):
+        # The first '[' after the previous ']' opens the final non-empty tag.
+        start = trimmed.find("[", trimmed.rfind("]", 0, -1) + 1)
+        if 0 <= start < len(trimmed) - 2:
+            return trimmed[:start].rstrip()
+    return title
 
 
 def match_checkpoint_to_name(name):
@@ -285,7 +317,7 @@ def get_closet_checkpoint_match(search_string):
     if os.path.isabs(search_string):
         return aliases.get(os.path.normcase(os.path.abspath(search_string)))
 
-    name = re_strip_checksum.sub("", search_string)
+    name = _strip_checkpoint_checksum(search_string)
     if not name:
         return None
     if name != search_string:
@@ -296,7 +328,7 @@ def get_closet_checkpoint_match(search_string):
             if info.name == name or info.name.endswith(os.sep + name) or info.name_for_extra == name
         ]
         if not candidates:
-            return aliases.get(name)
+            return None
         suffix = search_string[len(name):]
         matches = [info for info in candidates if info.name + suffix in info.ids] or candidates
         return matches[0] if len(matches) == 1 else None

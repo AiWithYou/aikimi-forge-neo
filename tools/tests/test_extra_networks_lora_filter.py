@@ -187,6 +187,42 @@ class ExtraNetworksPageTests(unittest.TestCase):
         with patch.object(page, "create_item", remove):
             self.assertEqual(list(page.list_items()), [])
 
+    def test_checkpoint_listing_accepts_an_equivalent_refresh_during_preview(self):
+        model = self.root / "kept.ckpt"
+        page = self.checkpoint_page(model)
+        create = page.create_item
+
+        def refresh(*args, **kwargs):
+            item = create(*args, **kwargs)
+            live = self.sd_models.checkpoint_aliases[str(model)]
+            self.publish_checkpoints(SimpleNamespace(**vars(live)))
+            return item
+
+        with patch.object(page, "create_item", side_effect=refresh) as hook:
+            self.assertEqual([item["filename"] for item in page.list_items()], [str(model)])
+            hook.assert_called_once()
+
+    def test_checkpoint_listing_rejects_a_transient_namesake(self):
+        model = self.root / "model.ckpt"
+        other = self.root / "other" / model.name
+        other.parent.mkdir()
+        other.touch()
+        page = self.checkpoint_page(model)
+        create = page.create_item
+        original = self.sd_models.checkpoint_aliases[str(model)]
+        alternative = SimpleNamespace(**(vars(original) | {
+            "filename": str(other), "_abspath": str(other), "_path_key": os.path.normcase(str(other)),
+        }))
+
+        def switch(*args, **kwargs):
+            self.publish_checkpoints(alternative)
+            item = create(*args, **kwargs)
+            self.publish_checkpoints(original)
+            return item
+
+        with patch.object(page, "create_item", side_effect=switch):
+            self.assertEqual(list(page.list_items()), [])
+
     def test_checkpoint_listing_reuses_metadata_and_preview_directories(self):
         names = ("custom", "legacy", "text", "plain")
         models = [self.root / "portraits" / f"{name}.safetensors" for name in names]

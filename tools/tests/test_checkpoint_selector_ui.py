@@ -169,6 +169,21 @@ class CheckpointSelectorUiTests(unittest.TestCase):
         self.assertEqual(view["value"], str(right))
         self.assertEqual(local_assets.LIBRARY.read_bytes(), before)
 
+    def test_reselecting_a_rehashed_model_corrects_its_old_title_without_reloading(self):
+        selected = str(tensor_file(self.root / "selected/model.safetensors"))
+        for save in (True, False):
+            with self.subTest(save=save):
+                ui, opts, _ = load_main_entry()
+                opts.sd_model_checkpoint = "model.safetensors [0123456789]"
+                opts.data["forge_checkpoint_xl"] = selected
+                current = SimpleNamespace(filename=selected)
+                ui.sd_models.get_closet_checkpoint_match = lambda value, current=current: current
+                with patch.object(ui, "refresh_model_loading_parameters") as refresh:
+                    self.assertFalse(ui.checkpoint_change(selected, "xl", save=save, refresh=False))
+                self.assertEqual(opts.data.get("sd_model_checkpoint"), selected)
+                self.assertEqual(opts.save_calls, ["config.json"] if save else [])
+                refresh.assert_called_once_with(refresh=False)
+
     def test_forge_can_select_again_after_empty_or_missing_checkpoint(self):
         selected = tensor_file(self.root / "selected/model.safetensors")
         for previous in ("", str(self.root / "missing.safetensors")):
