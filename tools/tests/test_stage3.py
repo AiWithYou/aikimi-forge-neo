@@ -1032,6 +1032,12 @@ class WorkspaceTests(unittest.TestCase):
 
         from modules_forge import gpu_residency
 
+        self.enterContext(
+            mock.patch.multiple(
+                gpu_residency, _resources={}, _timer=None, _idle_since=None, _active=False, _current_engine=None
+            )
+        )
+        self.addCleanup(gpu_residency.stop_after_fault)
         gpu_residency.begin("moss_image")
         try:
             with ThreadPoolExecutor() as pool:

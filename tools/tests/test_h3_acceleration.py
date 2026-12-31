@@ -203,6 +203,15 @@ class H3AccelerationTests(unittest.TestCase):
             self.assertEqual(self.bridge.load_history_request(items[0].public_id, items, output).acceleration, H3Acceleration())
 
     def test_generation_passes_same_options_through_both_preflights(self):
+        from modules_forge import gpu_residency
+
+        self.enterContext(
+            patch.multiple(
+                gpu_residency, _resources={}, _timer=None, _idle_since=None, _active=False, _current_engine=None
+            )
+        )
+        # 元の状態を戻す前に、このテストの待機タイマーだけを止める。
+        self.addCleanup(gpu_residency.stop_after_fault)
         option = H3Acceleration(model_variant="fused_turbo", video_vae="int8")
         ready = self.ready(option)
         client = Mock()
