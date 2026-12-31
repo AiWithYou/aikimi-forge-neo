@@ -234,7 +234,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.ui.paths.models_path = str(self.root / "models")
         self.ui.sd_models.list_models = mock.Mock()
         self.ui.shared_items.refresh_checkpoints = lambda: self.ui.sd_models.list_models()
-        self.ui.shared_items.list_checkpoint_tiles = self.ui.sd_models.checkpoint_tiles
+        self.ui.shared_items.list_checkpoint_tiles = mock.Mock(wraps=self.ui.sd_models.checkpoint_tiles)
 
     def build_header(self):
         with self.ui.gr.Blocks() as block:
@@ -258,6 +258,65 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.addCleanup(block.close)
         self.ui.sd_models.list_models.assert_not_called()
         rebuild.assert_called_once()
+
+    def build_editor_refresh(self):
+        editor = mock.MagicMock()
+        with self.ui.gr.Blocks() as block:
+            load_checkpoint_metadata_method(self.ui, "create_editor")(editor)
+        self.addCleanup(block.close)
+        return editor.refresh.click.call_args.kwargs["fn"]
+
+    def test_editor_refresh_rescans_only_modules_and_keeps_missing_preset_choices(self):
+        removed = self.root / "models/VAE/removed.safetensors"
+        removed.parent.mkdir(parents=True)
+        removed.touch()
+        self.opts.data["forge_additional_modules_xl"] = [str(removed)]
+        refresh = self.build_editor_refresh()
+
+        removed.unlink()
+        added = removed.with_name("added.safetensors")
+        added.touch()
+        external = self.root / "external.gguf"
+        external.touch()
+        self.ui.local_assets.remember("forge_module", [str(external)])
+        with (
+            mock.patch.object(self.ui, "_rebuild_module_registry", wraps=self.ui._rebuild_module_registry) as rebuild,
+            mock.patch.object(self.ui, "refresh_model_loading_parameters") as update_loading,
+        ):
+            result = refresh()
+
+        self.ui.sd_models.list_models.assert_not_called()
+        self.ui.shared_items.list_checkpoint_tiles.assert_not_called()
+        update_loading.assert_not_called()
+        rebuild.assert_called_once()
+        self.assertEqual(
+            result,
+            self.ui.gr.update(
+                choices=["Built in", added.name, external.name, (f"{removed.name} (missing; reselect)", mock.ANY)]
+            ),
+        )
+
+    def test_editor_refresh_disambiguates_new_external_encoder_and_restores_unique_name(self):
+        vae = self.root / "models/VAE/shared.safetensors"
+        encoder = self.root / "encoders" / vae.name
+        vae.parent.mkdir(parents=True)
+        vae.touch()
+        self.ui.shared.cmd_opts.text_encoder_dirs = [str(encoder.parent)]
+        refresh = self.build_editor_refresh()
+
+        encoder.parent.mkdir()
+        encoder.touch()
+        built_in, first, second = refresh()["choices"]
+        self.assertEqual(built_in, "Built in")
+        self.assertCountEqual(
+            self.ui.resolve_module_values([first, second]), [str(vae.resolve()), str(encoder.resolve())]
+        )
+        with self.assertRaises(self.ui.ModuleResolutionError):
+            self.ui.resolve_module_value(vae.name)
+
+        encoder.unlink()
+        self.assertEqual(refresh()["choices"], ["Built in", vae.name])
+        self.assertEqual(self.ui.resolve_module_value(vae.name), str(vae.resolve()))
 
     def test_header_reuses_checkpoints_and_restores_selected_model_and_modules(self):
         self.opts.sd_model_checkpoint = "other.safetensors"
@@ -301,9 +360,15 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         vae = self.root / "models/VAE/new.safetensors"
         vae.parent.mkdir(parents=True)
         vae.touch()
-        with mock.patch.object(self.ui, "refresh_model_loading_parameters"):
+        with (
+            mock.patch.object(self.ui, "_rebuild_module_registry", wraps=self.ui._rebuild_module_registry) as rebuild,
+            mock.patch.object(self.ui, "refresh_model_loading_parameters") as update_loading,
+        ):
             checkpoint, modules = self.ui._event_refresh.fn()
         self.ui.sd_models.list_models.assert_called_once_with()
+        self.ui.shared_items.list_checkpoint_tiles.assert_called_once_with(self.opts.sd_checkpoint_dropdown_use_short)
+        rebuild.assert_called_once()
+        update_loading.assert_called_once_with()
         self.assertEqual(checkpoint["choices"], ["model.safetensors", "new.safetensors"])
         self.assertEqual(checkpoint["value"], "model.safetensors")
         self.assertEqual(modules["choices"], [vae.name])
