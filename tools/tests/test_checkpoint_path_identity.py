@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, chdir, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from modules import file_identity
 from modules_forge import local_assets
@@ -1621,6 +1621,43 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         with self.paused_call(self.list_models, self.loader, "load_models", [old]):
             self.list_models()
         self.assertEqual([info.filename for info in self.namespace["checkpoints_list"].values()], self.files)
+
+    def test_scan_skips_only_exact_saved_paths_already_found(self):
+        scanned = str(self.make_file(self.models))
+        alternate = os.path.join(str(self.models), ".", "model.ckpt")
+        external = str(self.make_file(self.root, "external.ckpt"))
+        self.files = [scanned]
+        local_assets.library.return_value = {"forge_checkpoint": [scanned, external]}
+        local_assets.selection.return_value = {"checkpoints": {"a": scanned, "b": external, "c": alternate}}
+
+        with patch.object(os.path, "isfile", wraps=os.path.isfile) as isfile:
+            self.list_models()
+
+        self.assertEqual(isfile.call_args_list, [call(external), call(alternate)])
+        filenames = [info.filename for info in self.namespace["checkpoints_list"].values()]
+        self.assertCountEqual(filenames, [scanned, external])
+
+    def test_scan_retries_missing_paths_and_includes_later_selections(self):
+        missing = self.root / "missing.ckpt"
+        added = str(self.make_file(self.root, "added.ckpt"))
+        local_assets.library.return_value = {"forge_checkpoint": [str(missing)]}
+
+        def select(engine):
+            self.assertEqual(engine, "forge")
+            missing.touch()
+            return {"checkpoints": {"a": str(missing), "b": added}}
+
+        local_assets.selection.side_effect = select
+        self.list_models()
+        filenames = [info.filename for info in self.namespace["checkpoints_list"].values()]
+        self.assertCountEqual(filenames, [str(missing), added])
+
+    def test_scan_does_not_ignore_invalid_saved_paths(self):
+        for path in ([], {}):
+            with self.subTest(path=path):
+                local_assets.library.return_value = {"forge_checkpoint": [path]}
+                with self.assertRaises(TypeError):
+                    self.list_models()
 
     def test_scan_reads_a_normalized_path_once_and_resolves_absolute_spellings(self):
         filename = str(self.make_file(self.models))
