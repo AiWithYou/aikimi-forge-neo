@@ -518,27 +518,22 @@ class StableDiffusionProcessing:
 
         shared.sd_model.set_clip_skip(int(opts.CLIP_stop_at_last_layers))
 
-        cache[1] = function(shared.sd_model, required_prompts, steps, hires_steps)
+        # Keep the previous entry usable if encoding or state capture fails.
+        try:
+            result = function(shared.sd_model, required_prompts, steps, hires_steps)
+            metadata = args.dynamic_args.last_extra_generation_params.copy()
+            capture_cache_state = getattr(shared.sd_model, "get_conditioning_cache_state", None)
+            entry = [cached_params, result]
+            if len(cache) > 2 or capture_cache_state is not None:
+                entry.append(metadata)
+            if capture_cache_state is not None:
+                entry.append(capture_cache_state(required_prompts))
+        finally:
+            args.dynamic_args.last_extra_generation_params.clear()
 
-        last_extra_generation_params = args.dynamic_args.last_extra_generation_params
-
-        shared.sd_model.extra_generation_params.update(last_extra_generation_params)
-
-        if len(cache) > 2:
-            cache[2] = last_extra_generation_params.copy()
-
-        args.dynamic_args.last_extra_generation_params.clear()
-
-        capture_cache_state = getattr(shared.sd_model, "get_conditioning_cache_state", None)
-        if capture_cache_state is not None:
-            state = capture_cache_state(required_prompts)
-            if len(cache) > 3:
-                cache[3] = state
-            else:
-                cache.append(state)
-
-        cache[0] = cached_params
-        return cache[1]
+        shared.sd_model.extra_generation_params.update(metadata)
+        cache[:] = entry
+        return result
 
     def setup_conds(self):
         prompts = prompt_parser.SdConditioning(self.prompts, width=self.width, height=self.height, distilled_cfg_scale=self.distilled_cfg_scale)
