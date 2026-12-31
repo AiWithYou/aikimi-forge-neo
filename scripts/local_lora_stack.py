@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 from pathlib import Path
 
 import gradio as gr
@@ -48,32 +49,62 @@ def _reset_rows(_params):
     return gr.update(value=[], visible="hidden")
 
 
+def _unrelated_file(source, target_name):
+    # A different basename rules out ordinary files, even if a parent link
+    # changed. Resolve links, Windows short names and uncertain cases as usual.
+    if (
+        source.name.casefold() == target_name
+        or source.suffix.casefold() != ".safetensors"
+        or not source.is_absolute()
+        or source.drive.startswith("\\\\")
+        or ":" in source.name
+    ):
+        return False
+    try:
+        info = os.lstat(source)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def _registered_alias(available_networks, path, multiple):
+    target_name = path.name.casefold()
+    for name, entry in available_networks.items():
+        source = Path(entry.filename)
+        if multiple and _unrelated_file(source, target_name):
+            continue
+        if source.resolve() == path:
+            return name
+    return None
+
+
 def apply_selections(processing, names, rows):
     import network
     import networks
 
-    settings = local_assets.lora_settings(names, rows)
+    settings = [item for item in local_assets.lora_settings(names, rows) if item["strength"] != 0]
     prompts = processing.prompt if isinstance(processing.prompt, list) else [processing.prompt]
     prompts = [*prompts, *processing.all_prompts]
     prompt_tags = re.findall(r"<lora:\s*([^:>]+?)\s*:", "\n".join(prompts))
     anima_paths = set(getattr(processing, "_anima_standard_lora_paths", ()))
     active = []
     seen = set()
+    used_aliases = set()
     for item in settings:
-        if item["strength"] == 0:
-            continue
         path = local_assets.local_path(item["name"], suffixes=(".safetensors",))
         if path in seen:
             raise ValueError("同じ実ファイルのLoRAを二重に選択できません。")
         seen.add(path)
         if path in anima_paths:
             raise ValueError(f"Anima欄とLoRA選択欄に同じファイルがあります: {path.name}")
-        alias = next(
-            (name for name, entry in networks.available_networks.items() if Path(entry.filename).resolve() == path),
-            None,
-        )
+        alias = _registered_alias(networks.available_networks, path, len(settings) > 1)
         if alias is None:
-            alias = "local_" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
+            local_name = "local_" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
+            if local_name not in networks.available_networks and local_name not in networks.available_network_aliases:
+                alias = local_name
+        if alias is None or alias in used_aliases:
+            raise ValueError(f"LoRAの登録名が重複しています。選び直してください: {path.name}")
+        used_aliases.add(alias)
         for tag in prompt_tags:
             known = networks.available_networks.get(tag) or networks.available_network_aliases.get(tag)
             if known and Path(known.filename).resolve() == path:
