@@ -1,4 +1,5 @@
 import importlib
+import json
 import logging
 import os.path
 from typing import TYPE_CHECKING
@@ -518,10 +519,14 @@ def forge_loader(sd: os.PathLike, additional_state_dicts: list[os.PathLike] = No
     if "xl" in repo_name and "rectified" in str(sd).lower():
         estimated_config.sampling_settings["RF"] = True
 
-    from diffusers import DiffusionPipeline
-
     local_path = os.path.join(HF, repo_name)
-    config: dict = DiffusionPipeline.load_config(local_path)
+    # Importing DiffusionPipeline just for the bundled index also initializes its optional quantizers.
+    index_path = os.path.join(local_path, "model_index.json")
+    try:
+        with open(index_path, encoding="utf-8") as stream:
+            config = json.load(stream)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise OSError(f"It looks like the config file at '{index_path}' is not a valid JSON file.") from exc
 
     huggingface_components = {}
     for component_name, v in config.items():
