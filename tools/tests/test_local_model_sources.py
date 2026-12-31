@@ -288,6 +288,53 @@ class WindowsFileVersionTests(unittest.TestCase):
         self.assertEqual(before[:2] + before[3:], after[:2] + after[3:])
         self.assertNotEqual(before[2], after[2])
 
+    def test_verified_rename_blocks_writes_until_the_new_stamp_is_stable(self):
+        from tools import aikimi_setup
+
+        before = aikimi_setup._repair_identity(self.path)
+        target = self.path.with_suffix(".installed")
+        alias = self.path.with_suffix(".link")
+        replace = os.replace
+        alias.hardlink_to(self.path)
+        self.sleep.reset_mock()
+
+        def publish(source, destination):
+            replace(source, destination)
+            self.changed = self.tick
+            with self.assertRaises(PermissionError):
+                target.write_bytes(b"other")
+
+        def attempt_write(seconds):
+            with self.assertRaises(PermissionError):
+                alias.write_bytes(b"other")
+            self.advance(seconds)
+            with self.assertRaises(PermissionError):
+                target.write_bytes(b"other")
+
+        self.sleep.side_effect = attempt_write
+        with patch.object(os, "replace", side_effect=publish):
+            published = aikimi_setup._replace_verified(self.path, target, before)
+        self.sleep.assert_called_once()
+        self.assertEqual(published, aikimi_setup._repair_identity(target))
+        self.assertEqual(target.read_bytes(), b"first")
+        target.write_bytes(b"other")
+
+    def test_verified_rename_checks_the_file_held_against_writes(self):
+        import _winapi
+
+        from tools import aikimi_setup
+
+        before = aikimi_setup._repair_identity(self.path)
+        target = self.path.with_suffix(".installed")
+        other = self.path.with_suffix(".other")
+        other.write_bytes(b"other")
+        os.utime(other, ns=(before[1], before[1]))
+        create = _winapi.CreateFile
+        with patch.object(_winapi, "CreateFile", side_effect=lambda path, *args: create(str(other), *args)):
+            self.assertIsNone(aikimi_setup._replace_verified(self.path, target, before))
+        self.assertEqual(target.read_bytes(), b"first")
+        other.write_bytes(b"again")
+
     def test_older_stamp_needs_one_read_and_no_wait(self):
         self.tick += 1
         self.assertEqual(local_assets.file_version(self.path)[2], self.changed)
