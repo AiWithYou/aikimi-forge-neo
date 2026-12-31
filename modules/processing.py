@@ -891,17 +891,11 @@ _overridden_modules: Optional[list[str]] = None
 
 def _capture_override_settings(overrides: dict[str, Any]) -> dict[str, Any]:
     """Capture effective values, including defaults omitted from config.json."""
-    captured = {
+    return {
         key: opts.data[key] if key in opts.data else opts.get_default(key)
         for key in overrides
         if key in opts.data_labels
     }
-    if "sd_model_checkpoint" in captured:
-        # Titles can change during generation when a hash becomes available.
-        original = sd_models.checkpoint_aliases.get(captured["sd_model_checkpoint"])
-        if original is not None:
-            captured["sd_model_checkpoint"] = original.filename
-    return captured
 
 
 def process_images(p: StableDiffusionProcessing) -> Processed:
@@ -911,6 +905,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
 
     request_overrides = dict(p.override_settings or {})
     stored_opts = _capture_override_settings(request_overrides)
+    original_checkpoint = sd_models.checkpoint_aliases.get(stored_opts.get("sd_model_checkpoint"))
     _vae_override = None
 
     try:
@@ -928,6 +923,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
             run_callbacks=False,
             save_config=False,
             allow_generation_module_override=True,
+            temporary_checkpoint=p.override_settings_restore_afterwards,
         )
 
         # load/reload model and manage prompt cache as needed
@@ -962,11 +958,18 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
         if p.scripts is not None:
             p.scripts.on_process_cleanup(p)
         # restore original options
-        if p.override_settings_restore_afterwards:
-            set_config(stored_opts, save_config=False, restore_checkpoint=True)
-        if _vae_override is not None:
-            sd_vae.restore_vae_weights()
-            _overridden_modules = None
+        try:
+            if p.override_settings_restore_afterwards:
+                if original_checkpoint is not None and opts.sd_model_checkpoint != stored_opts["sd_model_checkpoint"]:
+                    # Keep the original spelling unless the alias expired or now selects another file.
+                    current = sd_models.checkpoint_aliases.get(stored_opts["sd_model_checkpoint"])
+                    if current is None or current.filename != original_checkpoint.filename:
+                        stored_opts["sd_model_checkpoint"] = original_checkpoint.filename
+                set_config(stored_opts, save_config=False, temporary_checkpoint=True)
+        finally:
+            if _vae_override is not None:
+                sd_vae.restore_vae_weights()
+                _overridden_modules = None
 
     return res
 

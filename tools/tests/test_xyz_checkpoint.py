@@ -175,10 +175,80 @@ class XYZCheckpointTests(unittest.TestCase):
                     result = self.grid("X", [self.a.title])
                     self.assertEqual(self.selected, [self.a])
                     self.assertIs(sd_models.select_checkpoint(), self.b)
+                    self.assertEqual(shared.opts.sd_model_checkpoint, initial)
                     self.assertIn(f"Model hash: {self.a.shorthash}", result.infotexts[-1])
                     self.assertEqual(list(choices()), before)
                     self.assertIsNone(sd_models.get_closet_checkpoint_match(str(target)))
                     save.assert_not_called()
+
+    def test_an_unchanged_title_allows_other_overrides_with_frozen_checkpoint(self):
+        from modules.shared_cmd_options import cmd_opts
+
+        shared.opts.data.update(sd_model_checkpoint=self.a.title, CLIP_stop_at_last_layers=2)
+        self.p.override_settings.update(sd_model_checkpoint=self.a.title, CLIP_stop_at_last_layers=3)
+        with patch.object(cmd_opts, "freeze_specific_settings", "sd_model_checkpoint"):
+            processing.process_images(self.p)
+        self.assertEqual(self.selected, [self.a])
+        self.assertEqual(shared.opts.CLIP_stop_at_last_layers, 2)
+        self.assertEqual(shared.opts.sd_model_checkpoint, self.a.title)
+
+    def test_unchanged_frozen_selection_can_disappear_during_a_failed_generation(self):
+        from modules.shared_cmd_options import cmd_opts
+
+        shared.opts.data.update(sd_model_checkpoint=self.a.title, CLIP_stop_at_last_layers=2)
+        self.p.override_settings.update(sd_model_checkpoint=self.a.filename, CLIP_stop_at_last_layers=3)
+
+        def fail_after_removal(p):
+            self.assertEqual(shared.opts.CLIP_stop_at_last_layers, 3)
+            sd_models.checkpoint_aliases = {}
+            raise RuntimeError("aborted after removal")
+
+        with (
+            patch.object(cmd_opts, "freeze_specific_settings", "sd_model_checkpoint"),
+            patch.object(processing, "process_images_inner", fail_after_removal),
+            self.assertRaisesRegex(RuntimeError, "aborted after removal"),
+        ):
+            processing.process_images(self.p)
+        self.assertEqual(shared.opts.CLIP_stop_at_last_layers, 2)
+        self.assertEqual(shared.opts.sd_model_checkpoint, self.a.title)
+
+    def test_csv_can_use_an_already_registered_link_outside_the_model_roots(self):
+        target = self.root / "weights"
+        target.touch()
+        link = self.root / "external.ckpt"
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        with patch.object(sd_models.hashes, "sha256_from_cache", return_value="f" * 64):
+            model = sd_models.CheckpointInfo(str(link))
+        model.register()
+        self.grid("X", csv_value=xyz_grid.list_to_csv_string([model.filename]))
+        self.assertEqual(self.selected, [model])
+        self.assertEqual(shared.opts.sd_model_checkpoint, self.a.filename)
+        self.assertIsNone(sd_models.checkpoint_aliases.get(str(target)))
+
+    def test_persistent_override_keeps_the_regular_setting_path(self):
+        self.p.override_settings.update(sd_model_checkpoint=self.b.title)
+        self.p.override_settings_restore_afterwards = False
+        with patch.object(main_entry, "checkpoint_change", wraps=main_entry.checkpoint_change) as change:
+            processing.process_images(self.p)
+        change.assert_called_once_with(self.b.title, preset=None, save=False, refresh=False)
+        self.assertIs(sd_models.select_checkpoint(), self.b)
+
+    def test_reassigned_title_cannot_redirect_restoration_to_another_file(self):
+        shared.opts.data["sd_model_checkpoint"] = self.b.title
+        self.p.override_settings["sd_model_checkpoint"] = self.a.filename
+
+        def reassign_title(p):
+            cell = self.render_cell(p)
+            sd_models.checkpoint_aliases[self.b.title] = self.a
+            return cell
+
+        with patch.object(processing, "process_images_inner", reassign_title):
+            processing.process_images(self.p)
+        self.assertEqual(self.selected, [self.a])
+        self.assertIs(sd_models.select_checkpoint(), self.b)
 
     def test_failed_generation_restores_the_captured_path_and_other_options_after_removal(self):
         shared.opts.data["sd_model_checkpoint"] = self.b.title
