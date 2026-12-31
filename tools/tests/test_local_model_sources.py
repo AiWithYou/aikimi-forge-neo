@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -153,6 +154,19 @@ class HashCacheBatchTests(unittest.TestCase):
                 local_assets.file_identity(self.b)
         self.assertEqual(set(self.records()), {str(self.a)})
 
+    def test_unconfirmed_digest_is_not_reused_after_change_time_recovers(self):
+        version = local_assets.file_version(self.a)
+        weak = (*version[:2], None, version[3])
+        with (
+            patch.object(local_assets, "file_version", side_effect=[version, weak, weak]),
+            self.assertRaisesRegex(ValueError, "変更"),
+        ):
+            local_assets.file_identity(self.a)
+        self.assertFalse(self.cache.exists())
+        with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as read:
+            local_assets.file_identity(self.a)
+        read.assert_called_once()
+
     def test_missing_change_counter_bypasses_both_caches(self):
         with (
             patch.object(local_assets, "file_version", return_value=(self.a.stat().st_size, 0, None, 0)),
@@ -206,6 +220,111 @@ class HashCacheBatchTests(unittest.TestCase):
             replace.assert_called_once()
         self.assertEqual(set(result["components"]), {"text_encoder", "vae", "processor", "scheduler"})
         self.assertEqual(len(self.records()), 8)
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows file time APIs")
+class WindowsFileVersionTests(unittest.TestCase):
+    def setUp(self):
+        import ctypes
+
+        self.path = Path(self.enterContext(TemporaryDirectory())).resolve() / "model.safetensors"
+        self.path.write_bytes(b"first")
+        self.enterContext(patch.object(local_assets, "HASH_CACHE", self.path.with_suffix(".json")))
+        self.tick = self.changed = 100
+        kernel = ctypes.windll.kernel32
+        self.info = self.enterContext(patch.object(kernel, "GetFileInformationByHandleEx", side_effect=self.read_info))
+        self.clock = self.enterContext(patch.object(kernel, "GetSystemTimeAsFileTime", side_effect=self.read_clock))
+        self.sleep = self.enterContext(patch("time.sleep", side_effect=self.advance))
+        self.timer = self.enterContext(patch("time.monotonic", return_value=0.0))
+
+    def read_info(self, handle, kind, output, size):
+        output._obj.changed = self.changed
+        return 1
+
+    def read_clock(self, output):
+        output._obj.value = self.tick
+
+    def advance(self, seconds):
+        self.tick += 1
+
+    def overwrite(self):
+        original = self.path.stat()
+        self.path.write_bytes(b"other")
+        os.utime(self.path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.changed = self.tick
+
+    def test_same_tick_rewrite_cannot_register_old_digest(self):
+        before = local_assets.file_version(self.path)
+        digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.overwrite()
+        self.assertFalse(local_assets.record_file_digest(self.path, before, digest))
+        self.assertFalse(local_assets.HASH_CACHE.exists())
+        after = local_assets.file_version(self.path)
+        self.assertEqual(before[:2] + before[3:], after[:2] + after[3:])
+        self.assertEqual((before[2], after[2]), (100, 101))
+
+    def test_installer_cannot_reuse_verified_bytes_after_same_tick_rewrite(self):
+        from tools import aikimi_setup
+
+        before = aikimi_setup._repair_identity(self.path)
+        self.overwrite()
+        after = aikimi_setup._repair_identity(self.path)
+        self.assertEqual(len(before), 5)
+        self.assertEqual(before[:2] + before[3:], after[:2] + after[3:])
+        self.assertNotEqual(before[2], after[2])
+
+    def test_older_stamp_needs_one_read_and_no_wait(self):
+        self.tick += 1
+        self.assertEqual(local_assets.file_version(self.path)[2], self.changed)
+        self.info.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_wait_rechecks_both_stat_and_change_time_on_the_open_handle(self):
+        def update(seconds):
+            self.tick += 1
+            if self.tick == 101:
+                self.path.write_bytes(b"longer")
+                self.changed = self.tick
+
+        self.sleep.side_effect = update
+        with patch.object(os, "fstat", wraps=os.fstat) as read:
+            version = local_assets.file_version(self.path)
+        self.assertEqual(version[:3], (6, self.path.stat().st_mtime_ns, 101))
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(self.info.call_count, 3)
+        self.assertEqual(len({call.args[0].value for call in self.info.call_args_list}), 1)
+
+    def test_stalled_tick_never_supplies_a_cache_key(self):
+        from tools import aikimi_setup
+
+        self.sleep.side_effect = lambda _: self.assertLessEqual(self.sleep.call_count, 32)
+        before = local_assets.file_version(self.path)
+        self.assertIsNone(before[2])
+        self.info.assert_called_once()
+        self.assertFalse(local_assets.record_file_digest(self.path, before, "a" * 64))
+        self.sleep.reset_mock()
+        self.assertIsNone(aikimi_setup._repair_identity(self.path))
+
+    def test_continuous_updates_share_one_deadline(self):
+        def update(seconds):
+            self.assertLessEqual(self.sleep.call_count, 3)
+            self.timer.return_value += 0.012
+            self.advance(seconds)
+            self.changed = self.tick
+
+        self.sleep.side_effect = update
+        self.assertIsNone(local_assets.file_version(self.path)[2])
+
+    def test_late_wakeup_cannot_turn_a_timeout_into_a_cache_hit(self):
+        self.timer.side_effect = lambda: (self.tick - 100) * 0.040
+        self.assertIsNone(local_assets.file_version(self.path)[2])
+
+    def test_clock_failure_and_failed_reread_are_uncacheable(self):
+        self.clock.side_effect = OSError
+        self.assertIsNone(local_assets.file_version(self.path)[2])
+        self.clock.side_effect = self.read_clock
+        self.info.side_effect = lambda *args: self.read_info(*args) if self.tick == 100 else 0
+        self.assertIsNone(local_assets.file_version(self.path)[2])
 
 
 class LocalAssetsTests(unittest.TestCase):

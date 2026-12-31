@@ -282,38 +282,23 @@ def _display_url(value: str) -> str:
 _FileIdentity = tuple[int, int, int | None, int, int]
 
 
-def _windows_change_time(fd: int) -> int | None:
-    """Python's Windows ctime is the creation time, not NTFS ChangeTime."""
-    try:
-        import ctypes
-        import msvcrt
-
-        class FileBasicInfo(ctypes.Structure):
-            _fields_ = [
-                ("created", ctypes.c_longlong),
-                ("accessed", ctypes.c_longlong),
-                ("written", ctypes.c_longlong),
-                ("changed", ctypes.c_longlong),
-                ("attributes", ctypes.c_ulong),
-            ]
-
-        info = FileBasicInfo()
-        if ctypes.windll.kernel32.GetFileInformationByHandleEx(
-            ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0, ctypes.byref(info), ctypes.sizeof(info)
-        ):
-            return info.changed or None
-    except (AttributeError, ImportError, OSError, ValueError):
-        return None
-    return None
-
-
 def _file_identity(path: Path) -> _FileIdentity | None:
     if path.is_symlink() or not path.is_file():
         return None
     with path.open("rb") as stream:
-        fd = stream.fileno()
-        info = os.fstat(fd)
-        changed = _windows_change_time(fd) if os.name == "nt" else info.st_ctime_ns
+        if os.name == "nt":
+            if not __package__ and str(REPOSITORY_ROOT) not in sys.path:
+                sys.path.insert(0, str(REPOSITORY_ROOT))
+            try:
+                from modules_forge.file_stamp import file_stamp
+            except ModuleNotFoundError as error:
+                if error.name not in ("modules_forge", "modules_forge.file_stamp"):
+                    raise
+                return None  # A standalone copy must verify the bytes again.
+            info, changed = file_stamp(stream.fileno())
+        else:
+            info = os.fstat(stream.fileno())
+            changed = info.st_ctime_ns
         return info.st_size, info.st_mtime_ns, changed, info.st_ino, info.st_dev
 
 

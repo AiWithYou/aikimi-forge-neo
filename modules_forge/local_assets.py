@@ -15,6 +15,8 @@ from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
+from modules_forge.file_stamp import file_stamp
+
 ROOT = Path(__file__).resolve().parents[1]
 LIBRARY = ROOT / "models" / ".local-assets" / "library.json"
 HASH_CACHE = LIBRARY.with_name("hashes.json")
@@ -64,27 +66,8 @@ def read_header(path: Path) -> dict:
 
 
 def file_version(path: Path) -> tuple:
-    """Include NTFS ChangeTime: Python's Windows ctime is creation time."""
     with Path(path).open("rb") as stream:
-        stat = os.fstat(stream.fileno())
-        changed = stat.st_ctime_ns
-        if os.name == "nt":
-            import ctypes
-            import msvcrt
-
-            class FileBasicInfo(ctypes.Structure):
-                _fields_ = [(name, ctypes.c_longlong) for name in ("created", "accessed", "written", "changed")] + [
-                    ("attributes", ctypes.c_ulong)
-                ]
-
-            info = FileBasicInfo()
-            success = ctypes.windll.kernel32.GetFileInformationByHandleEx(
-                ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno())),
-                0,
-                ctypes.byref(info),
-                ctypes.sizeof(info),
-            )
-            changed = info.changed if success else None
+        stat, changed = file_stamp(stream.fileno())
     return stat.st_size, stat.st_mtime_ns, changed, stat.st_ino
 
 
@@ -185,6 +168,11 @@ def record_file_digest(path: Path, version: tuple, digest: str) -> bool:
     return True
 
 
+def _check_version(path: Path, version: tuple) -> None:
+    if version != file_version(path):
+        raise ValueError(f"確認中にファイルが変更されました。再実行してください: {path.name}")
+
+
 def _calculate_digest(path: str, *version, check_cancel=None) -> str:
     if check_cancel is not None:
         check_cancel()
@@ -212,7 +200,9 @@ def _calculate_digest(path: str, *version, check_cancel=None) -> str:
                 hasher.update(chunk)
             check_cancel()
             digest = hasher.hexdigest()
-    if version[2] is not None and tuple(version) == file_version(Path(path)):
+    if version[2] is not None:
+        # Reject an unconfirmed read before _digest can add it to the LRU.
+        _check_version(Path(path), version)
         _store_file_digest(path, version, digest, check_cancel=check_cancel)
     return digest
 
@@ -231,8 +221,7 @@ def file_identity(path: Path, *, check_cancel=None) -> dict:
     else:
         digest_fn = _digest if before[2] is not None else _digest.__wrapped__
         digest = digest_fn(str(path), *before)
-    if before != file_version(path):
-        raise ValueError(f"確認中にファイルが変更されました。再実行してください: {path.name}")
+    _check_version(path, before)
     if check_cancel is not None:
         check_cancel()
     return {"path": str(path), "size": before[0], "sha256": digest}
