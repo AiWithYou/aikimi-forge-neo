@@ -33,6 +33,7 @@ class HiresConditioningCacheTests(unittest.TestCase):
             "sd_models.py",
             {"loading_file_identity", "forge_model_reload"},
             model_data=self.data,
+            dynamic_args=SimpleNamespace(),
             select_checkpoint=lambda: self.data.forge_loading_parameters["checkpoint_info"],
             torch=SimpleNamespace(inference_mode=lambda: lambda fn: fn),
             _forge_model_reload=self.load_model,
@@ -63,8 +64,8 @@ class HiresConditioningCacheTests(unittest.TestCase):
             cached_c=[None] * 3, cached_uc=[None] * 3, cached_hr_c=[None] * 3, cached_hr_uc=[None] * 3,
         )
 
-    def load_model(self, key):
-        path = self.data.forge_loading_parameters["checkpoint_info"].filename
+    def load_model(self, key, parameters, selection):
+        path = parameters["checkpoint_info"].filename
         self.data.sd_model = SimpleNamespace(tag=path.read_bytes(), extra_generation_params={}, set_clip_skip=Mock())
         self.data.forge_hash = key
         return self.data.sd_model, True
@@ -77,10 +78,15 @@ class HiresConditioningCacheTests(unittest.TestCase):
     def generate(self, first, hires):
         self.data.forge_loading_parameters = self.parameters(first)
         self.reload()
-        self.data.forge_loading_parameters = self.parameters(hires)
-        self.reload()
-        # sample() restores the first-pass settings while the Hires model is still loaded.
-        self.data.forge_loading_parameters = self.parameters(first)
+        # Use the second model without modifying the configured first-pass settings.
+        params = self.parameters(hires)
+        selection = SimpleNamespace(
+            current=lambda: params["checkpoint_info"], verify_file=lambda info: self.assertIs(info, params["checkpoint_info"])
+        )
+        entry = SimpleNamespace(model_loading_parameters=lambda info, modules: dict(params, checkpoint_info=info))
+        with patch.dict("sys.modules", {"modules_forge.main_entry": entry}):
+            self.reload(selection=selection)
+        self.assertEqual(self.data.forge_loading_parameters["checkpoint_info"].filename, self.root / first)
         return self.conditions()
 
     def conditions(self):

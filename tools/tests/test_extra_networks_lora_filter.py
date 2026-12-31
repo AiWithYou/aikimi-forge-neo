@@ -87,27 +87,160 @@ class ExtraNetworksPageTests(unittest.TestCase):
         self.page.allowed_directories_for_previews = lambda: [str(self.root)]
         self.page.list_items = Mock(return_value=[self.item])
 
+    def publish_checkpoints(self, *entries):
+        self.sd_models.checkpoints_list = {item.title: item for item in entries}
+        aliases = self.sd_models.checkpoints_list.copy()
+        for item in entries:
+            aliases[item._abspath] = aliases[item._path_key] = item
+        self.sd_models.checkpoint_aliases = aliases
+
     def checkpoint_page(self, *models):
         checkpoints = {}
         for model in models:
+            model.parent.mkdir(parents=True, exist_ok=True)
             model.touch()
-            checkpoints[f"{model.name} [abc]"] = SimpleNamespace(
-                name_for_extra=model.stem, filename=str(model), sha256="abc123", shorthash="abc", metadata={}
+            short = "def" if f"{model.name} [abc]" in checkpoints else "abc"
+            title = f"{model.name} [{short}]"
+            checkpoints[title] = SimpleNamespace(
+                title=title,
+                name_for_extra=model.stem,
+                filename=str(model),
+                _abspath=str(model),
+                _path_key=os.path.normcase(str(model)),
+                sha256=short + "123",
+                shorthash=short,
+                metadata={},
             )
         module = load_definitions(
             ROOT / "modules/ui_extra_networks_checkpoints.py",
             {"ExtraNetworksPageCheckpoints"},
-            sd_models=SimpleNamespace(
-                checkpoints_list=checkpoints, checkpoint_aliases=checkpoints, model_path=str(self.root)
-            ),
+            sd_models=SimpleNamespace(model_path=str(self.root)),
             ui_extra_networks=self.module,
             shared=self.module.shared,
             os=os,
             html=html,
         )
         page = module.ExtraNetworksPageCheckpoints()
+        self.sd_models = module.sd_models
+        self.publish_checkpoints(*checkpoints.values())
         self.module.extra_pages.append(page)
         return page
+
+    def test_checkpoint_listing_keeps_the_pending_card_across_a_rehash(self):
+        first, second = self.root / "one.ckpt", self.root / "two.ckpt"
+        page = self.checkpoint_page(first, second)
+        create = page.create_item
+        calls = []
+
+        def extension(name, index=None, enable_filter=True, possible_directories=None):
+            calls.append(name)
+            return create(name, index, enable_filter, possible_directories)
+
+        page.create_item = extension
+        cards = page.list_items()
+        self.assertEqual(next(cards)["filename"], str(first))
+        old_title = "two.ckpt [abc]"
+        info = self.sd_models.checkpoints_list[old_title]
+        info.title, info.shorthash, info.sha256 = "two.ckpt [def]", "def", "def456"
+        self.publish_checkpoints(*self.sd_models.checkpoints_list.values())
+        remaining = list(cards)
+        self.assertEqual([card["filename"] for card in remaining], [str(second)])
+        self.assertEqual(remaining[0]["shorthash"], "def")
+        self.assertIn(html.escape(self.module.quote_js(str(second))), remaining[0]["onclick"])
+        self.assertEqual(calls, ["one.ckpt [abc]", info.title])
+        self.assertIsNone(create(old_title))
+        self.assertEqual(create(info.title, enable_filter=False)["filename"], str(second))
+
+    def test_checkpoint_listing_retries_when_a_rehash_retires_the_requested_title(self):
+        model = self.root / "changed.ckpt"
+        page = self.checkpoint_page(model)
+        create = page.create_item
+        info = self.sd_models.checkpoint_aliases[str(model)]
+
+        def rehash(*args, **kwargs):
+            info.title, info.shorthash, info.sha256 = "changed.ckpt [def]", "def", "def456"
+            self.publish_checkpoints(info)
+            return create(*args, **kwargs)
+
+        with patch.object(page, "create_item", side_effect=rehash) as hook:
+            self.assertEqual([card["shorthash"] for card in page.list_items()], ["def"])
+            self.assertEqual(hook.call_count, 2)
+
+        with patch.object(page, "create_item", return_value=None) as hide:
+            self.assertEqual(list(page.list_items()), [])
+            hide.assert_called_once()
+
+    def test_checkpoint_listing_omits_a_deleted_namesake_on_refresh(self):
+        first = self.root / "one" / "model.ckpt"
+        second = self.root / "two" / "model.ckpt"
+        page = self.checkpoint_page(first, second)
+        cards = page.list_items()
+        kept = next(cards)
+        self.assertEqual(kept["filename"], str(first))
+        second.unlink()
+        self.publish_checkpoints(self.sd_models.checkpoint_aliases[str(first)])
+        self.assertEqual(list(cards), [])
+        self.assertEqual(kept["_checkpoint_lookup_name"], str(first))
+        self.assertIn(html.escape(self.module.quote_js(str(first))), kept["onclick"])
+
+    def test_checkpoint_listing_revalidates_an_item_after_the_extension_returns(self):
+        model = self.root / "changed.ckpt"
+        page = self.checkpoint_page(model)
+        create = page.create_item
+        original = self.sd_models.checkpoint_aliases[str(model)]
+        replacement = SimpleNamespace(**(vars(original) | {"metadata": {"kind": "new"}}))
+
+        def replace(*args, **kwargs):
+            item = create(*args, **kwargs)
+            self.publish_checkpoints(replacement)
+            return item
+
+        with patch.object(page, "create_item", replace):
+            self.assertEqual(next(page.list_items())["metadata"], replacement.metadata)
+
+        def remove(*args, **kwargs):
+            item = create(*args, **kwargs)
+            self.publish_checkpoints()
+            return item
+
+        with patch.object(page, "create_item", remove):
+            self.assertEqual(list(page.list_items()), [])
+
+    def test_checkpoint_listing_accepts_an_equivalent_refresh_during_preview(self):
+        model = self.root / "kept.ckpt"
+        page = self.checkpoint_page(model)
+        create = page.create_item
+
+        def refresh(*args, **kwargs):
+            item = create(*args, **kwargs)
+            live = self.sd_models.checkpoint_aliases[str(model)]
+            self.publish_checkpoints(SimpleNamespace(**vars(live)))
+            return item
+
+        with patch.object(page, "create_item", side_effect=refresh) as hook:
+            self.assertEqual([item["filename"] for item in page.list_items()], [str(model)])
+            hook.assert_called_once()
+
+    def test_checkpoint_listing_rejects_a_transient_namesake(self):
+        model = self.root / "model.ckpt"
+        other = self.root / "other" / model.name
+        other.parent.mkdir()
+        other.touch()
+        page = self.checkpoint_page(model)
+        create = page.create_item
+        original = self.sd_models.checkpoint_aliases[str(model)]
+        alternative = SimpleNamespace(**(vars(original) | {
+            "filename": str(other), "_abspath": str(other), "_path_key": os.path.normcase(str(other)),
+        }))
+
+        def switch(*args, **kwargs):
+            self.publish_checkpoints(alternative)
+            item = create(*args, **kwargs)
+            self.publish_checkpoints(original)
+            return item
+
+        with patch.object(page, "create_item", side_effect=switch):
+            self.assertEqual(list(page.list_items()), [])
 
     def test_checkpoint_listing_reuses_metadata_and_preview_directories(self):
         names = ("custom", "legacy", "text", "plain")
@@ -144,12 +277,21 @@ class ExtraNetworksPageTests(unittest.TestCase):
                 for model in models:
                     item = page.items[model.stem]
                     modules = '["a.vae", "b.te"]' if model == models[0] else "null"
-                    onclick = html.escape(f'return selectCheckpoint("{model.name} [abc]", {modules})')
+                    onclick = html.escape(f"return selectCheckpoint({self.module.quote_js(str(model))}, {modules})")
                     self.assertEqual(pane.count(onclick), 2 if style == "Tree" else 1)
                     self.assertIn(page.create_item_html("txt2img", item, page.card_tpl), pane)
                     if style == "Tree":
                         path = os.path.relpath(model, self.root.parent)
                         self.assertIn(page.create_tree_file_item_html("txt2img", path, item), pane)
+
+    def test_single_card_uses_the_listed_path_if_the_display_name_is_an_ambiguous_alias(self):
+        target = self.root / "base [deadbeef].ckpt"
+        page = self.checkpoint_page(self.root / "base.ckpt", target)
+        self.sd_models.checkpoint_aliases[target.stem] = None
+        page.create_html("txt2img")
+        response = self.module.get_single_card(page.name, "txt2img", target.stem)
+        self.assertEqual(page.items[target.stem]["filename"], str(target))
+        self.assertIn(html.escape(self.module.quote_js(str(target))), json.loads(response.body)["html"])
 
     def test_single_checkpoint_card_refreshes_modules_and_description_using_lookup_name(self):
         model = self.root / "sample.safetensors"
@@ -165,14 +307,15 @@ class ExtraNetworksPageTests(unittest.TestCase):
         for request in read.call_args_list:
             self.assertIsNone(request.kwargs.get("lister"))
         card = json.loads(response.body)["html"]
-        self.assertIn(html.escape(f'return selectCheckpoint("{name}", ["new.vae"])'), card)
+        path_arg = self.module.quote_js(str(model))
+        self.assertIn(html.escape(f'return selectCheckpoint({path_arg}, ["new.vae"])'), card)
         self.assertIn('<span class="description">new</span>', card)
 
         # The uncached re-read must also update a previously created item.
         sidecar.write_text('{"vae_te": [], "description": "cleared"}', encoding="utf-8")
         item = page.items[name]
         page.read_user_metadata(item, use_cache=False)
-        self.assertEqual(item["onclick"], html.escape(f'return selectCheckpoint("{name}", null)'))
+        self.assertEqual(item["onclick"], html.escape(f"return selectCheckpoint({path_arg}, null)"))
         self.assertEqual(item["description"], "cleared")
 
     def test_item_renderers_reuse_an_explicitly_empty_directory_list(self):

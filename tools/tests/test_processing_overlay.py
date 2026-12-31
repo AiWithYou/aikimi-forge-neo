@@ -106,49 +106,21 @@ class OverrideSettingsTests(unittest.TestCase):
 
 class HiresModuleSwitchTests(unittest.TestCase):
     def test_unspecified_modules_keep_the_current_choices(self):
-        with patch.object(processing.main_entry, "modules_change") as modules_change:
-            self.assertFalse(processing._change_hires_modules_if_needed(None))
+        with patch.object(processing.main_entry, "resolve_loading_modules") as resolve:
+            self.assertIsNone(processing._hires_loading_modules(None))
+            self.assertIsNone(processing._hires_loading_modules(["Use same choices"]))
+        resolve.assert_not_called()
 
-        modules_change.assert_not_called()
-
-    def test_empty_modules_select_the_builtin_hires_vae(self):
-        with patch.object(
-            processing.main_entry,
-            "modules_change",
-            return_value=True,
-        ) as modules_change:
-            self.assertTrue(processing._change_hires_modules_if_needed([]))
-
-        modules_change.assert_called_once_with(
-            [],
-            preset=None,
-            save=False,
-            refresh=False,
-        )
-
-    def test_same_choices_marker_keeps_the_current_choices(self):
-        with patch.object(processing.main_entry, "modules_change") as modules_change:
-            self.assertFalse(
-                processing._change_hires_modules_if_needed(["Use same choices"])
-            )
-
-        modules_change.assert_not_called()
-
-    def test_explicit_modules_request_a_temporary_switch(self):
-        selected = ["qwen_image_vae.safetensors", "qwen3vl_4b.safetensors"]
-        with patch.object(
-            processing.main_entry,
-            "modules_change",
-            return_value=True,
-        ) as modules_change:
-            self.assertTrue(processing._change_hires_modules_if_needed(selected))
-
-        modules_change.assert_called_once_with(
-            selected,
-            preset=None,
-            save=False,
-            refresh=False,
-        )
+    def test_explicit_modules_and_builtin_vae_are_resolved_without_updating_settings(self):
+        for selected in ([], ["qwen_image_vae.safetensors", "qwen3vl_4b.safetensors"]):
+            with (
+                self.subTest(selected=selected),
+                patch.object(processing.main_entry, "resolve_loading_modules", return_value=selected) as resolve,
+                patch.object(processing.opts, "set") as update,
+            ):
+                self.assertEqual(processing._hires_loading_modules(selected), selected)
+                resolve.assert_called_once_with(selected)
+                update.assert_not_called()
 
 
 if __name__ == "__main__":

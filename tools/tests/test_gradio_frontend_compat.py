@@ -21,6 +21,54 @@ from modules.aikimi_security.gradio_file_guard import install_gradio_file_url_gu
 
 
 class GradioFrontendCompatibilityTests(unittest.TestCase):
+    def test_module_input_routes_serve_verified_assets_without_changing_the_wheel(self):
+        module = gradio_frontend_compat
+        directory = Path(gradio.__file__).resolve().parent / "templates/frontend/assets"
+        originals = {name: (directory / name).read_bytes() for name in ("Index-B9iPztGM.js", "Blocks-IWJfIfJH.js")}
+        client = TestClient(module.create_gradio_compatibility_app(module.build_patched_tabs_asset()))
+        for filename, source in originals.items():
+            with self.subTest(filename=filename):
+                url = f"/assets/{filename}"
+                response = client.get(url)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotEqual(response.content, source)
+                self.assertEqual((directory / filename).read_bytes(), source)
+                etag = f'"{hashlib.sha256(response.content).hexdigest()}"'
+                self.assertEqual(response.headers["etag"], etag)
+                head = client.head(url)
+                self.assertEqual(head.status_code, 200)
+                self.assertEqual(head.content, b"")
+                self.assertEqual(head.headers["content-length"], str(len(response.content)))
+                self.assertEqual(client.get(url, headers={"If-None-Match": etag}).status_code, 304)
+
+    def test_module_input_assets_reject_version_hash_and_snippet_drift(self):
+        module = gradio_frontend_compat
+        directory = Path(gradio.__file__).resolve().parent / "templates/frontend/assets"
+        for _, filename, digest, edits in module._MODULE_INPUT_ASSETS:
+            source = (directory / filename).read_bytes()
+            with (
+                patch.object(gradio, "__version__", "6.18.0"),
+                self.assertRaises(module.GradioFrontendCompatibilityError),
+            ):
+                module._build_module_input_asset(filename, digest, edits)
+            with (
+                patch.object(Path, "read_bytes", return_value=source + b" "),
+                self.assertRaisesRegex(module.GradioFrontendCompatibilityError, "audited SHA-256"),
+            ):
+                module._build_module_input_asset(filename, digest, edits)
+            for snippet, _ in edits:
+                self.assertEqual(source.count(snippet), 1)
+                for copies in (0, 2):
+                    changed = source.replace(snippet, snippet * copies, 1)
+                    with (
+                        self.subTest(filename=filename, snippet=snippet, copies=copies),
+                        patch.object(Path, "read_bytes", return_value=changed),
+                        self.assertRaisesRegex(
+                            module.GradioFrontendCompatibilityError, "snippet was not found exactly once"
+                        ),
+                    ):
+                        module._build_module_input_asset(filename, hashlib.sha256(changed).hexdigest(), edits)
+
     def test_prepared_app_can_render_startup_responses_without_orjson(self):
         app = gradio_frontend_compat.create_gradio_compatibility_app(gradio_frontend_compat.build_patched_tabs_asset())
         response = app.router.default_response_class({"ready": True, "text": "起動"})

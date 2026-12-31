@@ -1235,6 +1235,33 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
                         self.main_entry.resolve_generation_module_values([value])
                     self.assertEqual(caught.exception.reason, reason)
 
+    def test_hires_uses_registered_modules_without_importing_files(self):
+        from modules_forge import local_assets
+
+        with TemporaryDirectory() as directory:
+            models = Path(directory) / "models"
+            vae = models / "VAE"
+            vae.mkdir(parents=True)
+            known = vae / "selected.safetensors"
+            other = models.parent / "other.safetensors"
+            known.touch()
+            other.touch()
+            resolve = self.main_entry.resolve_loading_modules
+            with (
+                mock.patch.object(self.main_entry.paths, "models_path", str(models)),
+                mock.patch.object(local_assets, "remember") as remember,
+            ):
+                self.assertEqual(resolve([]), [])
+                with self.subTest("startup"):
+                    self.assertEqual(resolve([known.name]), [str(known.resolve())])
+                self.main_entry.ensure_module_registry()
+                self.assertEqual(resolve([f'"{known.resolve()}"']), [str(known.resolve())])
+                with self.assertRaises(self.main_entry.ModuleResolutionError):
+                    resolve([str(other.resolve())])
+                remember.assert_not_called()
+            self.assertFalse(self.opts.set_calls)
+            self.assertFalse(self.opts.save_calls)
+
     def test_generation_override_lazily_builds_registry_for_api_only_startup_once(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1354,7 +1381,7 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
             )
             self.assertEqual(self.opts.data["forge_unet_storage_dtype"], "float8-e4m3fn")
             self.assertEqual(self.opts.data["forge_preset"], "krea")
-            self.assertEqual(self.opts.data["sd_model_checkpoint"], "other.safetensors")
+            self.assertEqual(self.opts.data["sd_model_checkpoint"], os.path.abspath("other.safetensors"))
             self.assertEqual(self.opts.save_calls, ["config.json"])
             self.assertEqual(
                 refresh.call_args_list,
@@ -1452,7 +1479,7 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
         with mock.patch.object(self.main_entry, "refresh_model_loading_parameters") as refresh:
             changed = self.main_entry.checkpoint_change("model.safetensors", "krea")
         self.assertTrue(changed)
-        self.assertEqual(self.opts.data["forge_checkpoint_krea"], "model.safetensors")
+        self.assertEqual(self.opts.data["forge_checkpoint_krea"], os.path.abspath("model.safetensors"))
         self.assertEqual(self.opts.save_calls, ["config.json"])
         refresh.assert_not_called()
 

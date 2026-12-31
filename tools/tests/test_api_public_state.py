@@ -884,6 +884,18 @@ class OptionUpdateTests(unittest.TestCase):
         self.fake_main_entry.refresh_model_loading_parameters.assert_called_once_with()
         self.options.save.assert_not_called()
 
+    def test_generation_restores_captured_module_paths_without_importing_them_again(self):
+        request = {"forge_additional_modules": [PRIVATE_WINDOWS_PATH]}
+        self.options.data["forge_additional_modules"] = ["one-shot.safetensors"]
+        patches = self.runtime_patches()
+        with patches[0], patches[1], patches[2], patches[3]:
+            changed = self.sysinfo.set_config(request, save_config=False)
+        self.assertEqual(changed, ["forge_additional_modules"])
+        self.assertEqual(self.options.data["forge_additional_modules"], [PRIVATE_WINDOWS_PATH])
+        self.fake_main_entry.modules_change.assert_not_called()
+        self.fake_main_entry.refresh_model_loading_parameters.assert_called_once_with()
+        self.options.save.assert_not_called()
+
     def test_generation_boundary_validates_later_keys_before_module_change(self):
         request = {
             "forge_additional_modules": ["safe-selector.safetensors"],

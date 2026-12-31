@@ -269,14 +269,18 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
         return False
 
     refiner_checkpoint_info: sd_models.CheckpointInfo = cfg_denoiser.p.refiner_checkpoint_info
-    if refiner_checkpoint_info is None or shared.sd_model.sd_checkpoint_info == refiner_checkpoint_info:
+    if refiner_checkpoint_info is None:
         return False
 
     if getattr(cfg_denoiser.p, "enable_hr", False):
         print("\n\n[Error]Refiner does not support Hires. fix\n\n")
         return False
 
-    cfg_denoiser.p.extra_generation_params["Refiner"] = refiner_checkpoint_info.short_title
+    selection = cfg_denoiser.p.refiner_selection
+    refiner_checkpoint_info = selection.current()
+    if selection.is_loaded(shared.sd_model):
+        return False
+
     cfg_denoiser.p.extra_generation_params["Refiner switch at"] = refiner_switch_at
 
     if opts.refiner_fast_sd:
@@ -294,6 +298,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
         )
         from backend.utils import load_torch_file
 
+        cfg_denoiser.p.extra_generation_params["Refiner"] = selection.verify_switch(refiner_checkpoint_info)
         for i, loaded_models in enumerate(current_loaded_models):
             if isinstance(loaded_models.model, UnetPatcher):
                 idx = i
@@ -305,6 +310,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
         model = sd_model.forge_objects.unet.model.diffusion_model
 
+        selection.verify_file(refiner_checkpoint_info)
         sd, metadata = load_torch_file(refiner_checkpoint_info.filename, return_metadata=True)
         sd, metadata = convert_quantization(sd, metadata)
         sd = preprocess_state_dict(sd)
@@ -313,16 +319,24 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
         sd = try_filter_state_dict(sd, guess.unet_key_prefix)
 
+        selection.verify_file(refiner_checkpoint_info)
         main_entry.logger.info("Reloading state_dict...")
-        ORIGINAL_CHECKPOINT = shared.sd_model.sd_checkpoint_info.filename
-        load_state_dict(model, sd, ignore_start="llm")
+        try:
+            ORIGINAL_CHECKPOINT = shared.sd_model.sd_checkpoint_info.filename
+            load_state_dict(model, sd, ignore_start="llm")
 
-        if refiner_checkpoint_info.filename.lower().endswith(".gguf"):
+            if refiner_checkpoint_info.filename.lower().endswith(".gguf"):
 
-            from backend.memory_management import bake_gguf_model
+                from backend.memory_management import bake_gguf_model
 
-            sd_model.forge_objects.unet.model.gguf_baked = False
-            sd_model.forge_objects.unet.model = bake_gguf_model(sd_model.forge_objects.unet.model)
+                sd_model.forge_objects.unet.model.gguf_baked = False
+                sd_model.forge_objects.unet.model = bake_gguf_model(sd_model.forge_objects.unet.model)
+            selection.verify_file(refiner_checkpoint_info)
+        except Exception:
+            # A failed in-place copy can leave a mix of both sets of weights.
+            sd_models.model_data.forge_hash = ""
+            ORIGINAL_CHECKPOINT = None
+            raise
 
         # 1. reset the current_lora_hash so networks.py load_networks() parse the LoRA again
         sd_model.current_lora_hash = str([])
@@ -341,21 +355,15 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
     sampling_cleanup(shared.sd_model.forge_objects.unet)
 
-    original_checkpoint = getattr(shared.opts, "sd_model_checkpoint")
-    checkpoint_changed = main_entry.checkpoint_change(refiner_checkpoint_info.short_title, preset=None, save=False, refresh=False)
-    if not checkpoint_changed:
-        return False
-
     # A skip while rebuilding conditioning can leave model_wrap unset.
     cfg_denoiser._refiner_checkpoint_changed = True
     del cfg_denoiser.model_wrap
-
     try:
         dynamic_args.loading_refiner = True
-        main_entry.refresh_model_loading_parameters()
-        sd_models.forge_model_reload()
+        loaded, _ = sd_models.forge_model_reload(selection=selection)
+        cfg_denoiser.p.refiner_checkpoint_info = loaded.sd_checkpoint_info
+        cfg_denoiser.p.extra_generation_params["Refiner"] = loaded.sd_checkpoint_info.infotext_title()
     finally:
-        main_entry.checkpoint_change(original_checkpoint, preset=None, save=False, refresh=True)
         dynamic_args.loading_refiner = False
 
     if not cfg_denoiser.p.disable_extra_networks:
