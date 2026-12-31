@@ -134,6 +134,7 @@ class OutputFolderTests(unittest.TestCase):
         image_from_gallery = load_function("modules/infotext_utils.py", "image_from_url_text", namespace)
         send_namespace = {
             "gr": gr,
+            "json": json,
             "ParamBinding": SimpleNamespace,
             "paste_fields": {},
             "image_from_url_text": image_from_gallery,

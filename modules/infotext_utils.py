@@ -167,22 +167,26 @@ def _connect_paste_params_buttons(binding: ParamBinding):
     dest_width: gr.Slider = next(iter([field for field, name in fields if name == "Size-1"] if fields else []), None)
     dest_height: gr.Slider = next(iter([field for field, name in fields if name == "Size-2"] if fields else []), None)
 
+    is_gallery = isinstance(binding.source_image_component, gr.Gallery)
+    gallery_js = None
+    if is_gallery:
+        gallery_id = json.dumps(binding.source_image_component.elem_id)
+        gallery_js = f"(gallery) => extract_image_from_gallery(gallery, {gallery_id})"
+
     if binding.source_image_component and dest_image:
         need_dimensions: bool = binding.tabname != "inpaint" and (dest_width and dest_height)
 
-        if isinstance(binding.source_image_component, gr.Gallery):
+        if is_gallery:
             func = send_image_and_dimensions if need_dimensions else image_from_url_text
-            jsfunc = "extract_image_from_gallery"
         else:
             func = send_image_and_dimensions if need_dimensions else lambda x: x
-            jsfunc = None
 
         binding.paste_button.click(
             fn=func,
             inputs=[binding.source_image_component],
             outputs=[dest_image, dest_width, dest_height] if need_dimensions else [dest_image],
             show_progress=False,
-            js=jsfunc,
+            js=gallery_js,
         )
 
     if binding.source_text_component is not None and fields is not None:
@@ -196,7 +200,7 @@ def _connect_paste_params_buttons(binding: ParamBinding):
             *binding.paste_field_names,
         ]
 
-        if isinstance(binding.source_image_component, gr.Gallery) and shared.opts.send_image_info_not_ui:
+        if is_gallery and shared.opts.send_image_info_not_ui:
 
             def read_infotext(x: Any, paste_fields: list[tuple]) -> list[gr.update]:
                 image: Image.Image = x if isinstance(x, Image.Image) else image_from_url_text(x)
@@ -220,7 +224,7 @@ def _connect_paste_params_buttons(binding: ParamBinding):
                 fn=partial(read_infotext, paste_fields=[(field, name) for field, name in fields if name in paste_field_names]),
                 inputs=[binding.source_image_component],
                 outputs=[field for field, name in fields if name in paste_field_names],
-                js="extract_image_from_gallery",
+                js=gallery_js,
                 show_progress=False,
             ).then(fn=None, _js=f"switch_to_{binding.tabname}")
 
