@@ -344,7 +344,8 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
     try:
         dynamic_args.loading_refiner = True
         main_entry.refresh_model_loading_parameters()
-        sd_models.forge_model_reload()
+        loaded, _ = sd_models.forge_model_reload()
+        cfg_denoiser.p.extra_generation_params["Refiner"] = loaded.sd_checkpoint_info.infotext_title()
     finally:
         main_entry.checkpoint_change(original_checkpoint, preset=None, save=False, refresh=True)
         dynamic_args.loading_refiner = False

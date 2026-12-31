@@ -3,7 +3,7 @@ import torch
 
 from modules import scripts, shared
 from modules.infotext_utils import PasteField
-from modules_forge.main_entry import checkpoint_from_infotext, on_refresh_checkpoint
+from modules_forge.main_entry import checkpoint_from_infotext, on_refresh_checkpoint, refresh_checkpoint_selection
 from modules.ui_components import InputAccordion
 
 
@@ -19,12 +19,12 @@ class ScriptRefiner(scripts.ScriptBuiltinUI):
         return scripts.AlwaysVisible if shared.opts.show_refiner else None
 
     @classmethod
-    def refresh_checkpoints(cls):
+    def refresh_checkpoints(cls, current="None"):
         from modules.shared_items import list_checkpoint_tiles
 
         ckpt_list = list_checkpoint_tiles(shared.opts.sd_checkpoint_dropdown_use_short)
         cls.ckpts = ["None"] + ckpt_list
-        return gr.update(choices=cls.ckpts)
+        return refresh_checkpoint_selection(current, cls.ckpts)
 
     def ui(self, is_img2img):
         self.refresh_checkpoints()
@@ -37,7 +37,7 @@ class ScriptRefiner(scripts.ScriptBuiltinUI):
                     elem_id=self.elem_id("checkpoint"),
                     choices=self.ckpts,
                 )
-                on_refresh_checkpoint(self.refresh_checkpoints, outputs=[refiner_checkpoint])
+                on_refresh_checkpoint(self.refresh_checkpoints, inputs=[refiner_checkpoint], outputs=[refiner_checkpoint])
             with gr.Row():
                 refiner_switch_at = gr.Slider(
                     value=0.875,

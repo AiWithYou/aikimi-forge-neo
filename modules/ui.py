@@ -269,11 +269,13 @@ def _create_generation_interfaces(txt2img, img2img):
 
                                     hr_additional_modules = gr.Dropdown(label="Hires VAE / Text Encoder", elem_id="hr_vae_te", choices=modules_list, value=["Use same choices"], multiselect=True, scale=3)
 
-                                    def refresh_model_and_modules():
+                                    def refresh_model_and_modules(current):
                                         checkpoints_list, modules_list = _refresh_models()
-                                        return gr.update(choices=checkpoints_list), gr.update(choices=modules_list)
+                                        return main_entry.refresh_checkpoint_selection(current, checkpoints_list), gr.update(choices=modules_list)
 
-                                    main_entry.on_refresh_checkpoint(refresh_model_and_modules, outputs=[hr_checkpoint_name, hr_additional_modules])
+                                    main_entry.on_refresh_checkpoint(
+                                        refresh_model_and_modules, inputs=[hr_checkpoint_name], outputs=[hr_checkpoint_name, hr_additional_modules]
+                                    )
 
                                 with FormRow(elem_id="txt2img_hires_fix_row3b", variant="compact", visible=shared.opts.hires_fix_show_sampler) as hr_sampler_container:
                                     hr_sampler_name = gr.Dropdown(label="Hires sampling method", elem_id="hr_sampler", choices=["Use same sampler"] + sd_samplers.visible_sampler_names(), value="Use same sampler")

@@ -37,6 +37,8 @@ _pending_registrations: dict[str, "CheckpointInfo | None"] | None = None
 class _CheckpointList(dict):
     """Remember hash/name collisions only while that literal filename is still listed."""
 
+    extensions = (".ckpt", ".safetensors", ".gguf")
+
     @staticmethod
     def checksum_base(name):
         if len(name) in (8, 10, 64) and all(c in "0123456789abcdefABCDEF" for c in name):
@@ -213,15 +215,20 @@ class CheckpointInfo:
         aliases = checkpoint_aliases
         if use_short and aliases.get(self.short_title) is self:
             return self.short_title
+        if self.shorthash and aliases.get(self.title) is self:
+            return self.title
         return self.name if aliases.get(self.name) is self else self.filename
 
     def infotext_title(self):
-        # A disambiguated dropdown value may contain a private directory path.
-        aliases = checkpoint_aliases
+        # Never save the absolute path used to disambiguate a dropdown.
+        if self.shorthash:
+            if checkpoint_aliases.get(self.short_title) is self:
+                return self.short_title
+        elif _CheckpointList.checksum_base(self.short_title) is None and not self.short_title.lower().endswith(_CheckpointList.extensions):
+            return self.short_title
         basename = os.path.basename(self.filename)
-        if aliases.get(self.short_title) is not self and get_closet_checkpoint_match(basename) is self:
-            return basename
-        return self.short_title
+        title = f"{basename} [{self.shorthash}]" if self.shorthash else basename
+        return title if get_closet_checkpoint_match(title, from_infotext=True) is self else self.short_title
 
     def __str__(self):
         return str(dict(filename=self.filename, hash=self.hash))
@@ -379,13 +386,29 @@ def match_checkpoint_to_name(name):
     return name
 
 
-def get_closet_checkpoint_match(search_string):
+def get_closet_checkpoint_match(search_string, *, from_infotext=False):
     if not search_string:
         return None
 
     with _checkpoint_lock:
         aliases, listed = checkpoint_aliases, checkpoints_list
-    if search_string in aliases:
+    if from_infotext:
+        # A pasted name has no directory context. A new file at the root must
+        # not take precedence over the earlier file in a subdirectory.
+        name = _CheckpointList.checksum_base(search_string)
+        info = aliases.get(search_string)
+        if name is None:
+            if os.path.basename(search_string) == search_string and search_string.lower().endswith(_CheckpointList.extensions):
+                files = [i for i in listed.values() if os.path.basename(i.filename) == search_string]
+                if len(files) == 1 and aliases.get(search_string, files[0]) is files[0]:
+                    return files[0]
+                return None
+            return info
+        if not name:
+            return info if info and search_string in (info.hash, info.shorthash, info.sha256) else None
+        if info and info.shorthash and search_string in (info.title, info.short_title):
+            return info
+    elif search_string in aliases:
         return aliases[search_string]
     if os.path.isabs(search_string):
         return aliases.get(os.path.normcase(os.path.abspath(search_string)))
@@ -406,15 +429,26 @@ def get_closet_checkpoint_match(search_string):
     if name != search_string:
         # A move can invalidate the path-based cache. Match the full filename
         # and the recorded checksum before considering a unique old name.
+        suffix = query[len(name):]
+        if checksum_base:
+            # The relative directory can change. A real checksum must still
+            # refer to the same filename and may never contradict a known SHA.
+            filename = os.path.basename(name)
+            matches = [
+                info for info in listed.values()
+                if filename in (os.path.basename(info.filename), info.name_for_extra) and info.name + suffix in info.ids
+            ]
+            if matches or from_infotext:
+                return matches[0] if len(matches) == 1 else None
         candidates = [
             info for info in listed.values()
             if info.name == name or info.name.endswith(os.sep + name) or info.name_for_extra == name
         ]
-        if not candidates:
+        if len(candidates) != 1:
             return None
-        suffix = search_string[len(name):]
-        matches = [info for info in candidates if info.name + suffix in info.ids] or candidates
-        return matches[0] if len(matches) == 1 else None
+        if checksum_base and len(suffix) == len(" [0123456789]") and candidates[0].shorthash:
+            return None
+        return candidates[0]
 
     # Hashes change the title length. They cannot disambiguate a bare filename.
     suffix = os.sep + name

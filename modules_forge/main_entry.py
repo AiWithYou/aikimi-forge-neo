@@ -441,16 +441,24 @@ _refresh_callbacks = []
 def checkpoint_from_infotext(title, default):
     if not title or title == default:
         return title
-    info = sd_models.get_closet_checkpoint_match(title)
+    info = sd_models.get_closet_checkpoint_match(title, from_infotext=True)
     if info is None:
-        # Returning Python None would leave the previous Refiner selected.
-        return title if default == "Use same checkpoint" else default
+        # Returning Python None would leave the previous checkpoint selected.
+        return default
     short = shared.opts.sd_checkpoint_dropdown_use_short
     value = info.tile(short)
-    if short and info.shorthash:
+    if info.shorthash:
         # The hash may have changed since the dropdown was populated.
-        return gr.update(value=value, choices=[default, *sd_models.checkpoint_tiles(True)])
+        return gr.update(value=value, choices=[default, *sd_models.checkpoint_tiles(short)])
     return value
+
+
+def refresh_checkpoint_selection(current, choices):
+    if current in choices:
+        return gr.update(choices=choices, value=current)
+    info = sd_models.get_closet_checkpoint_match(current, from_infotext=True)
+    value = info.tile(shared.opts.sd_checkpoint_dropdown_use_short) if info is not None else choices[0]
+    return gr.update(choices=choices, value=value if value in choices else choices[0])
 
 
 def on_refresh_checkpoint(callback, inputs=None, outputs=None):

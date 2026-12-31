@@ -1513,14 +1513,16 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
             reload = True
 
         if self.hr_checkpoint_name and self.hr_checkpoint_name != "Use same checkpoint":
-            checkpoint_changed = main_entry.checkpoint_change(self.hr_checkpoint_name, preset=None, save=False, refresh=False)
+            checkpoint_changed = main_entry.checkpoint_change(self.hr_checkpoint_info.filename, preset=None, save=False, refresh=False)
             if checkpoint_changed:
                 reload = True
 
         if reload:
             try:
                 main_entry.refresh_model_loading_parameters()
-                sd_models.forge_model_reload()
+                loaded, _ = sd_models.forge_model_reload()
+                if self.hr_checkpoint_info is not None:
+                    self.extra_generation_params["Hires checkpoint"] = loaded.sd_checkpoint_info.infotext_title()
             finally:
                 main_entry.modules_change(fp_additional_modules, preset=None, save=False, refresh=False)
                 main_entry.checkpoint_change(fp_checkpoint, preset=None, save=False, refresh=False)
