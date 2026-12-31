@@ -124,6 +124,8 @@
         const root = e.target.closest?.(canvasSelector);
         const control = e.target.closest?.('.qoc-h, .qoc-picture');
         if (!root || !control || e.button !== 0 || !states.has(root)) return;
+        // Until release, only the first pointer may commit or cancel this layout.
+        if (drag?.root.isConnected) { e.preventDefault(); return; }
         const st = states.get(root);
         const mode = control.dataset.h || 'move', g = geometry(st);
         drag = {root, control, pointer: e.pointerId, mode, x: e.clientX, y: e.clientY,
@@ -186,7 +188,7 @@
     }, true);
     document.addEventListener('click', e => {
         const button = e.target.closest?.('#qwen21-outpaint-canvas .qoc button');
-        if (!button || button.classList.contains('qoc-h') || button.classList.contains('qoc-picture')) return;
+        if (drag || !button || button.classList.contains('qoc-h') || button.classList.contains('qoc-picture')) return;
         const root = button.closest('.qoc'), st = states.get(root);
         if (!st) return;
         const g = geometry(st);
@@ -212,6 +214,7 @@
         }
         const button = e.target.closest?.('#qwen21-outpaint-canvas .qoc-h, #qwen21-outpaint-canvas .qoc-picture');
         if (!button || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+        if (drag) { e.preventDefault(); return; }
         const root = button.closest('.qoc'), st = states.get(root), mode = button.dataset.h || 'move';
         if (!st) return;
         const step = e.shiftKey ? 128 : 32;

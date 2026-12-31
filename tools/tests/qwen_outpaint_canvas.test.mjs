@@ -32,8 +32,12 @@ function editor(pads = [128, 128, 128, 128]) {
     });
     window.qwen21OutpaintMargins(pads, true);
     hooks.load();
-    const pointer = (name, x = 0, y = 0) => events[name]({target, button: 0, pointerId: 1, clientX: x, clientY: y, preventDefault() {}});
+    const pointer = (name, x = 0, y = 0, pointerId = 1) => events[name]({target, button: 0, pointerId, clientX: x, clientY: y, preventDefault() {}});
     return {pointer, output, input, root, hooks, control, frame,
+        reset() {
+            const button = {dataset: {action: 'reset'}, classList: classes, closest: () => root};
+            events.click({target: {closest: () => button}});
+        },
         canClick(id = '#qwen21-outpaint-stitch') {
             let allowed = true;
             capture.click?.({target: {closest: selector => selector === id}, preventDefault() {}, stopImmediatePropagation() {allowed = false;}});
@@ -44,6 +48,47 @@ function editor(pads = [128, 128, 128, 128]) {
         key: (key, focused = true) => events.keydown({target: {closest: () => focused ? control : null}, key, shiftKey: false, preventDefault() {}}),
     };
 }
+
+test('a second pointer cannot take over the drag or change what cancel restores', () => {
+    const e = editor();
+    e.control.dataset.h = 'e';
+    const before = e.output.textContent;
+    e.pointer('pointerdown'); e.pointer('pointermove', 96);
+    assert.notEqual(e.output.textContent, before);
+    delete e.control.dataset.h; // A second finger starts moving the picture.
+    e.pointer('pointerdown', 0, 0, 2); e.pointer('pointercancel', 0, 0, 2);
+    assert.ok(!e.canClick());
+    e.pointer('pointercancel');
+    assert.equal(e.input.value, undefined);
+    assert.equal(e.output.textContent, before);
+    assert.ok(e.canClick());
+});
+
+test('a keyboard edit during a drag cannot submit a margin that Escape then rolls back', () => {
+    const e = editor([128, 128, 96, 128]);
+    const before = e.output.textContent;
+    e.control.dataset.h = 'e';
+    e.pointer('pointerdown');
+    e.key('ArrowRight'); e.key('Escape'); e.pointer('pointerup');
+    assert.equal(e.input.value, undefined);
+    assert.equal(e.output.textContent, before);
+    assert.ok(e.canClick());
+    e.key('ArrowRight');
+    assert.deepEqual(e.pads(), [128, 128, 128, 128]);
+    assert.ok(!e.canClick());
+});
+
+test('a canvas preset cannot commit a pending drag before it is cancelled', () => {
+    const e = editor();
+    const before = e.output.textContent;
+    e.pointer('pointerdown'); e.pointer('pointermove', 64);
+    e.reset();
+    assert.equal(e.input.value, undefined);
+    e.pointer('pointercancel');
+    assert.equal(e.output.textContent, before);
+    e.reset();
+    assert.deepEqual(e.pads(), [0, 0, 0, 0]);
+});
 
 test('manual finish waits for the drawn margins to reach Gradio, including during a drag', () => {
     const e = editor();
