@@ -1,14 +1,15 @@
 @echo off
-cd /d "%~dp0" || exit /b 1
+set "_AIKIMI_LAUNCH_DIR=%~dp0"
+cd /d "%_AIKIMI_LAUNCH_DIR%" || exit /b 1
 
 if exist .\webui.settings.bat (
     call .\webui.settings.bat
-    cd /d "%~dp0" || exit /b 1
+    cd /d "%_AIKIMI_LAUNCH_DIR%" || exit /b 1
 )
 
 if not defined PYTHON (set PYTHON=python)
 if defined GIT (set "GIT_PYTHON_GIT_EXECUTABLE=%GIT%")
-if not defined VENV_DIR (set "VENV_DIR=%~dp0venv")
+if not defined VENV_DIR (set "VENV_DIR=%_AIKIMI_LAUNCH_DIR%venv")
 
 set SD_WEBUI_RESTART=tmp/restart
 set ERROR_REPORTING=FALSE

@@ -118,6 +118,33 @@ class WindowsLauncherTests(unittest.TestCase):
                 )
                 self.assertFalse((root.parent / "tmp").exists())
 
+    def test_quoted_relative_entry_preserves_default_venv_path(self):
+        for entry in ("webui.bat", "webui-user.bat"):
+            for settings in (False, True):
+                for value in (None, "0", "1"):
+                    with self.subTest(entry=entry, settings=settings, search_setting=value):
+                        root, env = self.prepare_launcher("Forge Space", python_exit=9)
+                        if value is None:
+                            del env["NoDefaultCurrentDirectoryInExePath"]
+                        else:
+                            env["NoDefaultCurrentDirectoryInExePath"] = value
+                        if settings:
+                            (root / "webui-user.local.bat").write_text("@set MODE=local\n", encoding="ascii")
+                            (root / "webui.settings.bat").write_text("@set MODE=settings\n", encoding="ascii")
+                        scripts = root / "venv/Scripts"
+                        scripts.mkdir(parents=True)
+                        (scripts / "Python.exe").touch()
+                        (scripts / "activate.bat").write_text(
+                            '@set "PYTHON=call .\\python.cmd"\n@set MODE=%MODE%-venv\n', encoding="ascii"
+                        )
+                        (root.parent / "parent.cmd").write_text(
+                            f'@call ".\\{root.name}\\{entry}" --exit\n@exit /b %ERRORLEVEL%\n', encoding="ascii"
+                        )
+                        self.run_batch(root.parent, env, r".\parent.cmd", 9)
+                        mode = "settings" if settings else "system"
+                        self.assertEqual((root / "commands.txt").read_text("ascii").splitlines(), [f"{mode}-venv launch.py --exit"])
+                        self.assertFalse((root / root.name).exists())
+
     def test_wrapper_forwards_literal_percent_arguments_once(self):
         root, env = self.prepare_launcher()
         del env["NoDefaultCurrentDirectoryInExePath"]
