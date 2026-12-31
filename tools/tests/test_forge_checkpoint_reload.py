@@ -130,7 +130,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             "refresh_models": rebuild,
             "shared": self.shared,
             "gr": self.ui.gr,
-            "module_values_to_ui_selectors": self.ui.module_values_to_ui_selectors,
+            "header_module_selection": self.ui.header_module_selection,
             "preset_checkpoint_selection": lambda _preset: {"choices": [], "value": str(self.source)},
             "refresh_model_loading_parameters": self.ui.refresh_model_loading_parameters,
         }
