@@ -340,7 +340,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
     def selection(self, name):
         return self.namespace["CheckpointSelection"](name)
 
-    def switch_refiner(self, initial, selection):
+    def switch_refiner(self, initial, selection, *, switch=True):
         source = ROOT / "modules/sd_samplers_common.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         tree.body = [n for n in tree.body if getattr(n, "name", None) == "apply_refiner"]
@@ -364,6 +364,10 @@ class CheckpointPathIdentityTests(unittest.TestCase):
             extra_generation_params={}, disable_extra_networks=True, setup_conds=Mock(),
         )
         cfg = SimpleNamespace(p=params, model_wrap=Mock(), update_inner_model=Mock())
+        if not switch:
+            self.assertFalse(env["apply_refiner"](cfg, None, 0.5))
+            env["sampling_cleanup"].assert_not_called()
+            return loaded, params
         self.assertTrue(env["apply_refiner"](cfg, None, 0.5))
         self.assertFalse(env["apply_refiner"](cfg, None, 0.4))
         env["sampling_cleanup"].assert_called_once()
@@ -386,6 +390,55 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         for captured in (selection, latest):
             with self.assertRaises(ValueError):
                 captured.current()
+
+    def test_first_digest_is_retained_for_each_unhashed_selection(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        self.list_models()
+        first = self.selection(path)
+        same = self.selection(path)
+        a, b = "a" * 64, "a" * 10 + "b" * 54
+        self.hashes.sha256 = Mock(side_effect=[a, b, None, b, a])
+        info = first.info
+        info.calculate_shorthash()
+        info.calculate_shorthash()
+        self.assertIs(self.selection(path).current(), info)
+        for choice in (first, same):
+            with self.assertRaises(ValueError):
+                choice.current()
+        info.calculate_shorthash()
+        other = self.selection(path)
+        info.calculate_shorthash()
+        self.assertIs(other.current(), info)
+        info.calculate_shorthash()
+        with self.assertRaises(ValueError):
+            other.current()
+        self.assertIs(first.current(), info)
+
+    def test_refiner_checks_the_selection_even_if_the_original_object_is_loaded(self):
+        path = str(self.make_file(self.models))
+        self.files = [path]
+        self.list_models()
+        target = self.selection(path)
+        target.info.calculate_shorthash()
+        self.hashes.sha256 = lambda *_: "b" * 64
+        target.info.calculate_shorthash()
+        with self.assertRaises(ValueError):
+            self.switch_refiner(path, target)
+
+    def test_refiner_follows_the_first_digest_and_skips_an_already_loaded_move(self):
+        initial = str(self.make_file(self.models, "initial.ckpt"))
+        first = str(self.make_file(self.models))
+        moved = str(self.make_file(self.models / "archive"))
+        self.files = [initial, first]
+        self.list_models()
+        target = self.selection(first)
+        target.info.calculate_shorthash()
+        self.files.append(moved)
+        self.hashes.sha256_from_cache = lambda path, *_: "a" * 64 if path == moved else "a" * 10 + "b" * 54
+        self.list_models()
+        self.assertEqual(self.switch_refiner(initial, target)[0], [moved])
+        self.assertEqual(self.switch_refiner(moved, target, switch=False)[0], [])
 
     def test_refiner_rechecks_the_full_digest_when_the_selected_path_changes(self):
         initial = str(self.make_file(self.models, "initial.ckpt"))
@@ -684,6 +737,27 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         for value in ("deadbeef", "sub_base", "base.ckpt"):
             with self.subTest(value=value):
                 self.assertEqual(ui.saved_checkpoint_value(value), value)
+
+    def test_refresh_and_paste_do_not_use_a_flattened_api_alias_as_a_missing_short_name(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        ui, opts, _ = load_main_entry()
+        opts.sd_checkpoint_dropdown_use_short = True
+        match = self.namespace["get_closet_checkpoint_match"]
+        tiles = self.namespace["checkpoint_tiles"]
+        ui.sd_models.get_closet_checkpoint_match = match
+        ui.sd_models.checkpoint_tiles = tiles
+        self.files = [str(self.make_file(self.models, "sdxl_base.ckpt"))]
+        self.list_models()
+        selected = tiles(True)[0]
+        self.assertIs(match(selected, from_infotext=True), match(self.files[0]))
+        self.files = [str(self.make_file(self.models / "sdxl", "base.ckpt"))]
+        self.list_models()
+        self.assertIs(match(selected), match(self.files[0]))
+        for default in ("None", "Use same checkpoint"):
+            with self.subTest(default=default):
+                self.assertEqual(ui.refresh_checkpoint_selection(selected, [default, *tiles(True)])["value"], default)
+                self.assertEqual(ui.checkpoint_from_infotext(selected, default), default)
 
     def test_refresh_keeps_the_selected_model_after_hashing_and_moving_it(self):
         from tools.tests.test_additional_module_identity import load_main_entry

@@ -161,10 +161,19 @@ class CheckpointInfo:
         self._abspath = filename
         self._path_key = os.path.normcase(filename)
         self._hash_request = self._hash_applied = 0
+        self._digest = [None]
         self._set_hash(hashes.sha256_from_cache(self.filename, cache_key, False, prefetched_sha256_entry))
 
+    @property
+    def sha256(self):
+        return self._digest[0]
+
     def _set_hash(self, sha256):
-        self.sha256 = sha256
+        # Unhashed selections share the first result. Never overwrite a known digest.
+        if self.sha256 is not None:
+            self._digest = [sha256]
+        else:
+            self._digest[0] = sha256
         self.shorthash = sha256[:10] if sha256 else None
         suffix = f" [{self.shorthash}]" if self.shorthash else ""
         self.title = self.name + suffix
@@ -396,7 +405,18 @@ class CheckpointSelection:
             if self.info is None:
                 raise ValueError(f'Could not find checkpoint with name "{name}"')
             self.path_key = self.info._path_key
-            self.sha256 = self.info.sha256
+            self._digest = self.info._digest
+
+    @property
+    def sha256(self):
+        return self._digest[0]
+
+    def confirm_loaded(self, info):
+        with _checkpoint_lock:
+            if self.sha256 and self.sha256 != info.sha256:
+                raise ValueError("The selected checkpoint changed during loading.")
+            # A rescan may have replaced the original, still-unhashed entry.
+            self._digest = info._digest
 
     def matches(self, info):
         return info._path_key == self.path_key and (not self.sha256 or info.sha256 == self.sha256)
@@ -434,6 +454,8 @@ def _match_checkpoint(search_string, aliases, listed, from_infotext=False):
         if info is None and search_string in aliases:
             return None
         if name is None:
+            if info is not None and search_string == info.model_name and search_string != info.name_for_extra:
+                return None
             if os.path.basename(search_string) == search_string and search_string.lower().endswith(_CheckpointList.extensions):
                 files = [i for i in listed.values() if os.path.basename(i.filename) == search_string]
                 if len(files) == 1 and aliases.get(search_string, files[0]) is files[0]:
@@ -692,6 +714,8 @@ def forge_model_reload(*, selection=None, additional_modules=None):
         dynamic_args.online_lora = parameters.get("online_lora", False)
 
         if model_data.forge_hash == current_hash:
+            if selection is not None:
+                selection.confirm_loaded(model_data.sd_model.sd_checkpoint_info)
             return model_data.sd_model, False
 
         model_data.last_load_seconds = None
@@ -736,12 +760,15 @@ def _forge_model_reload(current_hash, parameters, selection):
             if selection.current()._path_key != checkpoint_info._path_key or loading_file_identity(parameters) != parameters["file_identity"]:
                 raise ValueError("The selected checkpoint changed during loading.")
         sd_model = forge_loader(state_dict, additional_state_dicts=additional_state_dicts)
+        timer.record("forge model load")
+        sd_model.sd_model_hash = checkpoint_info.calculate_shorthash()
+        if selection is not None:
+            selection.confirm_loaded(checkpoint_info)
+        timer.record("calculate hash")
     except Exception:
         model_data.sd_model = FakeInitialModel()
         model_data.forge_hash = ""
         raise
-    else:
-        timer.record("forge model load")
     finally:
         memory_management.soft_empty_cache()
 
@@ -749,8 +776,6 @@ def _forge_model_reload(current_hash, parameters, selection):
     sd_model.comments = []
     sd_model.sd_checkpoint_info = checkpoint_info
     sd_model.filename = checkpoint_info.filename
-    sd_model.sd_model_hash = checkpoint_info.calculate_shorthash()
-    timer.record("calculate hash")
 
     if _last_frame is not None:
         setattr(sd_model, "end_image", _last_frame)

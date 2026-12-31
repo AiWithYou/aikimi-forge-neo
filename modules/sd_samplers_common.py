@@ -260,7 +260,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
         return False
 
     refiner_checkpoint_info: sd_models.CheckpointInfo = cfg_denoiser.p.refiner_checkpoint_info
-    if refiner_checkpoint_info is None or shared.sd_model.sd_checkpoint_info == refiner_checkpoint_info:
+    if refiner_checkpoint_info is None:
         return False
 
     if getattr(cfg_denoiser.p, "enable_hr", False):
@@ -269,7 +269,8 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
     selection = cfg_denoiser.p.refiner_selection
     refiner_checkpoint_info = selection.current()
-    if selection.matches(shared.sd_model.sd_checkpoint_info):
+    active = shared.sd_model.sd_checkpoint_info
+    if refiner_checkpoint_info is active or selection.matches(active):
         return False
 
     cfg_denoiser.p.extra_generation_params["Refiner"] = refiner_checkpoint_info.infotext_title()

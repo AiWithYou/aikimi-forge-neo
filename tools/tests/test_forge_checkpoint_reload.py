@@ -210,6 +210,51 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         self.assertTrue(self.namespace["dynamic_args"].online_lora)
         self.assertIs(self.data.forge_loading_parameters["checkpoint_info"], self.info)
 
+    def load_temporary(self, selection, digest):
+        loader = self.install_loader(Mock())
+        loader.forge_loader.side_effect = None
+        self.namespace.update(script_callbacks=Mock(), processing=SimpleNamespace())
+        self.namespace["hashes"].sha256 = Mock(return_value=digest)
+        self.data.set_sd_model = Mock()
+        with stub_modules({"backend.loader": loader}):
+            self.reload(selection=selection)
+
+    def test_temporary_load_captures_the_first_hash_after_the_selected_entry_was_refreshed(self):
+        selection = self.namespace["CheckpointSelection"](str(self.source))
+        current = self.namespace["CheckpointInfo"](str(self.source))
+        current.register()
+        self.load_temporary(selection, "a" * 64)
+        self.data.set_sd_model.assert_called_once()
+        self.namespace["hashes"].sha256.return_value = "b" * 64
+        current.calculate_shorthash()
+        with self.assertRaises(ValueError):
+            selection.current()
+
+    def test_reusing_resident_weights_confirms_the_digest_of_a_refreshed_entry(self):
+        selection = self.namespace["CheckpointSelection"](str(self.source))
+        current = self.namespace["CheckpointInfo"](str(self.source))
+        current.register()
+        self.load_temporary(self.namespace["CheckpointSelection"](str(self.source)), "a" * 64)
+        self.data.sd_model = self.data.set_sd_model.call_args.args[0]
+        resident, reloaded = self.reload(selection=selection)
+        self.assertFalse(reloaded)
+        self.assertIs(resident.sd_checkpoint_info, current)
+        self.namespace["hashes"].sha256.return_value = "b" * 64
+        current.calculate_shorthash()
+        with self.assertRaises(ValueError):
+            selection.current()
+
+    def test_temporary_load_does_not_publish_a_different_digest(self):
+        self.namespace["hashes"].sha256 = Mock(return_value="a" * 64)
+        self.info.calculate_shorthash()
+        selection = self.namespace["CheckpointSelection"](str(self.source))
+        self.rewrite_outside_legacy_hash(self.source)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.load_temporary(selection, "a" * 10 + "b" * 54)
+        self.data.set_sd_model.assert_not_called()
+        self.namespace["script_callbacks"].model_loaded_callback.assert_not_called()
+        self.assertEqual(self.data.forge_hash, "")
+
     def test_temporary_file_replaced_while_unloading_is_rejected_before_loading(self):
         selection = self.namespace["CheckpointSelection"](str(self.source))
         loader = self.install_loader(lambda: self.rewrite_outside_legacy_hash(self.source))
