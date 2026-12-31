@@ -1,4 +1,5 @@
 import base64
+import sys
 import tempfile
 import unittest
 import warnings
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import gradio as gr
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.middleware.gzip import GZipMiddleware
 
 from modules.aikimi_security.auth import install_remote_auth_middleware
 from modules.aikimi_security.gradio_file_guard import (
@@ -16,6 +18,20 @@ from modules.aikimi_security.gradio_file_guard import (
     install_gradio_file_url_guard,
     install_gradio_legacy_file_route,
 )
+from modules.aikimi_security.remote_access import exposure_reasons
+
+
+def _app_with_middleware(*, nowebui=False, api=False, **options):
+    from modules import initialize_util
+
+    cmd_opts = SimpleNamespace(
+        nowebui=nowebui, api=api, cors_allow_origins=None, cors_allow_origins_regex=None, **options
+    )
+    cmd_opts.webui_is_non_local = bool(exposure_reasons(cmd_opts))
+    app = FastAPI()
+    with patch.dict(sys.modules, {"modules.shared_cmd_options": SimpleNamespace(cmd_opts=cmd_opts)}):
+        initialize_util.setup_middleware(app)
+    return app
 
 
 def _remote_api_options():
@@ -191,17 +207,31 @@ class GradioFileURLGuardTests(unittest.TestCase):
             self.assertNotIn("location", authenticated.headers)
 
     def test_installation_is_idempotent_and_setup_middleware_integrates_guard(self):
-        from modules import initialize_util
-
-        app = FastAPI()
-        with patch.object(initialize_util, "configure_cors_middleware"):
-            initialize_util.setup_middleware(app)
+        app = _app_with_middleware()
         self.assertTrue(any(item.cls is GradioExternalFileURLGuardMiddleware for item in app.user_middleware))
         self.assertFalse(install_gradio_file_url_guard(app))
         self.assertEqual(
             sum(item.cls is GradioExternalFileURLGuardMiddleware for item in app.user_middleware),
             1,
         )
+
+    def test_setup_middleware_uses_faster_gzip_only_for_local_webui(self):
+        for options, level in (
+            ({}, 6),
+            ({"server_name": "127.0.0.1", "api": True}, 6),
+            ({"nowebui": True}, 9),
+            ({"listen": True, "nowebui": True}, 9),
+            ({"listen": True, "api": True}, 9),
+            ({"server_name": "webui.example"}, 9),
+            ({"share": True}, 9),
+            ({"ngrok": "test"}, 9),
+        ):
+            with self.subTest(options=options):
+                middleware = _app_with_middleware(**options).middleware_stack
+                while not isinstance(middleware, GZipMiddleware):
+                    middleware = middleware.app
+                self.assertEqual(middleware.minimum_size, 1000)
+                self.assertEqual(middleware.compresslevel, level)
 
 
 if __name__ == "__main__":
