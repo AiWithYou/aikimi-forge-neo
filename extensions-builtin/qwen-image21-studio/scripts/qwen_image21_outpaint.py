@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import gradio as gr
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from modules_forge.qwen_image21.capabilities import recommended_steps, sampling_recommendations
 from modules_forge.qwen_image21.outpaint import Plan, normalize_image, prepare, recipe, stitch
@@ -20,8 +20,6 @@ from modules_forge.qwen_image21.ui_shared import register_outpaint
 PRIVATE = {"api_visibility": "private", "show_progress": "hidden", "queue": False}
 EMPTY = "元画像を選び、広げたい方向の余白を指定してください。"
 READY = "作成すると、保存用の参照PNGとComfyUIへの指示が下に表示されます。"
-PREVIEW_SIDE = 1024
-FRAME = (255, 145, 71)
 _EXPORT_DIRECTORY = None
 _EXPORT_LOCK = threading.Lock()
 # Order matches the left/top/right/bottom margin inputs.
@@ -96,35 +94,13 @@ def apply_direction(direction, left, top, right, bottom):
     )
 
 
-def preview_image(original, plan):
-    width, height = plan.size
-    scale = min(1.0, PREVIEW_SIDE / max(width, height))
-    size = (max(1, round(width * scale)), max(1, round(height * scale)))
-    image = Image.new("RGB", size, (128, 128, 128))
-    draw = ImageDraw.Draw(image)
-    for offset in range(-size[1], size[0], 12):
-        draw.line([(offset, size[1]), (offset + size[1], 0)], fill=(158, 158, 158), width=4)
-    box = [round(value * scale) for value in plan.box]
-    box[2], box[3] = max(box[2], box[0] + 1), max(box[3], box[1] + 1)
-    # Transparent source pixels become plain gray, exactly as in the reference PNG.
-    draw.rectangle([box[0], box[1], box[2] - 1, box[3] - 1], fill=(128, 128, 128))
-    thumbnail = original.resize((box[2] - box[0], box[3] - box[1]), Image.Resampling.BILINEAR, reducing_gap=2.0)
-    image.paste(thumbnail, box[:2], thumbnail.getchannel("A") if thumbnail.mode == "RGBA" else None)
-    draw.rectangle([box[0] - 1, box[1] - 1, box[2], box[3]], outline=FRAME, width=2)
-    return image
-
-
 def preview_canvas(source, left, top, right, bottom):
     if source is None:
-        return gr.update(visible=False), None, ""
+        return gr.update(visible=False), "", False
     try:
         original, _, plan = prepare(source, left, top, right, bottom)
     except (OSError, ValueError) as exc:
-        return (
-            gr.update(visible=True),
-            gr.update(value=None, visible=False),
-            f"**余白を調整してください。** {exc}",
-        )
+        return gr.update(visible=True), f"**余白を調整してください。** {exc}", False
     width, height = plan.size
     caption = (
         f"元画像 {original.width} × {original.height} → **完成 {width} × {height} px**  \n斜線に描き足す / 橙枠が元画像"
@@ -141,7 +117,7 @@ def preview_canvas(source, left, top, right, bottom):
     ]
     if adjustments:
         caption += "  \n32 px単位に合わせて調整: " + " / ".join(adjustments)
-    return gr.update(visible=True), gr.update(value=preview_image(original, plan), visible=True), caption
+    return gr.update(visible=True), caption, True
 
 
 def source_panel(source, previous):
@@ -184,9 +160,8 @@ def original_source(original):
 
 
 def preview_for_native(source, left, top, right, bottom):
-    column, preview, caption = preview_canvas(source, left, top, right, bottom)
-    valid = isinstance(preview, dict) and bool(preview.get("visible"))
-    return column, preview, caption, valid, gr.update(selected="range")
+    column, caption, valid = preview_canvas(source, left, top, right, bottom)
+    return column, caption, valid, gr.update(selected="range")
 
 
 def commit_canvas(value, source):
@@ -647,15 +622,6 @@ def on_ui_tabs(profile_controls=None):
                             canvas = gr.HTML("", elem_id="qwen21-outpaint-canvas")
                             canvas_commit = gr.Textbox("", elem_id="qwen21-outpaint-canvas-commit")
                             with gr.Column(visible=False, elem_id="qwen21-outpaint-preview-column") as preview_column:
-                                preview = gr.Image(
-                                    label="広げる範囲",
-                                    type="pil",
-                                    format="png",
-                                    interactive=False,
-                                    height=440,
-                                    buttons=["fullscreen"],
-                                    elem_id="qwen21-outpaint-preview",
-                                )
                                 preview_caption = gr.Markdown(elem_id="qwen21-outpaint-preview-caption")
                         with gr.Tab("生成結果", id="result", elem_id="qwen21-outpaint-result-tab"):
                             native_result = gr.Image(
@@ -1027,7 +993,7 @@ def on_ui_tabs(profile_controls=None):
             component.change(
                 preview_for_native,
                 inputs=[source, left, top, right, bottom],
-                outputs=[preview_column, preview, preview_caption, valid_canvas, stage],
+                outputs=[preview_column, preview_caption, valid_canvas, stage],
                 **PRIVATE,
             ).then(
                 native_readiness,
