@@ -218,6 +218,18 @@ class CommandVerificationTests(unittest.TestCase):
         self.install_hash.assert_any_call(Path(f"{self.source}.part"))
         self.assertEqual([call.args[0].suffix for call in self.export_hash.call_args_list], [".tmp"])
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows file sharing")
+    def test_failed_rename_guard_requires_fresh_hashes(self):
+        import _winapi
+
+        self.source.rename(f"{self.source}.part")
+        self.target.unlink()
+        with mock.patch.object(_winapi, "CreateFile", side_effect=PermissionError):
+            self.assertEqual(setup.main(["--all"]), 0, self.emit.call_args)
+        self.install_hash.assert_any_call(self.source)
+        self.export_hash.assert_any_call(self.source)
+        self.export_hash.assert_any_call(self.target)
+
     def test_rename_to_a_different_file_cannot_seed_reuse(self):
         self.source.rename(f"{self.source}.part")
         self.target.unlink()

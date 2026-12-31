@@ -86,6 +86,28 @@ class ConvertMossW4A8Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_conversion(src, src)
 
+    def test_source_replacement_is_detected_without_a_reliable_change_time(self):
+        from modules_forge import local_assets
+
+        with tempfile.TemporaryDirectory() as folder:
+            src, dst = Path(folder) / "original.safetensors", Path(folder) / "result.safetensors"
+            source(src)
+            weak = (src.stat().st_size, 0, None, 1)
+
+            def changed(weight, device):
+                source(src, 2)
+                self.assertEqual(src.stat().st_size, weak[0])
+                return quantized(weight, device)
+
+            with (
+                patch.object(local_assets, "file_version", return_value=weak),
+                patch.object(local_assets, "HASH_CACHE", Path(folder) / "hashes.json"),
+                self.assertRaisesRegex(ValueError, "source.*changed"),
+            ):
+                self.run_conversion(src, dst, changed)
+            self.assertFalse(dst.exists())
+            self.assertFalse(Path(str(dst) + ".part").exists())
+
     def test_gpu_fault_stop_prevents_starting_cuda(self):
         from tools import convert_moss_image_w4a8
 

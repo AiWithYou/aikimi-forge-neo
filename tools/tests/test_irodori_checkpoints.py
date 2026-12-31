@@ -79,7 +79,7 @@ class CheckpointTestCase(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.models = self.root / "models"
         self.enterContext(patch.object(local_assets, "HASH_CACHE", self.root / "hashes.json"))
-        self.addCleanup(local_assets._digest.cache_clear)
+        self.addCleanup(local_assets._cached_digest.cache_clear)
         self.enterContext(patch.dict(checkpoints._HEADER_CACHE, clear=True))
 
 
@@ -228,7 +228,7 @@ class ComponentVerificationTests(CheckpointTestCase):
 
     def test_disk_hits_share_one_read_and_memory_hits_skip_disk(self):
         self.verify()
-        local_assets._digest.cache_clear()
+        local_assets._cached_digest.cache_clear()
         self.assert_verification(reads=1, writes=0, hashes=0)
         self.assert_verification(reads=0, writes=0, hashes=0)
 
