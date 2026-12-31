@@ -65,8 +65,9 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
                     break
                 name = current.title if aliases.get(current.title) is current else current._abspath
                 item = self.create_item(name, index, possible_directories=possible_directories)
-                latest = sd_models.checkpoint_aliases.get(checkpoint._path_key)
-                if latest is None or (item is None and latest is current):
+                aliases = sd_models.checkpoint_aliases
+                latest = aliases.get(checkpoint._path_key)
+                if latest is None or (item is None and latest is current and aliases.get(name) is current):
                     break
                 # Check the entry actually used by the hook. An equivalent rescan is harmless.
                 if item is not None and (

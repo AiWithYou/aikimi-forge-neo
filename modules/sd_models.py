@@ -121,9 +121,12 @@ class CheckpointInfo:
         self.title = self.name + suffix
         self.short_title = self.name_for_extra + suffix
         self.ids = [self._abspath, self.hash, self.name, self.name_for_extra, f"{self.name} [{self.hash}]"]
-        # A subdirectory joined with '_' must not impersonate a saved hash title.
-        if self.model_name != self.name_for_extra and not (self.model_name.endswith("]") and "[" in self.model_name):
-            self.ids.append(self.model_name)
+        if self.model_name != self.name_for_extra:
+            # Only legacy and current checksums can impersonate a saved hash title.
+            _, bracket, tag = self.model_name.rpartition(" [")
+            checksum = bracket and len(tag) in (9, 11) and tag.endswith("]") and all(c in "0123456789abcdefABCDEF" for c in tag[:-1])
+            if not checksum:
+                self.ids.append(self.model_name)
         if self.shorthash:
             self.ids.extend((self.shorthash, self.sha256, self.title, self.short_title))
 
@@ -327,7 +330,7 @@ def get_closet_checkpoint_match(search_string):
             info for info in listed.values()
             if info.name == name or info.name.endswith(os.sep + name) or info.name_for_extra == name
         ]
-        if not candidates:
+        if not candidates or any(info.model_name == search_string for info in listed.values()):
             return None
         suffix = search_string[len(name):]
         matches = [info for info in candidates if info.name + suffix in info.ids] or candidates

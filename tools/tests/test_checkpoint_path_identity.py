@@ -292,6 +292,30 @@ class CheckpointPathIdentityTests(unittest.TestCase):
                 self.assertIs(self.namespace["checkpoint_aliases"][saved[key]], current)
                 self.assertEqual(reads, [[key, self.checkpoint_info.cache_key(second)], [key]])
 
+    def test_flattened_model_name_can_end_in_a_version_label(self):
+        for label in ("v1", "日本語", "1234567z", "v123456789"):
+            with self.subTest(label=label):
+                model = self.make_file(self.models / "sdxl", f"base [{label}].ckpt")
+                other = self.make_file(self.models, "sdxl_base.ckpt")
+                self.files = [str(model), str(other)]
+                self.list_models()
+                match = self.namespace["get_closet_checkpoint_match"]
+                advertised = f"sdxl_base [{label}]"
+                self.assertEqual(match(advertised).filename, str(model))
+                self.assertIn(advertised, self.namespace["checkpoint_aliases"])
+
+    def test_ambiguous_checksum_shaped_model_name_does_not_select_an_unrelated_flat_file(self):
+        for digits in ("deadbeef", "DEADBEEF00"):
+            with self.subTest(digits=digits):
+                nested = self.make_file(self.models / "sdxl", f"base [{digits}].ckpt")
+                flat = self.make_file(self.models, "sdxl_base.ckpt")
+                self.files = [str(nested), str(flat)]
+                self.list_models()
+                match = self.namespace["get_closet_checkpoint_match"]
+                self.assertIsNone(match(f"sdxl_base [{digits}]"))
+                self.assertEqual(match(str(nested)).filename, str(nested))
+                self.assertEqual(match(str(flat)).filename, str(flat))
+
     def test_checksum_cannot_match_a_flattened_path_after_deletion(self):
         for suffix in ("", " [deadbeef00]"):
             with self.subTest(suffix=suffix):

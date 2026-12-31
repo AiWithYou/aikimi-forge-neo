@@ -151,6 +151,25 @@ class ExtraNetworksPageTests(unittest.TestCase):
         self.assertIsNone(create(old_title))
         self.assertEqual(create(info.title, enable_filter=False)["filename"], str(second))
 
+    def test_checkpoint_listing_retries_when_a_rehash_retires_the_requested_title(self):
+        model = self.root / "changed.ckpt"
+        page = self.checkpoint_page(model)
+        create = page.create_item
+        info = self.sd_models.checkpoint_aliases[str(model)]
+
+        def rehash(*args, **kwargs):
+            info.title, info.shorthash, info.sha256 = "changed.ckpt [def]", "def", "def456"
+            self.publish_checkpoints(info)
+            return create(*args, **kwargs)
+
+        with patch.object(page, "create_item", side_effect=rehash) as hook:
+            self.assertEqual([card["shorthash"] for card in page.list_items()], ["def"])
+            self.assertEqual(hook.call_count, 2)
+
+        with patch.object(page, "create_item", return_value=None) as hide:
+            self.assertEqual(list(page.list_items()), [])
+            hide.assert_called_once()
+
     def test_checkpoint_listing_omits_a_deleted_namesake_on_refresh(self):
         first = self.root / "one" / "model.ckpt"
         second = self.root / "two" / "model.ckpt"
