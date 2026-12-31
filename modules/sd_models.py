@@ -34,6 +34,47 @@ _checkpoint_lock = threading.Lock()
 _pending_registrations: dict[str, "CheckpointInfo | None"] | None = None
 
 
+class _CheckpointList(dict):
+    """Remember hash/name collisions only while that literal filename is still listed."""
+
+    @staticmethod
+    def checksum_base(name):
+        if len(name) in (8, 10, 64) and all(c in "0123456789abcdefABCDEF" for c in name):
+            return ""
+        if name.endswith("]"):
+            base, bracket, tag = name.rpartition(" [")
+            if bracket and len(tag) in (9, 11) and all(c in "0123456789abcdefABCDEF" for c in tag[:-1]):
+                return base
+        return None
+
+    def protect_names(self, aliases, previous, changed):
+        if changed is None:
+            self.stems = {i.name_for_extra for i in self.values() if self.checksum_base(i.name_for_extra) is not None}
+            self.conflicts = self.stems.intersection(getattr(previous, "conflicts", ()))
+            if not self.stems:
+                return
+            # A saved title may predate a move or the first hash in the cache.
+            names = {name for i in self.values() for name in (i.name, i.name_for_extra, os.path.basename(i.name))}
+            for stem in self.stems:
+                if self.checksum_base(stem) in names:
+                    aliases[stem] = None
+        else:
+            self.stems = previous.stems
+            self.conflicts = previous.conflicts.copy()
+            if not self.stems:
+                return
+
+        for info in self.values() if changed is None else (changed,):
+            keys = (info.hash, f"{info.name} [{info.hash}]")
+            if info.shorthash:
+                keys += (info.sha256, info.shorthash, info.title, info.short_title)
+            for key in keys:
+                if key in self.stems and aliases.get(key) is None:
+                    self.conflicts.add(key)
+        for key in self.conflicts:
+            aliases[key] = None
+
+
 def _checkpoint_index(infos, *, changed=None, old_ids=()):
     listed, aliases = {}, {}
     if changed is not None:
@@ -57,6 +98,8 @@ def _checkpoint_index(infos, *, changed=None, old_ids=()):
         for alias in info.ids:
             if aliases.setdefault(alias, info) is not info:
                 aliases[alias] = None
+    listed = _CheckpointList(listed)
+    listed.protect_names(aliases, checkpoints_list, changed)
     return listed, aliases
 
 
@@ -126,9 +169,7 @@ class CheckpointInfo:
         self.ids = [self._abspath, self.hash, self.name, self.name_for_extra, f"{self.name} [{self.hash}]"]
         if self.model_name != self.name_for_extra:
             # Only legacy and current checksums can impersonate a saved hash title.
-            _, bracket, tag = self.model_name.rpartition(" [")
-            checksum = bracket and len(tag) in (9, 11) and tag.endswith("]") and all(c in "0123456789abcdefABCDEF" for c in tag[:-1])
-            if not checksum:
+            if not _CheckpointList.checksum_base(self.model_name):
                 self.ids.append(self.model_name)
         if self.shorthash:
             self.ids.extend((self.shorthash, self.sha256, self.title, self.short_title))
@@ -193,6 +234,7 @@ def list_models():
         retries = {}
         while True:
             # Readers can keep iterating the previous dictionaries during file I/O.
+            baseline = checkpoints_list
             indexes = _checkpoint_index(candidates.values())
             with _checkpoint_lock:
                 if _pending_registrations is not pending:
@@ -217,7 +259,8 @@ def list_models():
                     retries[path] = attempts + 1
                     changed[path] = candidate.filename
                 if not changed:
-                    if pending or invalidated:
+                    # A hash published during indexing may collide with a name that remains in this scan.
+                    if pending or invalidated or checkpoints_list is not baseline:
                         candidates.update(pending)
                         indexes = _checkpoint_index(candidates.values())
                     checkpoints_list, checkpoint_aliases = indexes
@@ -333,7 +376,7 @@ def get_closet_checkpoint_match(search_string):
         return aliases.get(os.path.normcase(os.path.abspath(search_string)))
 
     # Do not interpret an unknown or retired checksum as part of another filename.
-    if len(search_string) in (8, 10, 64) and all(c in "0123456789abcdefABCDEF" for c in search_string):
+    if _CheckpointList.checksum_base(search_string) == "":
         return None
     name = _strip_checkpoint_checksum(search_string)
     if not name:

@@ -24,6 +24,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         names = {
             "CheckpointInfo",
+            "_CheckpointList",
             "_checkpoint_index",
             "_scan_checkpoints",
             "_strip_checkpoint_checksum",
@@ -350,6 +351,104 @@ class CheckpointPathIdentityTests(unittest.TestCase):
                 old.calculate_shorthash()
                 self.assertIsNone(match(old.short_title))
                 self.hashes.sha256 = lambda *_args: "a" * 64
+
+    def test_retired_checksum_cannot_select_an_impostor_until_that_name_leaves_the_list(self):
+        sha = "a" * 64
+        original = str(self.make_file(self.models))
+        for label in ("model [aaaaaaaaaa]", "model.ckpt [aaaaaaaaaa]", sha[:10], sha):
+            lookalike = str(self.make_file(self.models, f"{label}.ckpt"))
+            for paths in ([original, lookalike], [lookalike, original]):
+                with self.subTest(label=label, order=paths):
+                    self.files = []
+                    self.list_models()
+                    self.hashes.sha256_from_cache = lambda path, *_: sha if path == original else None
+                    for path in paths:
+                        self.checkpoint_info(path).register()
+                    self.assertEqual([info.filename for info in self.namespace["checkpoints_list"].values()], paths)
+                    match = self.namespace["get_closet_checkpoint_match"]
+                    self.assertIsNone(match(label))
+                    self.hashes.sha256 = lambda *_: "b" * 64
+                    match(original).calculate_shorthash()
+                    self.assertIsNone(match(label))
+                    self.assertIsNone(self.namespace["checkpoint_aliases"][label])
+                    self.assertEqual(match(f"{label}.ckpt").filename, lookalike)
+                    self.files = [lookalike]
+                    self.list_models()
+                    self.assertIsNone(match(label))
+                    self.assertEqual(match(lookalike).filename, lookalike)
+                    self.files = [original]
+                    self.list_models()
+                    self.assertEqual(match(label).filename, original)
+                    self.files = [lookalike]
+                    self.list_models()
+                    self.assertEqual(match(label).filename, lookalike)
+
+    def test_checksum_like_stem_cannot_take_a_saved_title_when_the_digest_is_not_cached(self):
+        for suffix in ("deadbeef", "DEADBEEF00"):
+            for base in ("model", "model.ckpt"):
+                with self.subTest(suffix=suffix, base=base):
+                    label = f"{base} [{suffix}]"
+                    first = str(self.make_file(self.models / "sub"))
+                    other = str(self.make_file(self.models, f"{label}.ckpt"))
+                    self.files = [first, other]
+                    self.list_models()
+                    match = self.namespace["get_closet_checkpoint_match"]
+                    self.assertIsNone(match(label))
+                    self.assertEqual(match(other).filename, other)
+                    self.files = [other]
+                    self.list_models()
+                    self.assertEqual(match(label).filename, other)
+
+    def test_new_collision_during_rehash_is_not_retired_as_an_ordinary_alias(self):
+        original = str(self.make_file(self.models))
+        label = "a" * 10
+        other = str(self.make_file(self.models, f"{label}.ckpt"))
+        self.files = [original, other]
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        self.assertEqual(match(label).filename, other)
+        self.hashes.sha256 = Mock(side_effect=["a" * 64, "b" * 64])
+        for _ in range(2):
+            match(original).calculate_shorthash()
+            self.assertIsNone(match(label))
+        self.files = []
+        self.list_models()
+        self.assertFalse(self.namespace["checkpoints_list"].conflicts)
+
+    def test_scan_keeps_a_collision_discovered_while_publishing_a_removed_models_hash(self):
+        label = "a" * 10
+        first = str(self.make_file(self.models))
+        remaining = str(self.make_file(self.models, f"{label}.ckpt"))
+        self.files = [first, remaining]
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        info = match(first)
+        self.files = [remaining]
+        index = self.namespace["_checkpoint_index"]
+
+        def rehash_after_indexing(*args, **kwargs):
+            result = index(*args, **kwargs)
+            self.namespace["_checkpoint_index"] = index
+            info.calculate_shorthash()
+            self.assertIsNone(match(label))
+            return result
+
+        self.namespace["_checkpoint_index"] = rehash_after_indexing
+        self.list_models()
+        self.assertIsNone(match(label))
+        self.assertEqual(match(remaining).filename, remaining)
+        self.assertIsNone(match(first))
+
+    def test_plain_duplicate_stem_recovers_when_one_model_leaves(self):
+        a = str(self.make_file(self.models / "first", "named [v1].ckpt"))
+        b = str(self.make_file(self.models / "last", "named [v1].ckpt"))
+        self.files = [a, b]
+        self.list_models()
+        match = self.namespace["get_closet_checkpoint_match"]
+        self.assertIsNone(match("named [v1]"))
+        self.files = [b]
+        self.list_models()
+        self.assertEqual(match("named [v1]").filename, b)
 
     def test_stale_checksum_cannot_match_part_of_a_different_filename(self):
         for n in (8, 10, 64):

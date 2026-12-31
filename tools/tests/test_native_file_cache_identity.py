@@ -416,7 +416,7 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         files = []
         ns = load_definitions(
             "modules/sd_models.py",
-            {"CheckpointInfo", "_checkpoint_index", "_scan_checkpoints", "list_models", "model_hash"},
+            {"CheckpointInfo", "_CheckpointList", "_checkpoint_index", "_scan_checkpoints", "list_models", "model_hash"},
             {
                 "os": os,
                 "cmd_opts": SimpleNamespace(ckpt_dirs=[]),
@@ -565,7 +565,7 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         reads = Mock(side_effect=self.read_metadata)
         checkpoint = load_definitions(
             "modules/sd_models.py",
-            {"CheckpointInfo", "_checkpoint_index"},
+            {"CheckpointInfo", "_CheckpointList", "_checkpoint_index"},
             {
                 "os": os,
                 "cmd_opts": SimpleNamespace(ckpt_dirs=[files[1].parent]),

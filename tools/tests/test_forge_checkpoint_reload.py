@@ -41,6 +41,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         tree = ast.parse((ROOT / "modules/sd_models.py").read_text(encoding="utf-8"))
         names = {
             "CheckpointInfo",
+            "_CheckpointList",
             "_checkpoint_index",
             "_strip_checkpoint_checksum",
             "get_closet_checkpoint_match",
