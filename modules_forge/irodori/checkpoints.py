@@ -244,10 +244,11 @@ def verify_components(models, *, runtime=RUNTIME):
     try:
         files = json.loads((Path(runtime) / "model-files.json").read_text(encoding="utf-8"))
         records = {item["file"]: item["sha256"] for item in files}
-        for name in REQUIRED_FILES[1:]:
-            path = _no_links(Path(models) / name)
-            if local_assets.file_identity(path)["sha256"] != records[name]:
-                raise IrodoriError(f"公式tokenizer・codecなどの共有部品が変更されました: {name}")
+        with local_assets.hash_cache_batch():
+            for name in REQUIRED_FILES[1:]:
+                path = _no_links(Path(models) / name)
+                if local_assets.file_identity(path)["sha256"] != records[name]:
+                    raise IrodoriError(f"公式tokenizer・codecなどの共有部品が変更されました: {name}")
     except (OSError, KeyError, TypeError) as error:
         raise IrodoriError("公式tokenizer・codecなどの共有部品を確認できません。") from error
 
