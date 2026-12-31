@@ -481,8 +481,9 @@ class MiniMaxH3RuntimeTests(unittest.TestCase):
     def setUp(self):
         # 遅延後始末をmockするテストも、実ジョブと同じ所有権を保持する。
         from modules.fifo_lock import FIFOLock
-        from modules_forge import gpu_ownership
+        from modules_forge import gpu_ownership, gpu_residency
 
+        self.enterContext(mock.patch.object(gpu_residency, "_resources", {}))
         self.enterContext(mock.patch.object(gpu_ownership, "queue_lock", FIFOLock()))
         self.enterContext(mock.patch.object(h3_bridge, "_GPU_OWNERSHIPS", {}))
         self.enterContext(mock.patch.object(h3_bridge, "_ACTIVE_GENERATION_IDS", set()))

@@ -18,7 +18,7 @@ from unittest.mock import patch
 import psutil
 
 from modules.fifo_lock import FIFOLock
-from modules_forge import gpu_ownership
+from modules_forge import gpu_ownership, gpu_residency
 from modules_forge import minimax_h3_bridge as bridge
 from modules_forge import minimax_h3_pending as pending
 
@@ -35,6 +35,7 @@ class SubmissionTests(unittest.TestCase):
         self.media.write_bytes(b"reference")
         self.record_dir = self.root / "pending"
         self.enterContext(patch.object(pending, "DIRECTORY", self.record_dir))
+        self.enterContext(patch.object(gpu_residency, "_resources", {}))
         self.enterContext(patch.object(gpu_ownership, "queue_lock", FIFOLock()))
         self.enterContext(patch.object(bridge, "_GPU_OWNERSHIPS", {}))
         self.enterContext(patch.object(bridge, "_ACTIVE_GENERATION_IDS", set()))

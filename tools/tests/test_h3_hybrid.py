@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from modules_forge import gpu_residency
 from modules_forge import minimax_h3_bridge as bridge
 from modules_forge.minimax_h3_acceleration import H3Acceleration
 from modules_forge.minimax_h3_hybrid import PACK, REVISION, H3Hybrid, validate_nodes
@@ -109,6 +110,7 @@ class HybridTests(unittest.TestCase):
             )
             with (
                 self.subTest(enabled=enabled),
+                patch.object(gpu_residency, "_resources", {}),
                 patch.object(bridge, "ensure_ready", return_value=ready),
                 patch.object(bridge, "_validate_request_runtime_constraints"),
                 patch.object(bridge, "cleanup_stale_prepared_media"),
