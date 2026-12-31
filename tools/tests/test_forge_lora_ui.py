@@ -282,6 +282,42 @@ class ForgeLoraUITests(unittest.TestCase):
             self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
         self.assertEqual(processing.prompt, "portrait <lora:first:1> <lora:link:1>")
 
+    def test_alias_lookup_rechecks_a_file_replaced_with_a_link(self):
+        self.check_alias_replacement(replace_parent=False)
+
+    def test_alias_lookup_rechecks_a_parent_replaced_with_a_link(self):
+        self.check_alias_replacement(replace_parent=True)
+
+    def check_alias_replacement(self, *, replace_parent):
+        prefix = Path(self.create("registered/b.safetensors"))
+        first = self.create("selected/a.safetensors")
+        second = self.create("selected/b.safetensors")
+        registry = self.networks.available_networks
+        registry["prefix"] = SimpleNamespace(filename=str(prefix))
+        registry["first"] = SimpleNamespace(filename=first)
+        read_header = local_assets.read_header
+
+        def change_targets(path):
+            if path == Path(first):
+                link = prefix.parent if replace_parent else prefix
+                target = Path(second).parent if replace_parent else Path(second)
+                link.rename(link.with_suffix(".bak"))
+                try:
+                    link.symlink_to(target, target_is_directory=replace_parent)
+                except OSError as error:
+                    if getattr(error, "winerror", None) == 1314:
+                        self.skipTest("Creating symbolic links requires Developer Mode or permission")
+                    raise
+                registry["first"].filename = second
+            return read_header(path)
+
+        processing = self.processing()
+        with patch.object(local_assets, "read_header", change_targets):
+            self.picker.apply_selections(processing, [first, second], [[first, 1], [second, -0.5]])
+        self.assertEqual(processing.prompt, "portrait <lora:first:1> <lora:prefix:-0.5>")
+        self.assertEqual(registry["first"].filename, first)
+        self.assertEqual(registry["prefix"].filename, second)
+
     def test_late_duplicate_or_invalid_header_leaves_stack_unapplied(self):
         first = self.create("Lora/first.safetensors")
         invalid = self.create("Lora/invalid.safetensors")

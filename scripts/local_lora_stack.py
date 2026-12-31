@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 from pathlib import Path
 
 import gradio as gr
@@ -48,16 +49,32 @@ def _reset_rows(_params):
     return gr.update(value=[], visible="hidden")
 
 
+def _still_direct(path, direct_parents):
+    # A previously ordinary file or one of its parents can now be a link.
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        parent = path.parent
+        if parent not in direct_parents:
+            if parent.resolve() != parent:
+                return False
+            direct_parents.add(parent)
+    except (OSError, RuntimeError):
+        return False
+    return True
+
+
 def _registered_alias(available_networks, path, resolved_paths):
+    direct_parents = set()
     for name, entry in available_networks.items():
         filename = os.fspath(entry.filename)
         resolved = resolved_paths.get(filename) if resolved_paths is not None else None
-        if resolved is None:
+        if resolved is None or not _still_direct(resolved, direct_parents):
             source = Path(filename)
             resolved = source.resolve()
-            # Links may be retargeted between selections. Only reuse direct absolute paths.
             if resolved_paths is not None and source == resolved:
-                resolved_paths[filename] = resolved
+                resolved_paths[filename] = source
         if resolved == path:
             return name
     return None
