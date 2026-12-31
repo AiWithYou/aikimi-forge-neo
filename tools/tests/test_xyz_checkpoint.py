@@ -156,6 +156,51 @@ class XYZCheckpointTests(unittest.TestCase):
         self.assertTrue(all(self.root.name not in text for text in result.infotexts))
         self.assertEqual(shared.opts.sd_model_checkpoint, self.a.filename)
 
+    def test_restoring_an_initial_link_keeps_the_original_cell_and_choices(self):
+        for target_name in ("blob", "external.ckpt"):
+            target = self.root / target_name
+            target.touch()
+            link = Path(self.b.filename)
+            link.unlink()
+            try:
+                link.symlink_to(target)
+            except OSError as exc:
+                self.skipTest(f"Symlinks unavailable: {exc}")
+            for initial in (self.b.filename, self.b.title):
+                with self.subTest(target=target_name, initial=initial), patch.object(shared.opts, "save") as save:
+                    shared.opts.data["sd_model_checkpoint"] = initial
+                    choices = self.script.current_axis_options[self.checkpoint].choices
+                    before = list(choices())
+                    self.selected.clear()
+                    result = self.grid("X", [self.a.title])
+                    self.assertEqual(self.selected, [self.a])
+                    self.assertIs(sd_models.select_checkpoint(), self.b)
+                    self.assertIn(f"Model hash: {self.a.shorthash}", result.infotexts[-1])
+                    self.assertEqual(list(choices()), before)
+                    self.assertIsNone(sd_models.get_closet_checkpoint_match(str(target)))
+                    save.assert_not_called()
+
+    def test_failed_generation_restores_the_captured_path_and_other_options_after_removal(self):
+        shared.opts.data["sd_model_checkpoint"] = self.b.title
+        shared.opts.data["img2img_fix_steps"] = False
+        self.p.override_settings.update(sd_model_checkpoint=self.a.filename, img2img_fix_steps=True)
+
+        def fail_after_removal(p):
+            self.assertTrue(shared.opts.img2img_fix_steps)
+            self.assertIs(sd_models.select_checkpoint(), self.a)
+            sd_models.checkpoint_aliases = {}
+            sd_models.checkpoints_list = {}
+            self.a.register()
+            raise RuntimeError("generation failed")
+
+        with patch.object(processing, "process_images_inner", fail_after_removal):
+            with self.assertRaisesRegex(RuntimeError, "generation failed"):
+                processing.process_images(self.p)
+        self.assertEqual(shared.opts.sd_model_checkpoint, self.b.filename)
+        self.assertFalse(shared.opts.img2img_fix_steps)
+        with self.assertRaises(FileNotFoundError):
+            sd_models.select_checkpoint()
+
     def test_missing_after_confirmation_stops_before_changing_the_override(self):
         xyz_grid.confirm_checkpoints(self.p, [self.b.title])
         with patch.object(sd_models, "get_closet_checkpoint_match", return_value=None):

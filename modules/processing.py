@@ -891,11 +891,17 @@ _overridden_modules: Optional[list[str]] = None
 
 def _capture_override_settings(overrides: dict[str, Any]) -> dict[str, Any]:
     """Capture effective values, including defaults omitted from config.json."""
-    return {
+    captured = {
         key: opts.data[key] if key in opts.data else opts.get_default(key)
         for key in overrides
         if key in opts.data_labels
     }
+    if "sd_model_checkpoint" in captured:
+        # Titles can change during generation when a hash becomes available.
+        original = sd_models.checkpoint_aliases.get(captured["sd_model_checkpoint"])
+        if original is not None:
+            captured["sd_model_checkpoint"] = original.filename
+    return captured
 
 
 def process_images(p: StableDiffusionProcessing) -> Processed:
@@ -957,7 +963,7 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
             p.scripts.on_process_cleanup(p)
         # restore original options
         if p.override_settings_restore_afterwards:
-            set_config(stored_opts, save_config=False)
+            set_config(stored_opts, save_config=False, restore_checkpoint=True)
         if _vae_override is not None:
             sd_vae.restore_vae_weights()
             _overridden_modules = None

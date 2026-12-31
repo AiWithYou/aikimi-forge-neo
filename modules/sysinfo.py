@@ -221,10 +221,12 @@ def set_config(
     save_config=True,
     *,
     allow_generation_module_override=False,
+    restore_checkpoint=False,
 ) -> list[str]:
     from modules import sd_models, shared
     from modules_forge import main_entry
 
+    restoring = restore_checkpoint and not is_api and not save_config
     should_refresh_model_loading_params = False
     changed_keys: list[str] = []
     validated_values: dict[str, Any] = {}
@@ -256,7 +258,7 @@ def set_config(
             raise InvalidOptionTypeError(
                 f"Invalid type for option {k}: expected {type(expected).__name__}"
             )
-        if k == "sd_model_checkpoint" and v is not None and v not in sd_models.checkpoint_aliases:
+        if k == "sd_model_checkpoint" and not restoring and v is not None and v not in sd_models.checkpoint_aliases:
             raise InvalidOptionTypeError("The requested checkpoint is not available.")
 
         if is_generation_module_override:
@@ -276,7 +278,11 @@ def set_config(
         # checkpoints, modules, and options pertaining to memory management are managed in dedicated functions
         # If values for these options change, call refresh_model_loading_parameters()
         if k == "sd_model_checkpoint":
-            checkpoint_changed = main_entry.checkpoint_change(v, preset=None, save=False, refresh=False)
+            if restoring:
+                # Restore the captured selection, even if removed. Never register the target of a link.
+                checkpoint_changed = shared.opts.set(k, v)
+            else:
+                checkpoint_changed = main_entry.checkpoint_change(v, preset=None, save=False, refresh=False)
             if checkpoint_changed:
                 should_refresh_model_loading_params = True
                 changed_keys.append(k)
