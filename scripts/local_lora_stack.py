@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import stat
+from contextlib import ExitStack
 from pathlib import Path
 
 import gradio as gr
@@ -78,6 +79,12 @@ def _registered_alias(available_networks, path, multiple):
     return None
 
 
+def _register_network(network, networks, alias, path):
+    entry = network.NetworkOnDisk(alias, str(path))
+    networks.available_networks[alias] = entry
+    networks.available_network_aliases[alias] = entry
+
+
 def apply_selections(processing, names, rows):
     import network
     import networks
@@ -111,10 +118,21 @@ def apply_selections(processing, names, rows):
                 raise ValueError(f"プロンプトとLoRA選択欄に同じファイルがあります: {path.name}")
         local_assets.read_header(path)
         active.append((alias, path, item["strength"]))
-    for alias, path, _strength in active:
-        entry = network.NetworkOnDisk(alias, str(path))
-        networks.available_networks[alias] = entry
-        networks.available_network_aliases[alias] = entry
+    if len(active) == 1:
+        alias, path, _strength = active[0]
+        _register_network(network, networks, alias, path)
+    elif active:
+        cache = getattr(network, "cache", None)
+        pending = ["safetensors-metadata", "hashes-addnet"] if cache is not None else []
+        with ExitStack() as stack:
+            for alias, path, _strength in active:
+                # Let NetworkOnDisk initialize each cache on first use. Embedded hashes can skip AddNet entirely.
+                for key in pending.copy():
+                    store = cache.caches.get(key)
+                    if store is not None:
+                        stack.enter_context(store.connection_scope())
+                        pending.remove(key)
+                _register_network(network, networks, alias, path)
     for alias, _path, strength in active:
         tag = f" <lora:{alias}:{strength:.12g}>"
         processing.prompt = (

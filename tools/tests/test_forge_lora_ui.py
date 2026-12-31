@@ -2,9 +2,11 @@
 
 import importlib.util
 import json
+import sqlite3
 import struct
 import sys
 import unittest
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +15,9 @@ from unittest.mock import Mock, patch
 
 import gradio as gr
 
+from modules.file_identity import cache_file_identity
 from modules_forge import local_assets
+from tools.tests.test_runtime_efficiency import load_definitions
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -48,12 +52,32 @@ class ForgeLoraUITests(unittest.TestCase):
             "_anima_standard_lora_ui", ROOT / "extensions-builtin/anima-3-8b/anima3b/standard_lora.py"
         )
 
-    def create(self, relative):
+    def create(self, relative, **metadata):
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        header = json.dumps({"weight": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).encode()
+        tensors = {"weight": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}
+        if metadata:
+            tensors["__metadata__"] = metadata
+        header = json.dumps(tensors).encode()
         path.write_bytes(struct.pack("<Q", len(header)) + header + b"0000")
         return str(path)
+
+    def use_disk_cache(self):
+        with patch.dict(sys.modules, {"modules.paths": SimpleNamespace(data_path=self.root)}):
+            cache = load_module("_stack_cache", ROOT / "modules/cache.py")
+        cache.cache_dir = self.root
+        package = ModuleType("modules")
+        package.cache, package.shared, package.errors = cache, self.picker.shared, Mock()
+        package.sd_models = SimpleNamespace(
+            **load_definitions("modules/sd_models.py", {"read_metadata_from_safetensors"}, {"errors": package.errors})
+        )
+        with patch.dict(sys.modules, {"modules": package, "modules.cache": cache}):
+            package.hashes = load_module("_stack_hashes", ROOT / "modules/hashes.py")
+            network = load_module("_stack_network", ROOT / "extensions-builtin/sd_forge_lora/network.py")
+        self.network.cache = cache
+        self.network.NetworkOnDisk = network.NetworkOnDisk
+        self.networks.available_network_hash_lookup = {}
+        return cache
 
     def save(self, *settings):
         local_assets.save_selection(
@@ -218,6 +242,95 @@ class ForgeLoraUITests(unittest.TestCase):
         self.assertIn("<lora:landscape/style:-0.7>", processing.prompt)
         self.assertTrue(all(prompt.count("<lora:") == 2 for prompt in processing.all_prompts))
         self.assertEqual({entry.filename for entry in self.networks.available_networks.values()}, {first, second})
+
+    @contextmanager
+    def track_connections(self):
+        connect = sqlite3.connect
+        connections, queries = [], []
+
+        def track(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connections.append(connection)
+            connection.set_trace_callback(queries.append)
+            return connection
+
+        with patch.object(sqlite3, "connect", track):
+            yield connections, queries
+        for connection in connections:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
+    def test_stack_reuses_connections_after_each_cache_is_initialized(self):
+        cache = self.use_disk_cache()
+        names = [self.create(f"{i}.safetensors") for i in range(4)]
+        for state, regular, init in (("uninitialized", 5, 2), ("empty", 2, 0), ("warm", 2, 0)):
+            if state == "empty":
+                cache.caches["safetensors-metadata"].clear()
+            with self.subTest(state=state), self.track_connections() as (connections, queries):
+                self.picker.apply_selections(self.processing(), names, [[name, 1] for name in names])
+                self.assertEqual(sum(query.startswith("CREATE TABLE") for query in queries), init)
+                self.assertEqual(len(connections), regular + init)
+                self.assertEqual(sum(query.startswith("SELECT") for query in queries), 8)
+
+    def test_stack_defers_addnet_failure_until_needed_and_preserves_partial_registration(self):
+        cache = self.use_disk_cache()
+        cache.cache("safetensors-metadata")
+        first = self.create("first.safetensors", sshs_model_hash="a" * 64)
+        second = self.create("second.safetensors")
+        processing = self.processing()
+        with (
+            self.track_connections() as (connections, _),
+            patch.object(cache, "MetadataCache", side_effect=PermissionError("AddNet denied")) as initialize,
+            self.assertRaisesRegex(PermissionError, "AddNet denied"),
+        ):
+            self.picker.apply_selections(processing, [first, second], [[first, 1], [second, 1]])
+        initialize.assert_called_once()
+        self.assertEqual([entry.filename for entry in self.networks.available_networks.values()], [first])
+        self.assertEqual(self.networks.available_networks, self.networks.available_network_aliases)
+        self.assertEqual(self.networks.available_network_hash_lookup["a" * 12].filename, first)
+        self.assertEqual(processing, self.processing())
+        self.assertEqual(len(connections), 1)
+
+    def test_stack_sees_external_updates_and_deletions_between_constructors(self):
+        cache = self.use_disk_cache()
+        names = [self.create(f"{name}.safetensors") for name in ("first", "updated", "deleted")]
+        for path in names:
+            self.networks.available_networks[Path(path).stem] = SimpleNamespace(filename=path)
+        metadata = cache.cache("safetensors-metadata")
+        addnet = cache.cache("hashes-addnet")
+        other_metadata = cache.MetadataCache(self.root / "safetensors-metadata")
+        other_addnet = cache.MetadataCache(self.root / "hashes-addnet")
+        for path in names[1:]:
+            key = "lora/" + Path(path).stem
+            identity = cache_file_identity(path)
+            metadata[key] = {"file_identity": identity, "value": {"ss_output_name": "old"}}
+            addnet[key] = {"file_identity": identity, "sha256": "a" * 64}
+        constructor = self.network.NetworkOnDisk
+
+        def build(name, filename):
+            entry = constructor(name, filename)
+            if name == "first":
+                version = cache_file_identity(names[1])
+                other_metadata["lora/updated"] = {"file_identity": version, "value": {"ss_output_name": "new"}}
+                other_addnet["lora/updated"] = {"file_identity": version, "sha256": "b" * 64}
+                del other_metadata["lora/deleted"]
+                del other_addnet["lora/deleted"]
+            return entry
+
+        with patch.object(self.network, "NetworkOnDisk", build):
+            self.picker.apply_selections(self.processing(), names, [[name, 1] for name in names])
+        entries = self.networks.available_networks
+        self.assertEqual((entries["updated"].alias, entries["updated"].hash), ("new", "b" * 64))
+        self.assertEqual((entries["deleted"].alias, entries["deleted"].hash), ("deleted", ""))
+
+    def test_stack_does_not_consult_caches_for_zero_or_one_active_file(self):
+        self.network.cache = Mock()
+        first = self.create("first.safetensors")
+        second = self.create("second.safetensors")
+        for rows in ([], [[first, 0], [second, 0]], [[first, 1], [second, 0]]):
+            self.picker.apply_selections(self.processing(), [name for name, _ in rows], rows)
+        self.network.NetworkOnDisk.assert_called_once()
+        self.assertEqual(self.network.cache.mock_calls, [])
 
     def test_alias_lookup_skips_unrelated_regular_files_and_stops_at_the_first_match(self):
         prefix = self.create("Lora/prefix.safetensors")
