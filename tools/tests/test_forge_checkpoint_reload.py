@@ -255,6 +255,46 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         self.namespace["script_callbacks"].model_loaded_callback.assert_not_called()
         self.assertEqual(self.data.forge_hash, "")
 
+    def test_unhashed_selection_cannot_be_replaced_before_loading_without_a_rescan(self):
+        target = self.namespace["CheckpointSelection"](str(self.source))
+        self.source.write_bytes(b"different")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.load_temporary(target, None)
+        self.data.set_sd_model.assert_not_called()
+
+    def test_hashing_another_file_on_the_same_entry_cannot_retarget_a_selection(self):
+        target = self.namespace["CheckpointSelection"](str(self.source))
+        self.source.write_bytes(b"different")
+        self.namespace["hashes"].sha256 = Mock(return_value="b" * 64)
+        self.info.calculate_shorthash()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.current()
+        self.assertIs(self.namespace["CheckpointSelection"](str(self.source)).current(), self.info)
+
+    def test_a_write_during_loading_or_hashing_cannot_publish_the_model_or_poison_a_retry(self):
+        for stage in ("load", "hash"):
+            with self.subTest(stage=stage):
+                self.source.write_bytes(b"original")
+                target = self.namespace["CheckpointSelection"](str(self.source))
+                loader = self.install_loader(Mock())
+                self.namespace.update(script_callbacks=Mock(), processing=SimpleNamespace())
+                self.data.set_sd_model = Mock()
+
+                def replace(*args, stage=stage, **kwargs):
+                    self.source.write_bytes(b"replacement")
+                    return Mock() if stage == "load" else "b" * 64
+
+                loader.forge_loader.side_effect = replace if stage == "load" else None
+                self.namespace["hashes"].sha256 = Mock(side_effect=replace if stage == "hash" else None, return_value="b" * 64)
+                with stub_modules({"backend.loader": loader}):
+                    for _ in range(2):
+                        with self.assertRaisesRegex(ValueError, "changed"):
+                            self.reload(selection=target)
+                loader.forge_loader.assert_called_once()
+                self.data.set_sd_model.assert_not_called()
+                self.namespace["script_callbacks"].model_loaded_callback.assert_not_called()
+                self.assertEqual(self.data.forge_hash, "")
+
     def test_temporary_file_replaced_while_unloading_is_rejected_before_loading(self):
         selection = self.namespace["CheckpointSelection"](str(self.source))
         loader = self.install_loader(lambda: self.rewrite_outside_legacy_hash(self.source))

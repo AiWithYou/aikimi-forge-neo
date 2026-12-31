@@ -80,7 +80,9 @@ class HiresConditioningCacheTests(unittest.TestCase):
         self.reload()
         # Use the second model without modifying the configured first-pass settings.
         params = self.parameters(hires)
-        selection = SimpleNamespace(current=lambda: params["checkpoint_info"])
+        selection = SimpleNamespace(
+            current=lambda: params["checkpoint_info"], verify_file=lambda info: self.assertIs(info, params["checkpoint_info"])
+        )
         entry = SimpleNamespace(model_loading_parameters=lambda info, modules: dict(params, checkpoint_info=info))
         with patch.dict("sys.modules", {"modules_forge.main_entry": entry}):
             self.reload(selection=selection)

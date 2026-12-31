@@ -162,18 +162,25 @@ class CheckpointInfo:
         self._path_key = os.path.normcase(filename)
         self._hash_request = self._hash_applied = 0
         self._digest = [None]
+        self._selected_version = None
         self._set_hash(hashes.sha256_from_cache(self.filename, cache_key, False, prefetched_sha256_entry))
 
     @property
     def sha256(self):
         return self._digest[0]
 
-    def _set_hash(self, sha256):
+    def file_version(self):
+        from modules_forge.local_assets import file_version
+
+        return file_version(self.filename)
+
+    def _set_hash(self, sha256, *, version=None):
         # Unhashed selections share the first result. Never overwrite a known digest.
-        if self.sha256 is not None:
+        if self.sha256 is not None or self._selected_version != version:
             self._digest = [sha256]
         else:
             self._digest[0] = sha256
+        self._selected_version = None
         self.shorthash = sha256[:10] if sha256 else None
         suffix = f" [{self.shorthash}]" if self.shorthash else ""
         self.title = self.name + suffix
@@ -201,6 +208,7 @@ class CheckpointInfo:
             self._hash_request += 1
             request = self._hash_request
         sha256 = hashes.sha256(self.filename, self.cache_key(self.filename))
+        version = self.file_version() if self._selected_version is not None and sha256 else None
         with _checkpoint_lock:
             # A later request may already have confirmed even an unchanged digest.
             if request < self._hash_applied:
@@ -213,7 +221,7 @@ class CheckpointInfo:
             if sha256 == self.sha256:
                 return self.shorthash
             old_ids = self.ids
-            self._set_hash(sha256)
+            self._set_hash(sha256, version=version)
             # A refresh may have removed or replaced this instance while hashing.
             if registered:
                 checkpoints_list, checkpoint_aliases = _checkpoint_index(
@@ -406,35 +414,70 @@ class CheckpointSelection:
                 raise ValueError(f'Could not find checkpoint with name "{name}"')
             self.path_key = self.info._path_key
             self._digest = self.info._digest
+        self._confirmed = None
+        self._resolved = None
+        self._bind(self.info)
 
     @property
     def sha256(self):
-        return self._digest[0]
+        return self._confirmed or self._digest[0]
 
-    def confirm_loaded(self, info):
+    def _bind(self, info):
+        version = info.file_version()
         with _checkpoint_lock:
-            if self.sha256 and self.sha256 != info.sha256:
-                raise ValueError("The selected checkpoint changed during loading.")
-            # A rescan may have replaced the original, still-unhashed entry.
+            if checkpoint_aliases.get(info._path_key) is not info:
+                raise ValueError("The selected checkpoint changed during refresh.")
+            if self.sha256:
+                if self.sha256 != info.sha256:
+                    raise ValueError("The selected checkpoint changed during refresh.")
+            elif self._resolved is not None and (self._version != version or (version[2] is None and info is not self._resolved)):
+                raise ValueError("The selected checkpoint changed before its hash was known.")
+            if not info.sha256:
+                # Only share the first hash with selections made on this file version.
+                if info._selected_version not in (None, version):
+                    info._digest = [None]
+                info._selected_version = version
+            self._resolved = info
             self._digest = info._digest
+            self._version = version
+        return info
+
+    def verify_file(self, info):
+        if self._resolved is not info or info.file_version() != self._version:
+            raise ValueError("The selected checkpoint changed during loading.")
+
+    def confirm_loaded(self, digest):
+        with _checkpoint_lock:
+            if self.sha256 and self.sha256 != digest:
+                raise ValueError("The selected checkpoint changed during loading.")
+            self._confirmed = digest
+
+    def is_loaded(self, model):
+        # The registry entry can be rehashed in place after the weights were loaded.
+        active = model.sd_checkpoint_info
+        if active is None or active._path_key != self._resolved._path_key:
+            return False
+        digest, version = model.loaded_checkpoint
+        return version == self._version and (not self.sha256 or digest == self.sha256)
 
     def matches(self, info):
         return info._path_key == self.path_key and (not self.sha256 or info.sha256 == self.sha256)
 
     def current(self):
         with _checkpoint_lock:
+            if checkpoint_aliases.get(self._resolved._path_key) is self._resolved and self._resolved._digest is self._digest:
+                return self._resolved
             current = checkpoint_aliases.get(self.path_key)
-            if current is not None and self.matches(current):
-                return current
-            if self.sha256:
+            if self.sha256 and (current is None or not self.matches(current)):
                 basename = os.path.basename(self.path_key)
                 moved = [
                     info for info in checkpoints_list.values()
                     if info.sha256 == self.sha256 and os.path.basename(info._path_key) == basename
                 ]
-                if len(moved) == 1:
-                    return moved[0]
-        raise ValueError(f"The selected checkpoint changed or is no longer available: {self.info.name}")
+                current = moved[0] if len(moved) == 1 else None
+        if current is None:
+            raise ValueError(f"The selected checkpoint changed or is no longer available: {self.info.name}")
+        return self._bind(current)
 
 
 def get_closet_checkpoint_match(search_string, *, from_infotext=False):
@@ -677,7 +720,9 @@ def loading_file_identity(parameters):
         path = Path(filename).resolve()
         version = file_version(path)
         # Volumes without a reliable change counter require content verification.
-        result.append((str(path), version if version[2] is not None else file_identity(path)["sha256"]))
+        if version[2] is None:
+            version += (file_identity(path)["sha256"],)
+        result.append((str(path), version))
     return result
 
 
@@ -703,6 +748,8 @@ def forge_model_reload(*, selection=None, additional_modules=None):
                 parameters = dict(configured, checkpoint_info=checkpoint_info)
                 parameters["additional_modules"] = list(parameters["additional_modules"])
             parameters["file_identity"] = loading_file_identity(parameters)
+            if selection is not None:
+                selection.verify_file(checkpoint_info)
             if configured is not None:
                 configured.update(parameters)
         except Exception:
@@ -713,9 +760,9 @@ def forge_model_reload(*, selection=None, additional_modules=None):
         current_hash = str(parameters)
         dynamic_args.online_lora = parameters.get("online_lora", False)
 
-        if model_data.forge_hash == current_hash:
+        if model_data.forge_hash == current_hash and (selection is None or selection.is_loaded(model_data.sd_model)):
             if selection is not None:
-                selection.confirm_loaded(model_data.sd_model.sd_checkpoint_info)
+                selection.confirm_loaded(model_data.sd_model.loaded_checkpoint[0])
             return model_data.sd_model, False
 
         model_data.last_load_seconds = None
@@ -759,11 +806,25 @@ def _forge_model_reload(current_hash, parameters, selection):
             # Unloading can yield to a rescan. Never read another file under the old cache key.
             if selection.current()._path_key != checkpoint_info._path_key or loading_file_identity(parameters) != parameters["file_identity"]:
                 raise ValueError("The selected checkpoint changed during loading.")
+
+        def verify_files():
+            from modules_forge.local_assets import file_version
+
+            # Even on volumes without ChangeTime, avoid another full read of every weight.
+            for filename, (_, expected) in zip((state_dict, *additional_state_dicts), parameters["file_identity"], strict=True):
+                if file_version(filename) != expected[:4]:
+                    raise ValueError("The selected checkpoint or one of its modules changed during loading.")
+
         sd_model = forge_loader(state_dict, additional_state_dicts=additional_state_dicts)
         timer.record("forge model load")
-        sd_model.sd_model_hash = checkpoint_info.calculate_shorthash()
+        verify_files()
+        checkpoint_info.calculate_shorthash()
+        digest = checkpoint_info.sha256
+        verify_files()
         if selection is not None:
-            selection.confirm_loaded(checkpoint_info)
+            selection.confirm_loaded(digest)
+        sd_model.loaded_checkpoint = (digest, parameters["file_identity"][0][1][:4])
+        sd_model.sd_model_hash = digest[:10] if digest else None
         timer.record("calculate hash")
     except Exception:
         model_data.sd_model = FakeInitialModel()
@@ -780,7 +841,7 @@ def _forge_model_reload(current_hash, parameters, selection):
     if _last_frame is not None:
         setattr(sd_model, "end_image", _last_frame)
 
-    shared.opts.data["sd_checkpoint_hash"] = checkpoint_info.sha256
+    shared.opts.data["sd_checkpoint_hash"] = digest
     model_data.set_sd_model(sd_model)
 
     processing.opt_f = sd_model.forge_objects.vae.upscale_ratio if isinstance(sd_model.forge_objects.vae.upscale_ratio, int) else 8

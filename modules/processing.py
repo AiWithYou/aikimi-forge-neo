@@ -1511,7 +1511,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         selection = self.hr_selection
         target = selection.current() if selection is not None else None
         modules = self.hr_loading_modules
-        switch = target is not None and (self.firstpass_image is not None or target is not self.sd_model.sd_checkpoint_info)
+        switch = target is not None and (self.firstpass_image is not None or not selection.is_loaded(self.sd_model))
         if switch or (modules is not None and modules != shared.opts.forge_additional_modules):
             loaded, _ = sd_models.forge_model_reload(selection=selection, additional_modules=modules)
             if selection is not None:

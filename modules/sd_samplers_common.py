@@ -269,8 +269,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
     selection = cfg_denoiser.p.refiner_selection
     refiner_checkpoint_info = selection.current()
-    active = shared.sd_model.sd_checkpoint_info
-    if refiner_checkpoint_info is active or selection.matches(active):
+    if selection.is_loaded(shared.sd_model):
         return False
 
     cfg_denoiser.p.extra_generation_params["Refiner"] = refiner_checkpoint_info.infotext_title()
@@ -302,6 +301,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
         model = sd_model.forge_objects.unet.model.diffusion_model
 
+        selection.verify_file(refiner_checkpoint_info)
         sd, metadata = load_torch_file(refiner_checkpoint_info.filename, return_metadata=True)
         sd, metadata = convert_quantization(sd, metadata)
         sd = preprocess_state_dict(sd)
@@ -310,6 +310,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
 
         sd = try_filter_state_dict(sd, guess.unet_key_prefix)
 
+        selection.verify_file(refiner_checkpoint_info)
         main_entry.logger.info("Reloading state_dict...")
         ORIGINAL_CHECKPOINT = shared.sd_model.sd_checkpoint_info.filename
         load_state_dict(model, sd, ignore_start="llm")

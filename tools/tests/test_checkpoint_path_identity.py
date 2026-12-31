@@ -340,17 +340,19 @@ class CheckpointPathIdentityTests(unittest.TestCase):
     def selection(self, name):
         return self.namespace["CheckpointSelection"](name)
 
-    def switch_refiner(self, initial, selection, *, switch=True):
+    def switch_refiner(self, initial, selection, *, switch=True, resident=None):
         source = ROOT / "modules/sd_samplers_common.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         tree.body = [n for n in tree.body if getattr(n, "name", None) == "apply_refiner"]
         opts = SimpleNamespace(sd_model_checkpoint=initial, refiner_use_steps=False, refiner_fast_sd=False)
-        model = Mock(sd_checkpoint_info=self.namespace["get_closet_checkpoint_match"](initial))
+        info = self.namespace["get_closet_checkpoint_match"](initial)
+        model = resident or Mock(sd_checkpoint_info=info, loaded_checkpoint=(info.sha256, local_assets.file_version(info.filename)))
         loaded = []
 
         def reload_model(*, selection):
             self.assertEqual(opts.sd_model_checkpoint, initial)
-            model.sd_checkpoint_info = selection.current()
+            current = model.sd_checkpoint_info = selection.current()
+            model.loaded_checkpoint = (current.sha256, local_assets.file_version(current.filename))
             loaded.append(model.sd_checkpoint_info.filename)
             return model, True
 
@@ -390,6 +392,50 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         for captured in (selection, latest):
             with self.assertRaises(ValueError):
                 captured.current()
+
+    def test_first_hash_on_a_refreshed_entry_cannot_redirect_an_earlier_selection(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.list_models()
+        target = self.selection(str(path))
+        self.list_models()
+        self.namespace["get_closet_checkpoint_match"](str(path)).calculate_shorthash()
+        archive = self.make_file(self.models / "old")
+        path.replace(archive)
+        path.write_bytes(b"replacement")
+        self.files.append(str(archive))
+        self.hashes.sha256_from_cache = lambda name, *_: ("a" if name == str(archive) else "b") * 64
+        self.list_models()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            target.current()
+
+    def test_unhashed_selection_rechecks_once_per_refresh_outside_the_registry_lock(self):
+        self.files = [str(self.make_file(self.models))]
+        self.list_models()
+        version = local_assets.file_version
+
+        def read(path):
+            self.assertFalse(self.namespace["_checkpoint_lock"].locked())
+            return version(path)
+
+        with patch.object(local_assets, "file_version", side_effect=read) as stamp:
+            target = self.selection(self.files[0])
+            self.list_models()
+            active = target.current()
+            self.assertIsNot(active, target.info)
+            stamp.reset_mock()
+            for _ in range(16):
+                self.assertIs(target.current(), active)
+            stamp.assert_not_called()
+
+    def test_weak_file_version_cannot_identify_a_new_unhashed_entry(self):
+        self.files = [str(self.make_file(self.models))]
+        self.list_models()
+        with patch.object(local_assets, "file_version", return_value=(0, 0, None, 10)):
+            target = self.selection(self.files[0])
+            self.list_models()
+            with self.assertRaisesRegex(ValueError, "changed"):
+                target.current()
 
     def test_first_digest_is_retained_for_each_unhashed_selection(self):
         path = str(self.make_file(self.models))
@@ -439,6 +485,23 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.list_models()
         self.assertEqual(self.switch_refiner(initial, target)[0], [moved])
         self.assertEqual(self.switch_refiner(moved, target, switch=False)[0], [])
+
+        info = target.current()
+        resident = Mock(sd_checkpoint_info=info, loaded_checkpoint=(info.sha256, local_assets.file_version(moved)))
+        self.list_models()
+        self.assertEqual(self.switch_refiner(moved, target, switch=False, resident=resident)[0], [])
+
+    def test_refiner_uses_the_loaded_digest_even_when_the_entry_was_rehashed(self):
+        path = self.make_file(self.models)
+        self.files = [str(path)]
+        self.list_models()
+        info = self.selection(str(path)).info
+        info.calculate_shorthash()
+        resident = Mock(sd_checkpoint_info=info, loaded_checkpoint=(info.sha256, local_assets.file_version(path)))
+        self.hashes.sha256 = lambda *_: "a" * 10 + "b" * 54
+        info.calculate_shorthash()
+        target = self.selection(str(path))
+        self.assertEqual(self.switch_refiner(str(path), target, resident=resident)[0], [str(path)])
 
     def test_refiner_rechecks_the_full_digest_when_the_selected_path_changes(self):
         initial = str(self.make_file(self.models, "initial.ckpt"))
@@ -758,6 +821,22 @@ class CheckpointPathIdentityTests(unittest.TestCase):
             with self.subTest(default=default):
                 self.assertEqual(ui.refresh_checkpoint_selection(selected, [default, *tiles(True)])["value"], default)
                 self.assertEqual(ui.checkpoint_from_infotext(selected, default), default)
+
+    def test_refresh_does_not_replace_a_missing_root_file_with_a_nested_namesake(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        ui, opts, _ = load_main_entry()
+        ui.sd_models.get_closet_checkpoint_match = self.namespace["get_closet_checkpoint_match"]
+        root = self.make_file(self.models)
+        self.files = [str(root), str(self.make_file(self.models / "sub"))]
+        self.list_models()
+        root.unlink()
+        self.files.pop(0)
+        self.list_models()
+        for short in (False, True):
+            opts.sd_checkpoint_dropdown_use_short = short
+            choices = ["None", *self.namespace["checkpoint_tiles"](short)]
+            self.assertEqual(ui.refresh_checkpoint_selection(root.name, choices)["value"], "None")
 
     def test_refresh_keeps_the_selected_model_after_hashing_and_moving_it(self):
         from tools.tests.test_additional_module_identity import load_main_entry

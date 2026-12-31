@@ -515,8 +515,7 @@ def saved_checkpoint_value(current):
 def refresh_checkpoint_selection(current, choices):
     if current in choices:
         return gr.update(choices=choices, value=current)
-    info = _checkpoint_for_selection(current)
-    value = info.tile(shared.opts.sd_checkpoint_dropdown_use_short) if info is not None else choices[0]
+    value = saved_checkpoint_value(current)
     return gr.update(choices=choices, value=value if value in choices else choices[0])
 
 
