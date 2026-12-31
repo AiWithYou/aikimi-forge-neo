@@ -6,9 +6,11 @@ import os
 import sys
 import unittest
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
@@ -392,6 +394,64 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertEqual(self.dropdown(restored), original)
         self.assertEqual(self.dropdown(restored)[vae.name], selected[0])
         self.assertEqual(self.ui.resolve_module_value(vae.name), str(vae.resolve()))
+
+    def test_module_deleted_without_a_refresh_cannot_be_saved(self):
+        old = self.root / "models/VAE/old.safetensors"
+        old.parent.mkdir(parents=True)
+        old.touch()
+        editor = self.build_editor({"vae_te": [str(old)]})
+        selected = self.open_editor(editor)["value"]
+        old.unlink()
+        with self.assertRaises(self.ui.gr.Error):
+            editor.save_user_metadata("model", "edited", "", selected, "xl")
+        editor.write_user_metadata.assert_not_called()
+
+    def test_late_scan_cannot_replace_the_newer_editors_module_registry(self):
+        first = self.root / "models/VAE/a/shared.safetensors"
+        second = self.root / "models/VAE/b/shared.safetensors"
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir(parents=True)
+        first.touch()
+        editor = self.build_editor({"vae_te": [str(first)]})
+        selected = self.open_editor(editor)["value"]
+        scan = self.ui.find_files_with_extensions
+        enumerated, queued, resume = Event(), Event(), Event()
+
+        def pause_first(root, extensions):
+            files = scan(root, extensions)
+            if str(first) in files:
+                enumerated.set()
+                self.assertTrue(resume.wait(10))
+            return files
+
+        def refresh_second():
+            queued.set()
+            self.ui.refresh_module_registry()
+
+        with mock.patch.object(self.ui, "find_files_with_extensions", pause_first), ThreadPoolExecutor(max_workers=2) as pool:
+            previous = pool.submit(self.ui.refresh_module_registry)
+            try:
+                self.assertTrue(enumerated.wait(5))
+                first.unlink()
+                second.touch()
+                later = pool.submit(refresh_second)
+                self.assertTrue(queued.wait(5))
+                # Readers keep the prior list while only the two filesystem scans serialize.
+                self.assertTrue(self.ui._module_scan_lock.locked())
+                self.assertFalse(later.done())
+                self.assertIn(selected[0], self.ui.checkpoint_module_snapshot()[0])
+            finally:
+                resume.set()
+            previous.result(timeout=5)
+            later.result(timeout=5)
+
+        current = self.ui.checkpoint_module_snapshot()[0]
+        self.assertEqual({path for _, path in current.values()}, {str(second)})
+        with self.assertRaises(self.ui.gr.Error):
+            editor.save_user_metadata("model", "edited", "", selected, "xl")
+        editor.write_user_metadata.assert_not_called()
+        editor.save_user_metadata("model", "edited", "", list(current), "xl")
+        self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(second)])
 
     def test_same_name_replacement_cannot_be_saved_after_another_tab_refreshes(self):
         original = self.root / "models/VAE/first/shared.safetensors"

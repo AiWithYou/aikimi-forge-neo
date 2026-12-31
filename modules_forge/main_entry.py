@@ -63,6 +63,7 @@ _module_basename_to_selectors: dict[str, tuple[str, ...]] = {}
 _module_infotext_to_selectors: dict[str, tuple[str, ...]] = {}
 _unresolved_module_choices: dict[str, str] = {}
 _module_registry_lock = threading.Lock()
+_module_scan_lock = threading.Lock()
 _module_registry_initialized = False
 _legacy_module_migration_complete = False
 
@@ -147,6 +148,11 @@ def _duplicate_module_selector(basename: str, root_label: str, identity: str, us
 
 
 def _rebuild_module_registry(module_roots: list[tuple[str, str]], extensions=MODULE_FILE_EXTENSIONS) -> None:
+    with _module_scan_lock:
+        _scan_module_registry(module_roots, extensions)
+
+
+def _scan_module_registry(module_roots: list[tuple[str, str]], extensions) -> None:
     candidates: list[tuple[str, str, str, str]] = []
     seen_paths = set()
     for root_index, (root_label, root) in enumerate(module_roots):

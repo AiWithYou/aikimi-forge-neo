@@ -40,7 +40,7 @@ def _selected_paths(values):
     if "Built in" in values:
         raise gr.Error("Select Built in alone or remove it before choosing additional modules.")
     modules, _, _ = main_entry.checkpoint_module_snapshot()
-    if any(key not in modules for key in values):
+    if any(key not in modules or not os.path.isfile(modules[key][1]) for key in dict.fromkeys(values)):
         raise gr.Error("A selected VAE or text encoder is unavailable. Refresh the list and reselect it.")
     return sorted({modules[key][1] for key in values}, key=os.path.normcase)
 
