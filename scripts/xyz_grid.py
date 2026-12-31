@@ -101,7 +101,7 @@ def apply_size(p: StableDiffusionProcessing, x: str, _):
 
 
 def apply_checkpoint(p: StableDiffusionProcessing, x: str, _):
-    p.override_settings["sd_model_checkpoint"] = modules.sd_models.get_closet_checkpoint_match(x).name
+    p.override_settings["sd_model_checkpoint"] = modules.sd_models.get_closet_checkpoint_match(x).filename
 
 
 def apply_vae_fast(p: StableDiffusionProcessing, x: str, _):

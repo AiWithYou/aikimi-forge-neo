@@ -1,0 +1,125 @@
+"""Exercise the XYZ checkpoint override through process_images without loading weights."""
+
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+
+PACKAGES = Path(__file__).resolve().parents[2] / "modules_forge" / "packages"
+with patch.object(sys, "argv", [sys.argv[0], "--cpu"]), patch.object(sys, "path", [str(PACKAGES), *sys.path]):
+    from modules import shared, shared_init
+
+    if shared.opts is None:
+        with patch("modules.options.Options.load"):
+            shared_init.initialize()
+
+    from modules import processing, sd_models
+    from modules_forge import main_entry
+    from scripts import xyz_grid
+
+
+class XYZCheckpointTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        home, extra = self.root / "home", self.root / "extra"
+        self.enterContext(patch.object(sd_models, "model_path", str(home)))
+        self.enterContext(patch.object(sd_models.cmd_opts, "ckpt_dirs", [str(extra)]))
+        self.enterContext(patch.dict(sd_models.checkpoints_list, clear=True))
+        self.enterContext(patch.dict(sd_models.checkpoint_aliases, clear=True))
+        self.a = self.register(home, "a" * 64)
+        self.b = self.register(extra, "b" * 64)
+
+        self.enterContext(patch.object(shared, "opts", processing.opts))
+        self.enterContext(patch.object(xyz_grid, "opts", processing.opts))
+        self.enterContext(
+            patch.dict(
+                processing.opts.data,
+                sd_model_checkpoint=self.a.filename,
+                forge_additional_modules=[],
+                grid_save=False,
+                multiple_tqdm=False,
+                add_model_name_to_info=True,
+                add_model_hash_to_info=True,
+            )
+        )
+        model = SimpleNamespace(use_distilled_cfg_scale=False, use_shift=False, is_sd1=False)
+        self.enterContext(patch.object(shared, "sd_model", model))
+        self.enterContext(patch.object(xyz_grid, "state", SimpleNamespace(stopping_generation=False)))
+        self.enterContext(patch.object(Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS))
+        self.enterContext(patch.object(main_entry, "refresh_model_loading_parameters"))
+        self.enterContext(patch.object(processing, "manage_model_and_prompt_cache"))
+        self.enterContext(patch.object(processing, "process_images_inner", self.render_cell))
+        self.selected = []
+        self.overrides = []
+        self.p = processing.StableDiffusionProcessing(
+            sd_model=None, seed=1, width=8, height=8, sampler_name="Euler", scheduler="Simple",
+        )
+        self.p.all_prompts, self.p.all_negative_prompts = ["test"], [""]
+        self.script = xyz_grid.Script()
+        self.script.current_axis_options = xyz_grid.axis_options
+        self.checkpoint = next(i for i, opt in enumerate(xyz_grid.axis_options) if opt.label == "Checkpoint name")
+
+    def register(self, directory, digest):
+        directory.mkdir()
+        path = directory / "base.ckpt"
+        path.touch()
+        with patch.object(sd_models.hashes, "sha256_from_cache", return_value=digest):
+            info = sd_models.CheckpointInfo(str(path))
+        info.register()
+        return info
+
+    def render_cell(self, p):
+        info = sd_models.select_checkpoint()
+        self.selected.append(info)
+        self.overrides.append(p.override_settings.get("sd_model_checkpoint"))
+        p.all_seeds, p.all_subseeds = [p.seed], [p.subseed]
+        p.sd_model_name, p.sd_model_hash = info.name_for_extra, info.shorthash
+        text = processing.create_infotext(p, p.all_prompts, p.all_seeds, p.all_subseeds)
+        return processing.Processed(p, [Image.new("RGB", (8, 8))], seed=p.seed, info=text)
+
+    def grid(self, axis=None, titles=None, *, csv_value=None):
+        axes = [(0, "", [])] * 3
+        if axis:
+            axes["XYZ".index(axis)] = (self.checkpoint, csv_value or "", titles or [])
+        return self.script.run(
+            self.p, *axes[0], *axes[1], *axes[2], draw_legend=False, include_lone_images=True,
+            include_sub_grids=True, no_fixed_seeds=True, vary_seeds_x=False, vary_seeds_y=False,
+            vary_seeds_z=False, row_count=1, margin_size=0, csv_mode=csv_value is not None,
+        )
+
+    def test_hashed_choices_select_the_right_files_on_each_axis_without_exposing_paths(self):
+        choices = self.script.current_axis_options[self.checkpoint].choices()
+        self.assertCountEqual(choices, [self.a.title, self.b.title])
+        expected = [self.b, self.a, self.b]
+        titles = [info.title for info in expected]
+        for axis in "XYZ":
+            with self.subTest(axis=axis), patch.object(xyz_grid, "draw_xyz_grid", wraps=xyz_grid.draw_xyz_grid) as draw:
+                self.selected.clear()
+                result = self.grid(axis, titles.copy())
+                self.assertEqual(self.selected, expected)
+                self.assertEqual(draw.call_args.kwargs[f"{axis.lower()}_labels"], titles)
+                self.assertIn(f'{axis} Values: "{",".join(titles)}"', result.infotexts[0])
+                for text in result.infotexts:
+                    self.assertNotIn(self.root.name, text)
+                for text, info in zip(result.infotexts[-len(expected):], expected, strict=True):
+                    self.assertIn(f"Model hash: {info.shorthash}", text)
+                self.assertEqual(shared.opts.sd_model_checkpoint, self.a.filename)
+                self.assertEqual(self.p.override_settings, {})
+
+    def test_explicit_csv_path_stays_in_grid_input_and_clearing_the_axis_restores_the_original(self):
+        result = self.grid("X", csv_value=xyz_grid.list_to_csv_string([self.b.filename]))
+        self.assertIn(self.root.name, result.infotexts[0])
+        self.assertNotIn(self.root.name, result.infotexts[-1])
+        self.grid()
+        self.assertEqual(self.selected, [self.b, self.a])
+        self.assertEqual(self.overrides, [self.b.filename, None])
+        self.assertEqual(shared.opts.sd_model_checkpoint, self.a.filename)
+
+    def test_ambiguous_name_is_rejected_before_generation(self):
+        with self.assertRaisesRegex(RuntimeError, "Unknown Checkpoint"):
+            self.grid("X", csv_value="base.ckpt")
+        self.assertEqual(self.selected, [])
