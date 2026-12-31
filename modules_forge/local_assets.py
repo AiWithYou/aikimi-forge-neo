@@ -65,9 +65,12 @@ def read_header(path: Path) -> dict:
     return header
 
 
-def file_version(path: Path) -> tuple:
-    with Path(path).open("rb") as stream:
-        stat, changed = file_stamp(stream.fileno())
+def file_version(path: Path | int, *, wait: bool = True) -> tuple:
+    if isinstance(path, int):
+        stat, changed = file_stamp(path, wait=wait)
+    else:
+        with Path(path).open("rb") as stream:
+            stat, changed = file_stamp(stream.fileno(), wait=wait)
     return stat.st_size, stat.st_mtime_ns, changed, stat.st_ino
 
 
@@ -173,6 +176,21 @@ def _check_version(path: Path, version: tuple) -> None:
         raise ValueError(f"確認中にファイルが変更されました。再実行してください: {path.name}")
 
 
+def read_sha256(stream, *, check_cancel=None) -> str:
+    """Hash the open stream directly, without consulting or updating either cache."""
+    if check_cancel is None:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+    hasher = hashlib.sha256()
+    while True:
+        check_cancel()
+        chunk = stream.read(1024 * 1024)
+        if not chunk:
+            break
+        hasher.update(chunk)
+    check_cancel()
+    return hasher.hexdigest()
+
+
 def _calculate_digest(path: str, *version, check_cancel=None) -> str:
     if check_cancel is not None:
         check_cancel()
@@ -188,18 +206,7 @@ def _calculate_digest(path: str, *version, check_cancel=None) -> str:
                 check_cancel()
             return entry["sha256"]
     with Path(path).open("rb") as stream:
-        if check_cancel is None:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        else:
-            hasher = hashlib.sha256()
-            while True:
-                check_cancel()
-                chunk = stream.read(1024 * 1024)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-            check_cancel()
-            digest = hasher.hexdigest()
+        digest = read_sha256(stream, check_cancel=check_cancel)
     if version[2] is not None:
         # Reject an unconfirmed read before it can enter the LRU.
         _check_version(Path(path), version)

@@ -43,7 +43,7 @@ def _system_time() -> int:
         return 0
 
 
-def file_stamp(fd: int) -> tuple[os.stat_result, int | None]:
+def file_stamp(fd: int, *, wait: bool = True) -> tuple[os.stat_result, int | None]:
     """Return fstat and a reusable change time, or None for an uncertain Windows stamp."""
     info = os.fstat(fd)
     if os.name != "nt":
@@ -55,7 +55,7 @@ def file_stamp(fd: int) -> tuple[os.stat_result, int | None]:
     if changed is None:
         return info, None
     now = _system_time()
-    if now != changed:
+    if now != changed or not wait:
         return info, changed if now > changed else None
 
     deadline = time.monotonic() + 0.032

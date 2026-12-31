@@ -235,6 +235,32 @@ def _snapshot_versions(path: Path, directory: bool) -> dict:
     return {str(item.relative_to(path)) if directory else "": list(local_assets.file_version(item)) for item in paths}
 
 
+_CHECKPOINT_CHANGED = "選択したチェックポイントが変更されました。実行し直してください。"
+
+
+def _without_change_time(version) -> list:
+    size, modified, _, inode = version
+    return [size, modified, None, inode]
+
+
+def _read_uncached_checkpoint(path: Path, observed: list, *, check_cancel=None) -> tuple[dict, dict]:
+    # Only the initial probe may wait. ChangeTime can recover up to the start of the read.
+    with path.open("rb") as stream:
+        before = list(local_assets.file_version(stream.fileno(), wait=False))
+        if observed != before and observed != _without_change_time(before):
+            raise ValueError(_CHECKPOINT_CHANGED)
+        if check_cancel is not None:
+            check_cancel()
+        digest = local_assets.read_sha256(stream, check_cancel=check_cancel)
+        if before != list(local_assets.file_version(stream.fileno(), wait=False)):
+            raise ValueError(_CHECKPOINT_CHANGED)
+    if check_cancel is not None:
+        check_cancel()
+    if before != list(local_assets.file_version(path, wait=False)):
+        raise ValueError(_CHECKPOINT_CHANGED)
+    return {"path": str(path), "size": before[0], "sha256": digest}, {"": before}
+
+
 def snapshot_checkpoint(checkpoint: str, *, directory: bool = False, check_cancel=None) -> dict | None:
     """Freeze the selected content before a job starts waiting for the GPU."""
     if not checkpoint:
@@ -243,15 +269,18 @@ def snapshot_checkpoint(checkpoint: str, *, directory: bool = False, check_cance
     before = _snapshot_versions(path, directory)
     if directory and check_cancel is not None:
         raise ValueError("フォルダーの中断可能な検証には対応していません。")
-    if directory:
-        identity = local_assets.identity(path)
-    elif check_cancel is None:
-        identity = local_assets.file_identity(path)
+    if not directory and before[""][2] is None:
+        identity, after = _read_uncached_checkpoint(path, before[""], check_cancel=check_cancel)
     else:
-        identity = local_assets.file_identity(path, check_cancel=check_cancel)
-    after = _snapshot_versions(path, directory)
-    if before != after:
-        raise ValueError("選択したチェックポイントが変更されました。実行し直してください。")
+        if directory:
+            identity = local_assets.identity(path)
+        elif check_cancel is None:
+            identity = local_assets.file_identity(path)
+        else:
+            identity = local_assets.file_identity(path, check_cancel=check_cancel)
+        after = _snapshot_versions(path, directory)
+        if before != after:
+            raise ValueError(_CHECKPOINT_CHANGED)
     return {"path": str(path), "directory": directory, "identity": dict(identity), "versions": after}
 
 
@@ -262,14 +291,18 @@ def verify_snapshot(snapshot: dict | None) -> dict | None:
     try:
         path = local_assets.local_path(snapshot["path"], directory=snapshot["directory"])
         versions = _snapshot_versions(path, snapshot["directory"])
-        if versions != snapshot["versions"]:
+        if not snapshot["directory"] and snapshot["versions"] == {"": _without_change_time(versions[""])}:
+            identity, _ = _read_uncached_checkpoint(path, versions[""])
+        elif versions != snapshot["versions"]:
             raise ValueError("version changed")
-        if any(version[2] is None for version in versions.values()):
-            identity = local_assets.identity(path) if snapshot["directory"] else local_assets.file_identity(path)
-            if identity != snapshot["identity"]:
-                raise ValueError("content changed")
+        elif any(version[2] is None for version in versions.values()):
+            identity = local_assets.identity(path)
+        else:
+            return snapshot["identity"]
+        if identity != snapshot["identity"]:
+            raise ValueError("content changed")
     except (OSError, ValueError) as exc:
-        raise ValueError("選択したチェックポイントが変更されました。実行し直してください。") from exc
+        raise ValueError(_CHECKPOINT_CHANGED) from exc
     return snapshot["identity"]
 
 
