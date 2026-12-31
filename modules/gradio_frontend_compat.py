@@ -66,9 +66,15 @@ _BLOCKS_EDITS = (
     ),
     (
         b"await this.handle_data(t.outputs,_.data)",
-        b"await this.handle_data(t.outputs,this.queue.has(t.id)&&t.targets.length===1&&"
-        b'e.event_name==="input"&&e.target_id===this.forgeModules'
+        b"await this.handle_data(t.outputs,isModuleInput&&this.queue.has(t.id)"
         b"?_.data.map((v,i)=>t.outputs[i]===this.forgeModules?void 0:v):_.data)",
+    ),
+    # An unknown name can fail after the user has already removed it.
+    # Gradio drains the pending edit on success but leaves it queued on error.
+    (
+        b"this.submissions.delete(t.id),h.forEach(",
+        b"this.submissions.delete(t.id),isModuleInput&&this.queue.delete(t.id)&&"
+        b'this.dispatch({...e,type:"fn",fn_index:t.id}),h.forEach(',
     ),
     # Only the two explicit restores can supersede a deferred module save.
     # Other dependencies may return gr.skip(). A shared gr.on queue can
@@ -76,6 +82,8 @@ _BLOCKS_EDITS = (
     (
         b"this.cancel(t.cancels);const n=gi(",
         b"this.cancel(t.cancels);"
+        b'const isModuleInput=this.forgeModules!=null&&t.targets.length===1&&'
+        b'e.event_name==="input"&&e.target_id===this.forgeModules;'
         b"if(this.queue.size&&this.forgeModules!=null&&t.outputs.includes(this.forgeModules)&&"
         b"this.client.config.components.some(c=>c.id===e.target_id&&("
         b'e.event_name==="click"&&c.props.elem_id==="forge_refresh_checkpoint"||'

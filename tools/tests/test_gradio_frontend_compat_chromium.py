@@ -157,6 +157,40 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
                 self.assertEqual(page.evaluate("window.submissions"), saved)
                 self.assertEqual(page.exceptions, [])
 
+    def test_failed_module_input_sends_the_deferred_edit_only_once(self):
+        started, release = threading.Event(), threading.Event()
+        received = []
+
+        def save(values):
+            received.append(values)
+            if "Typo" in values:
+                started.set()
+                if not release.wait(15):
+                    raise TimeoutError("Module input test did not release the save")
+                raise gr.Error("Unknown module")
+            return str(len(received))
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            modules = gr.Dropdown(
+                ["C", "B", "Typo"], value=["C"], multiselect=True, allow_custom_value=True,
+                interactive=True, elem_id="setting_sd_modules",
+            )
+            status = gr.Textbox("ready", elem_id="save-status")
+            modules.input(save, modules, status, trigger_mode="always_last", show_progress="hidden")
+
+        page = self.open_demo(demo)
+        self.addCleanup(release.set)
+        self.assertTrue(page.wait_for("#save-status textarea", "element.value === 'ready'"))
+        self.choose(page, "setting_sd_modules", 2)
+        self.assertTrue(started.wait(5), (received, page.exceptions))
+        page.evaluate("document.querySelector('#setting_sd_modules .remove-all').click()")
+        self.assertTrue(page.wait_for('#setting_sd_modules', "!element.querySelector('.token')"))
+        release.set()
+        self.assertTrue(page.wait_for("#save-status textarea", "element.value === '2'", 5000), received)
+        self.choose(page, "setting_sd_modules", 1)
+        self.assertTrue(page.wait_for("#save-status textarea", "element.value === '3'", 5000), received)
+        self.assertEqual(received, [["C", "Typo"], [], ["B"]])
+
     def test_refresh_preserves_other_input_on_a_shared_listener(self):
         started, release = threading.Event(), threading.Event()
         saved = []
