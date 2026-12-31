@@ -1,3 +1,5 @@
+import os.path
+
 import gradio as gr
 
 from modules import ui_extra_networks_user_metadata
@@ -5,6 +7,40 @@ from modules.ui_components import ToolButton
 from modules_forge import main_entry, presets
 
 refresh_symbol = '\U0001f504'  # 🔄
+
+
+def _module_update(values, *, refresh=False):
+    if isinstance(values, str):
+        values = [values]
+    if refresh:
+        main_entry.refresh_module_registry()
+        modules, _, missing = main_entry.checkpoint_module_snapshot()
+        # Keep unavailable selections removable even if a different tab refreshed the registry first.
+        for index, key in enumerate(values or (), start=1):
+            if key != "Built in" and key not in modules:
+                missing[key] = f"Module {index} (missing; reselect)"
+    else:
+        modules, saved, missing = main_entry.checkpoint_module_snapshot(values or ())
+        if values is not None:
+            values = saved
+
+    choices = sorted(((label, key) for key, (label, _) in modules.items()), key=lambda item: item[0].casefold())
+    choices.extend((label, key) for key, label in missing.items())
+    return gr.update(choices=["Built in", *choices], value=values)
+
+
+def _selected_paths(values):
+    if isinstance(values, str):
+        values = [values]
+    if not values or values == ["Built in"]:
+        return values
+    if "Built in" in values:
+        raise gr.Error("Select Built in alone or remove it before choosing additional modules.")
+    modules, _, _ = main_entry.checkpoint_module_snapshot()
+    if any(key not in modules for key in values):
+        raise gr.Error("A selected VAE or text encoder is unavailable. Refresh the list and reselect it.")
+    return sorted({modules[key][1] for key in values}, key=os.path.normcase)
+
 
 class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataEditor):
     def __init__(self, ui, tabname, page):
@@ -14,17 +50,11 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         self.sd_version = 'Unknown'
 
     def save_user_metadata(self, name, desc, notes, vae, sd_version):
+        paths = _selected_paths(vae)
         user_metadata = self.get_user_metadata(name)
-        user_metadata["description"] = desc
-        user_metadata["notes"] = notes
-        if isinstance(vae, str):
-            vae = [vae]
-        if vae and "Built in" not in vae:
-            vae = main_entry.resolve_module_values(vae)
-        user_metadata["vae_te"] = vae
-        user_metadata["sd_arch"] = sd_version
-
-        self.write_user_metadata(name, user_metadata)
+        updated = dict(user_metadata, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
+        self.write_user_metadata(name, updated)
+        user_metadata.update(updated)
 
     def put_values_into_components(self, name):
         user_metadata = self.get_user_metadata(name)
@@ -33,15 +63,7 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         vae = user_metadata.get('vae_te', None)
         if vae is None:     # fallback to old type
             vae = user_metadata.get('vae', None)
-        if vae is not None:
-            if isinstance(vae, str):
-                vae = [vae]
-            if "Built in" not in vae:
-                vae = main_entry.module_values_to_ui_selectors(vae)
-        vae = gr.update(
-            value=vae,
-            choices=["Built in", *main_entry.module_dropdown_choices()],
-        )
+        vae = _module_update(vae)
 
         version = user_metadata.get("sd_arch", "Unknown")
 
@@ -52,22 +74,19 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         ]
 
     def create_editor(self):
-        main_entry.ensure_module_registry()
-        main_entry.initialize_module_options()
-        modules_list = ["Built in", *main_entry.module_dropdown_choices()]
-
-        def refreshModules ():
-            return gr.update(choices=["Built in", *main_entry.refresh_module_choices()])
+        def refresh_modules(selected):
+            return _module_update(selected, refresh=True)
 
         self.create_default_editor_elems()
 
         self.sd_version = gr.Radio(["Unknown", *presets.PresetArch.choices()], value='Unknown', label='Base model', interactive=True)
 
         with gr.Row():
-            self.select_vae = gr.Dropdown(choices=modules_list, value=None, label="Preferred VAE / Text encoder(s)", elem_id="checpoint_edit_user_metadata_preferred_vae", multiselect=True)
+            self.select_vae = gr.Dropdown(choices=[], value=None, label="Preferred VAE / Text encoder(s)", elem_id="checpoint_edit_user_metadata_preferred_vae", multiselect=True)
+            self.select_vae.do_not_save_to_config = True
             self.refresh = ToolButton(refresh_symbol)
 
-            self.refresh.click(fn=refreshModules, outputs=self.select_vae, show_progress='hidden')
+            self.refresh.click(fn=refresh_modules, inputs=self.select_vae, outputs=self.select_vae, show_progress='hidden')
 
         self.edit_notes = gr.TextArea(label='Notes', lines=4)
 
@@ -94,4 +113,4 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             self.sd_version,
         ]
 
-        self.setup_save_handler(self.button_save, self.save_user_metadata, edited_components)
+        self.setup_save_handler(self.button_save, self.save_user_metadata, edited_components, close_on_success_only=True)

@@ -149,8 +149,10 @@ class UserMetadataEditor:
 
         self.write_user_metadata(name, user_metadata)
 
-    def setup_save_handler(self, button, func, components):
-        button.click(fn=func, inputs=[self.edit_name_input, *components]).then(fn=None, _js="function(name){closePopup(); extraNetworksRefreshSingleCard(" + json.dumps(self.page.name) + "," + json.dumps(self.tabname) + ", name);}", inputs=[self.edit_name_input])
+    def setup_save_handler(self, button, func, components, *, close_on_success_only=False):
+        saved = button.click(fn=func, inputs=[self.edit_name_input, *components])
+        follow_up = saved.success if close_on_success_only else saved.then
+        follow_up(fn=None, _js="function(name){closePopup(); extraNetworksRefreshSingleCard(" + json.dumps(self.page.name) + "," + json.dumps(self.tabname) + ", name);}", inputs=[self.edit_name_input])
 
     def create_editor(self):
         self.create_default_editor_elems()
