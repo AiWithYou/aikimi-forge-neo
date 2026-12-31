@@ -6,6 +6,8 @@ import json
 import os
 import re
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from types import SimpleNamespace
 from typing import Any, Optional, Union, get_args, get_origin
 from unittest.mock import Mock, patch
@@ -207,32 +209,62 @@ def seed_request_model():
 class SeedRestoreTests(unittest.TestCase):
     def setUp(self):
         self.fixture = RestoreFixture()
-        self.errors = Mock()
-        namespace = {
-            "gr": gr,
-            "json": json,
-            "infotext_utils": self.fixture.info,
-            "errors": self.errors,
-        }
+        namespace = {"gr": gr, "infotext_utils": self.fixture.info}
         self.connect = load_function("modules/processing_scripts/seed.py", "connect_reuse_seed", namespace)
 
-    def reuse_callback(self, is_subseed):
+    def reuse_callback(self, is_subseed=False, *, tabname="txt2img", textbox=False):
         button = Mock()
-        self.connect(None, button, None, is_subseed)
-        return button.click.call_args.kwargs["fn"]
+        seed = gr.Textbox() if textbox else gr.Number(precision=0)
+        info = gr.Textbox()
+        self.connect(seed, button, info, is_subseed, tabname)
+        event = button.click.call_args.kwargs
+        self.assertIs(event["inputs"], info)
+        self.assertIs(event["outputs"], seed)
+        self.assertIn(f"seedInfotext('{tabname}_gallery', info)", event["js"])
+        return event["fn"]
 
     def test_variation_seed_reuse_falls_back_to_normal_seed_when_unused(self):
-        callback = self.reuse_callback(is_subseed=True)
-        info = json.dumps({"infotexts": [self.fixture.infotext(seed=123), self.fixture.infotext(seed=789)]})
-        self.assertEqual(callback(info, 0)[0], 123)
-        self.assertEqual(callback(info, 1)[0], 789)
-        self.errors.report.assert_not_called()
+        callback = self.reuse_callback(is_subseed=True, tabname="img2img")
+        self.assertEqual(callback(self.fixture.infotext(seed=0)), 0)
+        self.assertEqual(callback(self.fixture.infotext(seed=789)), 789)
 
     def test_used_variation_seed_and_normal_seed_reuse_stay_distinct(self):
-        info = json.dumps({"infotexts": [self.fixture.infotext(variation_strength=0.5)]})
-        self.assertEqual(self.reuse_callback(is_subseed=True)(info, 0)[0], 456)
-        self.assertEqual(self.reuse_callback(is_subseed=False)(info, 0)[0], 123)
-        self.errors.report.assert_not_called()
+        self.fixture.opts.infotext_skip_pasting = ["Seed", "Variation seed"]
+        text = self.fixture.infotext(
+            prompt="Steps: 12, Seed: 111, Variation seed: 222\nlandscape",
+            negative="Seed: 333",
+            extras={"Hires prompt": "Seed: 444, Variation seed: 555"},
+            variation_strength=0.5,
+        )
+        self.assertEqual(self.reuse_callback(is_subseed=True)(text), 456)
+        self.assertEqual(self.reuse_callback()(text), 123)
+
+    def test_seed_reuse_preserves_text_and_skips_unsafe_numbers(self):
+        number = self.reuse_callback()
+        textbox = self.reuse_callback(textbox=True)
+        with patch.object(gr, "Warning") as warning:
+            for seed in (-(2**53 - 1), 2**53 - 1):
+                self.assertEqual(number(self.fixture.infotext(seed=seed)), seed)
+            warning.assert_not_called()
+            for seed in (-(2**53), 2**53, 2**64 - 1):
+                text = self.fixture.infotext(seed=seed)
+                self.assertEqual(textbox(text), str(seed))
+                self.assertEqual(number(text), gr.skip())
+            self.assertEqual(warning.call_count, 3)
+
+    def test_missing_or_unreadable_seed_keeps_current_value_without_disclosing_input(self):
+        callback = self.reuse_callback()
+        with patch.object(gr, "Warning") as warning, redirect_stderr(StringIO()) as stderr:
+            for text in (None, "", "private prompt", self.fixture.infotext(seed="private-value")):
+                self.assertEqual(callback(text), gr.skip())
+            variation = self.reuse_callback(is_subseed=True)
+            for value in ("private-value", 2**64 - 1):
+                text = self.fixture.infotext(extras={"Variation seed": value})
+                self.assertEqual(variation(text), gr.skip())
+            with patch.object(self.fixture.info, "parse_generation_parameters", side_effect=ValueError("private-path")):
+                self.assertEqual(callback("private prompt"), gr.skip())
+            self.assertNotIn("private", str(warning.call_args_list))
+            self.assertEqual(stderr.getvalue(), "")
 
     def test_seed_ui_registration_restores_resize_axes_to_matching_api_fields(self):
         paste_field = load_classes("modules/infotext_utils.py", {"PasteField"}, {"gr": gr}).PasteField
@@ -241,6 +273,7 @@ class SeedRestoreTests(unittest.TestCase):
             "cmd_opts": SimpleNamespace(use_textbox_seed=False),
             "ToolButton": lambda value, tooltip=None, **kwargs: gr.Button(value, **kwargs),
             "PasteField": paste_field,
+            "connect_reuse_seed": Mock(),
         }
         ui = load_function(
             "modules/processing_scripts/seed.py",
@@ -258,7 +291,14 @@ class SeedRestoreTests(unittest.TestCase):
             patch.object(gr.Checkbox, "change", no_event),
             gr.Blocks(analytics_enabled=False),
         ):
-            ui(script, False)
+            seed, _, subseed, *_ = ui(script, False)
+        info = gr.Textbox()
+        for registration in script.on_after_component.call_args_list:
+            self.assertEqual(registration.kwargs["elem_id"], "generation_info_txt2img")
+            registration.args[0](SimpleNamespace(component=info))
+        connections = ui_namespace["connect_reuse_seed"].call_args_list
+        self.assertEqual([call.args[0] for call in connections], [seed, subseed])
+        self.assertEqual([call.args[2:] for call in connections], [(info, False, "txt2img"), (info, True, "txt2img")])
         self.fixture.info.paste_fields = {"txt2img": {"fields": script.infotext_fields}}
         apply = load_function(
             "modules/api/api.py",
