@@ -3,6 +3,7 @@
     const states = new WeakMap();
     const canvasSelector = '#qwen21-outpaint-canvas .qoc';
     let latestPads = null;
+    let gradioPads = null;
     let drag = null;
     let pendingFocus = null;
     let observedView = null;
@@ -69,7 +70,7 @@
         latestPads = [...st.pads];
         render(root);
         const input = gradioApp().querySelector('#qwen21-outpaint-canvas-commit textarea, #qwen21-outpaint-canvas-commit input');
-        if (!input) return;
+        if (!input) return window.qwen21OutpaintMargins(gradioPads);
         input.value = JSON.stringify({w: st.w, h: st.h, pads: st.pads, nonce: Date.now()});
         updateInput(input);
     }
@@ -77,8 +78,9 @@
     // The image response can arrive after a preset or numeric edit. Never echo
     // Gradio's own changes back through the commit input.
     window.qwen21OutpaintMargins = (pads, sourceChanged = false) => {
+        gradioPads = pads.map(v => Number.isFinite(v) ? clamp(Math.trunc(v), 0, 4096) : 0);
         if (!sourceChanged && latestPads?.every((v, i) => v === pads[i])) return;
-        latestPads = pads.map(v => Number.isFinite(v) ? clamp(Math.trunc(v), 0, 4096) : 0);
+        latestPads = gradioPads;
         if (drag) releaseDrag();
         if (sourceChanged) {
             pendingFocus = null;
@@ -122,6 +124,8 @@
         const root = e.target.closest?.(canvasSelector);
         const control = e.target.closest?.('.qoc-h, .qoc-picture');
         if (!root || !control || e.button !== 0 || !states.has(root)) return;
+        // Until release, only the first pointer may commit or cancel this layout.
+        if (drag?.root.isConnected) { e.preventDefault(); return; }
         const st = states.get(root);
         const mode = control.dataset.h || 'move', g = geometry(st);
         drag = {root, control, pointer: e.pointerId, mode, x: e.clientX, y: e.clientY,
@@ -174,9 +178,17 @@
     document.addEventListener('focusin', e => {
         if (!e.target.closest?.(canvasSelector)) pendingFocus = null;
     });
+    // The canvas draws immediately, but the manual finish callback reads Gradio's four margins.
+    document.addEventListener('click', e => {
+        if (!e.target.closest?.('#qwen21-outpaint-stitch')) return;
+        if (drag || latestPads?.some((v, i) => v !== gradioPads[i])) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        }
+    }, true);
     document.addEventListener('click', e => {
         const button = e.target.closest?.('#qwen21-outpaint-canvas .qoc button');
-        if (!button || button.classList.contains('qoc-h') || button.classList.contains('qoc-picture')) return;
+        if (drag || !button || button.classList.contains('qoc-h') || button.classList.contains('qoc-picture')) return;
         const root = button.closest('.qoc'), st = states.get(root);
         if (!st) return;
         const g = geometry(st);
@@ -202,6 +214,7 @@
         }
         const button = e.target.closest?.('#qwen21-outpaint-canvas .qoc-h, #qwen21-outpaint-canvas .qoc-picture');
         if (!button || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+        if (drag) { e.preventDefault(); return; }
         const root = button.closest('.qoc'), st = states.get(root), mode = button.dataset.h || 'move';
         if (!st) return;
         const step = e.shiftKey ? 128 : 32;
