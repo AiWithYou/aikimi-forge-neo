@@ -582,10 +582,11 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
     new_ckpt_info = sd_models.get_closet_checkpoint_match(ckpt_name)
     if new_ckpt_info is None:
         raise ValueError(f"The selected checkpoint is not available: {ckpt_name}")
-    ckpt_name = new_ckpt_info.filename
+    # A relative registration can also be another checkpoint's root-relative alias.
+    ckpt_name = os.path.abspath(new_ckpt_info.filename)
     current_name = getattr(shared.opts, "sd_model_checkpoint", "")
     current_ckpt_info = sd_models.get_closet_checkpoint_match(current_name)
-    active_changed = current_ckpt_info is None or current_ckpt_info.filename != ckpt_name
+    active_changed = current_ckpt_info is None or os.path.abspath(current_ckpt_info.filename) != ckpt_name
     path_changed = current_name != ckpt_name
     preset_name = f"forge_checkpoint_{preset}" if preset is not None else None
     preset_changed = preset_name is not None and ckpt_name != getattr(shared.opts, preset_name, None)

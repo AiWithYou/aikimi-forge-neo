@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -183,6 +184,29 @@ class CheckpointSelectorUiTests(unittest.TestCase):
                 self.assertEqual(opts.data.get("sd_model_checkpoint"), selected)
                 self.assertEqual(opts.save_calls, ["config.json"] if save else [])
                 refresh.assert_called_once_with(refresh=False)
+
+    def test_relative_registration_cannot_overwrite_an_absolute_choice_with_another_alias(self):
+        relative = str(Path("models") / "model.safetensors")
+        selected = str(tensor_file(self.root / relative))
+        other = str(tensor_file(self.root / "models" / relative))
+        with chdir(self.root):
+            for collision in (True, False):
+                for save in (True, False):
+                    with self.subTest(collision=collision, save=save):
+                        ui, opts, _ = load_main_entry()
+                        opts.sd_model_checkpoint = selected
+                        opts.data.update(sd_model_checkpoint=selected, forge_checkpoint_xl=selected)
+                        aliases = {selected: SimpleNamespace(filename=relative)}
+                        if collision:
+                            aliases[relative] = SimpleNamespace(filename=other)
+                        ui.sd_models.get_closet_checkpoint_match = aliases.get
+                        with patch.object(ui, "refresh_model_loading_parameters"):
+                            changed = ui.checkpoint_change(selected, "xl", save=save, refresh=False)
+                        self.assertEqual(opts.data["sd_model_checkpoint"], selected)
+                        self.assertEqual(opts.data["forge_checkpoint_xl"], selected)
+                        self.assertIs(aliases.get(opts.data["sd_model_checkpoint"]), aliases[selected])
+                        self.assertFalse(changed)
+                        self.assertFalse(opts.save_calls)
 
     def test_forge_can_select_again_after_empty_or_missing_checkpoint(self):
         selected = tensor_file(self.root / "selected/model.safetensors")

@@ -650,7 +650,7 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
             )
             self.assertEqual(self.opts.data["forge_unet_storage_dtype"], "float8-e4m3fn")
             self.assertEqual(self.opts.data["forge_preset"], "krea")
-            self.assertEqual(self.opts.data["sd_model_checkpoint"], "other.safetensors")
+            self.assertEqual(self.opts.data["sd_model_checkpoint"], os.path.abspath("other.safetensors"))
             self.assertEqual(self.opts.save_calls, ["config.json"])
             self.assertEqual(
                 refresh.call_args_list,
@@ -748,7 +748,7 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
         with mock.patch.object(self.main_entry, "refresh_model_loading_parameters") as refresh:
             changed = self.main_entry.checkpoint_change("model.safetensors", "krea")
         self.assertTrue(changed)
-        self.assertEqual(self.opts.data["forge_checkpoint_krea"], "model.safetensors")
+        self.assertEqual(self.opts.data["forge_checkpoint_krea"], os.path.abspath("model.safetensors"))
         self.assertEqual(self.opts.save_calls, ["config.json"])
         refresh.assert_not_called()
 
