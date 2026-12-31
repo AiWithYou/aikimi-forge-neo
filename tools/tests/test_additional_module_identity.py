@@ -407,8 +407,10 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         editor.write_user_metadata.assert_not_called()
 
     def test_late_scan_cannot_replace_the_newer_editors_module_registry(self):
-        first = self.root / "models/VAE/a/shared.safetensors"
-        second = self.root / "models/VAE/b/shared.safetensors"
+        # The model scan expands temporary-directory aliases such as RUNNER~1 on Windows.
+        vae_root = self.root.resolve() / "models/VAE"
+        first = vae_root / "a/shared.safetensors"
+        second = vae_root / "b/shared.safetensors"
         first.parent.mkdir(parents=True)
         second.parent.mkdir(parents=True)
         first.touch()
