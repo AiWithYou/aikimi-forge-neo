@@ -809,6 +809,84 @@ def test_poll_updates_gallery_selection_even_when_the_image_path_is_shared(runni
     assert_media_skipped(call())
 
 
+@pytest.fixture
+def running_records(running_results):
+    call, data, directory = running_results
+    state = {"a": "本文", "b": 1}
+    for item in data["items"]:
+        path = directory / "inputs" / f"{item['id']}.json"
+        atomic_json(path, {"state": state})
+        item.update(kind="record", path=str(path), name=path.name, sha256=workspace.canonical_hash(state))
+    atomic_json(directory / "result.json", data)
+    return call, data, Path(data["items"][0]["path"])
+
+
+def test_poll_compares_displayed_record_text_and_keeps_results_live(running_records):
+    call, data, path = running_records
+    item = data["items"][0]
+    item["status"] = "pending"
+    answers = item.pop("answers")
+    first = call()
+    assert first[4]["visible"] and json.loads(first[4]["value"]) == {"a": "本文", "b": 1}
+    item.update(status="done", answers=answers)
+    updated = call()
+    assert updated[1]["data"][0] != first[1]["data"][0] and "0.800" in updated[2]
+    assert "2/2完了" in updated[28] and updated[20].root == [data["id"], "0"]
+    assert updated[4] == gr.skip()
+
+    path.write_text('{"state":{"a":"本文","b":1}}', encoding="utf-8")
+    assert call()[4] == gr.skip()
+    for state in ({"a": "続き", "b": 1}, {"b": 1, "a": "続き"}, None, False):
+        atomic_json(path, {"state": state})
+        record = call()[4]
+        assert record["visible"] and record["value"] == json.dumps(state, ensure_ascii=False, indent=2)
+        assert call()[4] == gr.skip()
+
+
+def test_poll_rereads_record_and_only_remembers_successful_paints(running_records):
+    call, _, path = running_records
+    call()
+    path.write_text("{", encoding="utf-8")
+    with pytest.raises(gr.Error) as corrupt:
+        call()
+    assert isinstance(corrupt.value.__cause__, json.JSONDecodeError)
+    path.unlink()
+    with pytest.raises(gr.Error) as missing:
+        call()
+    assert isinstance(missing.value.__cause__, FileNotFoundError)
+    atomic_json(path, {"state": "復旧"})
+    with (
+        patch.object(workspace, "detail_html", side_effect=ValueError("render failed")),
+        pytest.raises(gr.Error, match="render failed"),
+    ):
+        call()
+    assert json.loads(call()[4]["value"]) == "復旧"
+    assert call()[4] == gr.skip()
+
+
+def test_poll_tracks_identical_records_across_selections_filters_and_runs(running_records):
+    call, data, _ = running_records
+    first = call()
+    record = first[4]
+    assert call(inputs={2: [data["id"], "1"]})[4] == record
+    assert call()[4] == gr.skip()
+    row = first[1]["data"][0]
+    event = gr.SelectData(None, {"index": [0, 0], "value": row[0], "row_value": row})
+    assert call("select", event=event)[4] == record
+    assert call()[4] == gr.skip()
+    assert call("保留", {1: [data["id"], "0"]})[4] == record
+    assert not call("refresh_view", {11: "候補だけ"})[4]["visible"]
+    assert call()[4] == gr.skip()
+    assert call("refresh_view", {11: "すべて"})[4] == record
+    assert call()[4] == gr.skip()
+
+    data["id"] = data["id"][:-1] + "9"
+    assert call(inputs={0: data["id"], 1: None, 2: None})[4] == record
+    assert call()[4] == gr.skip()
+    for session in ("other", None, None, "", ""):
+        assert call(session=session)[4] == record
+
+
 def test_poll_preserves_record_history_and_tracks_return_to_images(running_results):
     call, data, directory = running_results
     key = "20261011T120001-12345678"
@@ -823,15 +901,20 @@ def test_poll_preserves_record_history_and_tracks_return_to_images(running_resul
     assert len(history[1]["data"]) == 1
     assert not history[3]["visible"] and not history[17]["visible"]
     assert json.loads(history[4]["value"]) == {"body": "本文"}
-    assert call()[1] == gr.skip()
+    paused = call()
+    assert paused[1] == paused[4] == gr.skip()
     current = call("return_current")
     assert current[1] == first
     assert current[3]["visible"] and current[17]["visible"] and not current[4]["visible"]
-    assert_media_skipped(call())
+    resumed = call()
+    assert_media_skipped(resumed)
+    assert resumed[4] == gr.skip()
 
     data.update(record)
     switched = call(inputs={0: key, 1: record, 2: None})
     assert not switched[3]["visible"] and not switched[17]["visible"]
+    assert switched[4] == history[4]
+    assert call()[4] == gr.skip()
     atomic_json(path, {"state": "続き"})
     updated = call()
     assert_media_skipped(updated)
@@ -907,6 +990,7 @@ def test_poll_keeps_64_recent_sessions_and_never_skips_anonymous_requests(runnin
     for session in ("1", None, None, "", ""):
         fresh = call(session=session)
         assert fresh[1]["data"] and fresh[3]["value"] and fresh[17]["value"]
+        assert not fresh[4]["visible"]
 
 
 def test_zip_copy_and_display_only_update_download_availability(image_results):

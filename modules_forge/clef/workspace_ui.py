@@ -643,6 +643,7 @@ def workbench(profile, outputs_root, checkpoint):
     ]
     table_output = result_outputs.index(results)
     image_output = result_outputs.index(selected_image)
+    record_output = result_outputs.index(selected_record)
     gallery_output = result_outputs.index(result_gallery)
 
     def paint(
@@ -754,6 +755,12 @@ def workbench(profile, outputs_root, checkpoint):
                 tuple((path, caption, _file_signature(path)) for path, caption in previews),
             )
             table_key = canonical_hash((run["id"], table))
+            record_key = (
+                run["id"],
+                item["id"] if item else None,
+                record_text is not None,
+                canonical_hash(record_text) if record_text is not None else None,
+            )
             with displayed_media_lock:
                 previous = displayed_media.get(session_hash)
                 if skip_unchanged_media and previous is not None:
@@ -763,7 +770,9 @@ def workbench(profile, outputs_root, checkpoint):
                         outputs[gallery_output] = gr.skip()
                     if table_key == previous[2]:
                         outputs[table_output] = gr.skip()
-                displayed_media[session_hash] = (image_key, gallery_key, table_key)
+                    if record_key == previous[3]:
+                        outputs[record_output] = gr.skip()
+                displayed_media[session_hash] = (image_key, gallery_key, table_key, record_key)
                 displayed_media.move_to_end(session_hash)
                 if len(displayed_media) > 64:
                     displayed_media.popitem(last=False)
