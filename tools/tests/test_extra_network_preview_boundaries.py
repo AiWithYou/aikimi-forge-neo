@@ -1,4 +1,4 @@
-"""Exercise preview callbacks, conditional thumbnail requests, and literal metadata names."""
+"""Exercise preview callbacks, conditional thumbnail and cover requests, and literal metadata names."""
 
 import ast
 import datetime
@@ -7,13 +7,17 @@ import html
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
+from base64 import b64decode, b64encode
+from collections import OrderedDict
 from email.utils import formatdate
 from html.parser import HTMLParser
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import anyio
 from fastapi import FastAPI, HTTPException, Request
@@ -28,6 +32,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def load_boundaries():
     namespace = {
+        "b64decode": Mock(wraps=b64decode),
+        "BytesIO": BytesIO,
+        "extra_pages": [],
+        "_validated_cover_etags": OrderedDict(),
+        "_cover_etags_lock": threading.Lock(),
         "datetime": datetime,
         "html": html,
         "json": json,
@@ -46,7 +55,17 @@ def load_boundaries():
     }
     for filename, names in (
         ("modules/images.py", {"save_image_with_geninfo"}),
-        ("modules/ui_extra_networks.py", {"_UnversionedFileResponse", "path_is_parent", "fetch_file", "setup_ui"}),
+        (
+            "modules/ui_extra_networks.py",
+            {
+                "_UnversionedFileResponse",
+                "_matches_etag",
+                "path_is_parent",
+                "fetch_file",
+                "fetch_cover_images",
+                "setup_ui",
+            },
+        ),
         ("modules/sysinfo.py", {"pretty_bytes"}),
     ):
         path = ROOT / filename
@@ -79,6 +98,106 @@ def load_boundaries():
     owner.body = [node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name in names]
     exec(compile(ast.Module(body=[owner], type_ignores=[]), str(path), "exec"), namespace)  # noqa: S102
     return namespace
+
+
+class CoverImageTests(unittest.TestCase):
+    route = "/sd_extra_networks/cover-images"
+
+    def setUp(self):
+        self.namespace = load_boundaries()
+        self.fetch = self.namespace["fetch_cover_images"]
+        self.cover = self.png("blue")
+        self.metadata = {"ssmd_cover_images": json.dumps([self.cover])}
+        self.namespace["extra_pages"].append(SimpleNamespace(name="lora", metadata={"model": self.metadata}))
+        app = FastAPI()
+        app.add_api_route(self.route, self.fetch, methods=["GET"])
+        self.client = self.enterContext(TestClient(app))
+
+    @staticmethod
+    def png(color):
+        buffer = BytesIO()
+        Image.new("RGB", (2, 2), color).save(buffer, format="PNG")
+        return b64encode(buffer.getvalue()).decode("ascii")
+
+    def get_cover(self, headers=None, **params):
+        return self.client.get(self.route, params={"page": "lora", "item": "model", **params}, headers=headers)
+
+    def test_matching_cover_skips_decoding_and_direct_calls_still_return_the_image(self):
+        first = self.get_cover()
+        self.assertEqual((first.status_code, first.content), (200, b64decode(self.cover)))
+        self.assertEqual(first.headers["content-type"], "image/png")
+        etag = first.headers["etag"]
+        self.assertRegex(etag, r'^"[0-9a-f]{64}"$')
+
+        self.namespace["b64decode"].reset_mock()
+        with patch.object(Image, "open", wraps=Image.open) as open_image:
+            for headers in (
+                {"If-None-Match": etag},
+                {"If-None-Match": f"W/{etag}"},
+                {"If-None-Match": f'"old", W/{etag}, "other"'},
+                [("If-None-Match", '"old"'), ("If-None-Match", etag)],
+                {"If-None-Match": "*"},
+            ):
+                with self.subTest(headers=headers):
+                    cached = self.get_cover(headers)
+                    self.assertEqual((cached.status_code, cached.content), (304, b""))
+                    self.assertEqual(cached.headers["etag"], etag)
+            self.namespace["b64decode"].assert_not_called()
+            open_image.assert_not_called()
+
+        direct = self.fetch("lora", "model", 0)
+        self.assertEqual((direct.status_code, direct.body, direct.headers["etag"]), (200, first.content, etag))
+
+    def test_changed_cover_returns_new_content_and_etag(self):
+        etag = self.get_cover().headers["etag"]
+        replacement = self.png("red")
+        self.metadata["ssmd_cover_images"] = json.dumps([replacement])
+        changed = self.get_cover({"If-None-Match": etag})
+        self.assertEqual((changed.status_code, changed.content), (200, b64decode(replacement)))
+        self.assertNotEqual(changed.headers["etag"], etag)
+
+    def test_wildcard_checks_page_metadata_and_cover_before_revalidation(self):
+        headers = {"If-None-Match": "*"}
+        for params in ({"page": "missing"}, {"item": "missing"}, {"index": 1}, {"index": -2}):
+            with self.subTest(params=params):
+                self.assertEqual(self.get_cover(headers, **params).status_code, 404)
+        self.metadata.clear()
+        self.assertEqual(self.get_cover(headers).status_code, 404)
+        self.namespace["b64decode"].assert_not_called()
+
+    def test_wildcard_never_accepts_invalid_or_unencodable_covers(self):
+        headers = {"If-None-Match": "*"}
+        for malformed in (None, "null", '{"0":"broken"}'):
+            self.metadata["ssmd_cover_images"] = malformed
+            with self.subTest(metadata=malformed), self.assertRaises(ValueError):
+                self.get_cover(headers)
+        for invalid in ("x", b64encode(b"not an image").decode("ascii"), 123):
+            self.metadata["ssmd_cover_images"] = json.dumps([invalid])
+            with self.subTest(cover=invalid), self.assertRaises(ValueError):
+                self.get_cover(headers)
+
+        self.metadata["ssmd_cover_images"] = json.dumps([self.cover])
+        with patch.object(Image.Image, "save", side_effect=OSError("encode failed")), self.assertRaises(ValueError):
+            self.get_cover(headers)
+        self.assertFalse(self.namespace["_validated_cover_etags"])
+        validated = self.get_cover(headers)
+        self.assertEqual((validated.status_code, validated.content), (304, b""))
+        self.assertIn(validated.headers["etag"], self.namespace["_validated_cover_etags"])
+
+    def test_cover_cache_evicts_the_least_recently_used_etag_and_revalidates_it(self):
+        self.metadata["ssmd_cover_images"] = json.dumps([self.png((i // 256, i % 256, 0)) for i in range(513)])
+        tags = [self.fetch("lora", "model", i).headers["etag"] for i in range(512)]
+        self.assertEqual(self.get_cover({"If-None-Match": tags[0]}).status_code, 304)
+        newest = self.fetch("lora", "model", 512).headers["etag"]
+        cache = self.namespace["_validated_cover_etags"]
+        self.assertEqual(list(cache), [*tags[2:], tags[0], newest])
+        self.assertEqual(set(cache.values()), {None})
+
+        self.namespace["b64decode"].reset_mock()
+        evicted = self.get_cover({"If-None-Match": tags[1]}, index=1)
+        self.assertEqual((evicted.status_code, evicted.content, evicted.headers["etag"]), (304, b"", tags[1]))
+        self.namespace["b64decode"].assert_called_once()
+        self.assertEqual(len(cache), 512)
 
 
 class TextCells(HTMLParser):

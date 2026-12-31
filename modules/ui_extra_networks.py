@@ -1,8 +1,10 @@
 import html
 import json
 import os.path
+import threading
 import urllib.parse
 from base64 import b64decode
+from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +20,8 @@ from modules.infotext_utils import image_from_url_text
 
 extra_pages = []
 allowed_dirs = set()
+_validated_cover_etags: OrderedDict[str, None] = OrderedDict()
+_cover_etags_lock = threading.Lock()
 default_allowed_preview_extensions = {"png", "jpg", "jpeg", "webp", "jxl", "avif", "heif", "gif", "mp4", "webm"}
 
 
@@ -123,15 +127,22 @@ def fetch_file(filename: str = "", request: Request = None):
     etag = f'"{hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()}"'
     last_modified = formatdate(stat_result.st_mtime, usegmt=True)
     headers = {"Accept-Ranges": "bytes", "ETag": etag, "Last-Modified": last_modified}
-    if request is not None:
-        for value in request.headers.getlist("if-none-match"):
-            if value.strip() == "*" or any(tag.strip().removeprefix("W/") == etag for tag in value.split(",")):
-                return Response(status_code=304, headers=headers)
+    if _matches_etag(request, etag):
+        return Response(status_code=304, headers=headers)
 
     return FileResponse(filename, stat_result=stat_result, headers=headers)
 
 
-def fetch_cover_images(page: str = "", item: str = "", index: int = 0):
+def _matches_etag(request: Request | None, etag: str) -> bool:
+    return request is not None and any(
+        value.strip() == "*" or any(tag.strip().removeprefix("W/") == etag for tag in value.split(","))
+        for value in request.headers.getlist("if-none-match")
+    )
+
+
+def fetch_cover_images(page: str = "", item: str = "", index: int = 0, request: Request = None):
+    import hashlib
+
     from starlette.responses import Response
 
     page = next(iter([x for x in extra_pages if x.name == page]), None)
@@ -142,18 +153,43 @@ def fetch_cover_images(page: str = "", item: str = "", index: int = 0):
     if metadata is None:
         raise HTTPException(status_code=404, detail="File not found")
 
-    cover_images = json.loads(metadata.get("ssmd_cover_images", {}))
-    image = cover_images[index] if index < len(cover_images) else None
+    raw_covers = metadata.get("ssmd_cover_images", "[]")
+    cover_images = json.loads(raw_covers) if isinstance(raw_covers, (str, bytes, bytearray)) else None
+    if not isinstance(cover_images, list):
+        raise ValueError(f"File cannot be fetched: {item}. Invalid cover image list.")
+    image = cover_images[index] if -len(cover_images) <= index < len(cover_images) else None
     if not image:
         raise HTTPException(status_code=404, detail="File not found")
+    if not isinstance(image, str):
+        raise ValueError(f"File cannot be fetched: {item}. Invalid cover image.")
+
+    etag = f'"{hashlib.sha256(("cover-v1:" + image).encode("utf-8")).hexdigest()}"'
+    headers = {"ETag": etag}
+    matches = _matches_etag(request, etag)
+    # A matching tag alone does not prove that the cover can be decoded and re-encoded.
+    if matches:
+        with _cover_etags_lock:
+            if etag in _validated_cover_etags:
+                _validated_cover_etags.move_to_end(etag)
+                return Response(status_code=304, headers=headers)
 
     try:
-        image = Image.open(BytesIO(b64decode(image)))
-        buffer = BytesIO()
-        image.save(buffer, format=image.format)
-        return Response(content=buffer.getvalue(), media_type=image.get_format_mimetype())
+        with Image.open(BytesIO(b64decode(image))) as image:
+            buffer = BytesIO()
+            image.save(buffer, format=image.format)
+            media_type = image.get_format_mimetype()
     except Exception as err:
         raise ValueError(f"File cannot be fetched: {item}. Failed to load cover image.") from err
+
+    with _cover_etags_lock:
+        _validated_cover_etags[etag] = None
+        _validated_cover_etags.move_to_end(etag)
+        if len(_validated_cover_etags) > 512:
+            _validated_cover_etags.popitem(last=False)
+
+    if matches:
+        return Response(status_code=304, headers=headers)
+    return Response(content=buffer.getvalue(), media_type=media_type, headers=headers)
 
 
 def get_metadata(page: str = "", item: str = ""):
