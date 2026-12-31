@@ -32,8 +32,9 @@ class UserMetadataEditor:
         self.button_replace_preview = None
         self.button_save = None
 
-    def get_user_metadata(self, name):
-        item = self.page.items.get(name, {})
+    def get_user_metadata(self, name, *, item=None):
+        if item is None:
+            item = self.page.items.get(name, {})
 
         user_metadata = item.get("user_metadata", None)
         if not user_metadata:
@@ -68,8 +69,9 @@ class UserMetadataEditor:
 
         self.button_cancel.click(fn=None, _js="closePopup")
 
-    def get_card_html(self, name):
-        item = self.page.items.get(name, {})
+    def get_card_html(self, name, *, item=None):
+        if item is None:
+            item = self.page.items.get(name, {})
 
         preview_url = item.get("preview", None)
 
@@ -96,8 +98,9 @@ class UserMetadataEditor:
 
         return os.path.basename(path)
 
-    def get_metadata_table(self, name):
-        item = self.page.items.get(name, {})
+    def get_metadata_table(self, name, *, item=None):
+        if item is None:
+            item = self.page.items.get(name, {})
         try:
             filename = item["filename"]
             shorthash = item.get("shorthash", None)
@@ -115,31 +118,33 @@ class UserMetadataEditor:
             errors.display(e, f"reading info for {name}")
             return []
 
-    def put_values_into_components(self, name):
-        user_metadata = self.get_user_metadata(name)
+    def put_values_into_components(self, name, *, item=None):
+        # Existing extension overrides take only the name.
+        source = {} if item is None else {"item": item}
+        user_metadata = self.get_user_metadata(name, **source)
 
         try:
-            params = self.get_metadata_table(name)
+            params = self.get_metadata_table(name, **source)
         except Exception as e:
             errors.display(e, f"reading metadata info for {name}")
             params = []
 
         table = '<table class="file-metadata">' + "".join(f"<tr><th>{name}</th><td>{value}</td></tr>" for name, value in params if value is not None) + "</table>"
 
-        return html.escape(name), user_metadata.get("description", ""), table, self.get_card_html(name), user_metadata.get("notes", "")
+        return html.escape(name), user_metadata.get("description", ""), table, self.get_card_html(name, **source), user_metadata.get("notes", "")
 
-    def write_user_metadata(self, name, metadata):
+    def write_user_metadata(self, name, metadata, *, filename=None, before_replace=None):
         from modules.atomic_file import atomic_write_json
 
-        item = self.page.items.get(name, {})
-        filename = item.get("filename", None)
+        if filename is None:
+            filename = self.page.items.get(name, {}).get("filename")
         basename, ext = os.path.splitext(filename)
 
         metadata_path = basename + ".json"
         resolved_metadata_path = os.path.realpath(metadata_path)
         if not ui_extra_networks.path_is_parent(os.path.dirname(metadata_path), resolved_metadata_path) or os.path.splitext(resolved_metadata_path)[1].lower() != ".json":
             raise AssertionError("metadata target must be a JSON file in the model directory")
-        atomic_write_json(resolved_metadata_path, metadata)
+        atomic_write_json(resolved_metadata_path, metadata, before_replace=before_replace)
         self.page.lister.update_file_entry(metadata_path)
 
     def save_user_metadata(self, name, desc, notes):
@@ -174,11 +179,14 @@ class UserMetadataEditor:
 
             self.create_editor()
 
-    def save_preview(self, index, gallery, name):
+    def save_preview(self, index, gallery, name, *, item=None, write_image=None):
+        source = {} if item is None else {"item": item}
         if len(gallery) == 0:
-            return self.get_card_html(name), "There is no image in gallery to save as a preview."
+            return self.get_card_html(name, **source), "There is no image in gallery to save as a preview."
 
-        item = self.page.items.get(name, {})
+        if item is None:
+            item = self.page.items.get(name, {})
+        preview = item["local_preview"]
 
         index = int(index)
         index = 0 if index < 0 else index
@@ -188,13 +196,20 @@ class UserMetadataEditor:
         image = infotext_utils.image_from_url_text(img_info)
         geninfo, items = images.read_info_from_image(image)
 
-        filename = os.path.realpath(item["local_preview"])
+        filename = os.path.realpath(preview)
         if not any(ui_extra_networks.path_is_parent(directory, filename) for directory in self.page.allowed_directories_for_previews()):
             raise AssertionError("writing to this directory is not allowed")
-        images.save_image_with_geninfo(image, geninfo, filename)
-        self.page.lister.update_file_entry(item["local_preview"])
-        item["preview"] = self.page.find_preview(item["local_preview"])
-        return self.get_card_html(name), ""
+        (write_image or images.save_image_with_geninfo)(image, geninfo, filename)
+        self.page.lister.update_file_entry(preview)
+        item["preview"] = self.page.find_preview(preview)
+        return self.get_card_html(name, **source), ""
 
-    def setup_ui(self, gallery):
-        self.button_replace_preview.click(fn=self.save_preview, _js=f"function(x, y, z){{return [selected_gallery_index_id('{self.tabname + '_gallery_container'}'), y, z]}}", inputs=[self.edit_name_input, gallery, self.edit_name_input], outputs=[self.html_preview, self.html_status]).then(fn=None, _js="function(name){extraNetworksRefreshSingleCard(" + json.dumps(self.page.name) + "," + json.dumps(self.tabname) + ", name);}", inputs=[self.edit_name_input])
+    def setup_ui(self, gallery, *, extra_inputs=(), refresh_on_success_only=False):
+        saved = self.button_replace_preview.click(
+            fn=self.save_preview,
+            _js=f"function(x, ...args){{return [selected_gallery_index_id('{self.tabname}_gallery_container'), ...args]}}",
+            inputs=[self.edit_name_input, gallery, self.edit_name_input, *extra_inputs],
+            outputs=[self.html_preview, self.html_status],
+        )
+        follow_up = saved.success if refresh_on_success_only else saved.then
+        follow_up(fn=None, _js="function(name){extraNetworksRefreshSingleCard(" + json.dumps(self.page.name) + "," + json.dumps(self.tabname) + ", name);}", inputs=[self.edit_name_input])

@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -15,7 +16,9 @@ from typing import Any
 _write_lock = RLock()
 
 
-def atomic_write_text(filename: str | os.PathLike[str], text: str) -> None:
+def atomic_write_text(
+    filename: str | os.PathLike[str], text: str, *, before_replace: Callable[[Path], None] | None = None
+) -> None:
     """Replace a file only after its complete UTF-8 contents have been flushed.
 
     Resolve symlinks to preserve the behavior of open(filename, "w"). Unique
@@ -41,12 +44,16 @@ def atomic_write_text(filename: str | os.PathLike[str], text: str) -> None:
                 os.fsync(file.fileno())
             if mode is not None:
                 os.chmod(temporary, mode)
+            if before_replace is not None:
+                before_replace(target)
             os.replace(temporary, target)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
 
-def atomic_write_json(filename: str | os.PathLike[str], value: Any) -> None:
+def atomic_write_json(
+    filename: str | os.PathLike[str], value: Any, *, before_replace: Callable[[Path], None] | None = None
+) -> None:
     """Serialize before touching the destination, preserving the existing format."""
-    atomic_write_text(filename, json.dumps(value, indent=4, ensure_ascii=False))
+    atomic_write_text(filename, json.dumps(value, indent=4, ensure_ascii=False), before_replace=before_replace)

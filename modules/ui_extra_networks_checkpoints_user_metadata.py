@@ -1,9 +1,13 @@
+import json
 import os.path
+import stat
+import tempfile
 import uuid
+from pathlib import Path
 
 import gradio as gr
 
-from modules import ui_extra_networks_user_metadata
+from modules import images, sd_models, ui_extra_networks, ui_extra_networks_user_metadata
 from modules.ui_components import ToolButton
 from modules_forge import main_entry, presets
 
@@ -52,18 +56,88 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         self.select_vae = None
         self.sd_version = 'Unknown'
 
-    def save_user_metadata(self, name, desc, notes, vae, sd_version):
+    def _target(self, name, path, loaded_id=...):
+        # The browser identifies the displayed row. Only the current registered item supplies paths.
+        item = self.page.items.get(name) if isinstance(name, str) else None
+        filename = item and item.get("filename")
+        stale = "The checkpoint changed or is unavailable. Refresh the list and reopen the editor."
+        if not filename or filename != path or not os.path.isabs(filename):
+            raise gr.Error(stale)
+        model = Path(filename)
+        if model.stem != name:
+            raise gr.Error(stale)
+
+        # page.items collapses equal stems, including .ckpt and .safetensors sharing a sidecar.
+        registered = False
+        stem = os.path.normcase(name)
+        for checkpoint in tuple(sd_models.checkpoints_list.values()):
+            other = checkpoint.filename
+            if other == filename:
+                registered = True
+            elif os.path.splitext(os.path.normcase(other))[0].rpartition(os.sep)[2] == stem:
+                if Path(other).parent.resolve() == model.parent.resolve():
+                    raise gr.Error("Multiple checkpoints share the same metadata and preview. Use separate names or folders.")
+        if not registered:
+            raise gr.Error(stale)
+        try:
+            info = model.stat()
+        except OSError as exc:
+            raise gr.Error(stale) from exc
+        if not stat.S_ISREG(info.st_mode) or self.page.items.get(name) is not item or item.get("filename") != filename:
+            raise gr.Error(stale)
+        identity = json.dumps([filename, item.get("local_preview"), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns])
+        if loaded_id is not ... and identity != loaded_id:
+            raise gr.Error(stale)
+        return item, identity
+
+    def _check_output(self, name, path, loaded_id, expected, destination):
+        if expected.is_symlink() or expected.resolve() != Path(destination):
+            raise gr.Error("The checkpoint output path changed or is a symbolic link.")
+        self._target(name, path, loaded_id)
+
+    def save_user_metadata(self, name, desc, notes, vae, sd_version, path, loaded_id):
         if not all(isinstance(value, str) for value in (name, desc, notes)) or sd_version not in ("Unknown", *presets.PresetArch.choices()):
             raise gr.Error("Invalid checkpoint metadata.")
+        item, _ = self._target(name, path, loaded_id)
+        filename = item["filename"]
         paths = _selected_paths(vae)
-        user_metadata = self.get_user_metadata(name)
-        updated = dict(user_metadata, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
-        self.write_user_metadata(name, updated)
-        user_metadata.update(updated)
+        metadata = item.get("user_metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise gr.Error("Invalid checkpoint metadata.")
+        updated = dict(metadata or {}, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
 
-    def put_values_into_components(self, name):
-        user_metadata = self.get_user_metadata(name)
-        values = super().put_values_into_components(name)
+        def check(destination):
+            self._check_output(name, path, loaded_id, Path(filename).with_suffix(".json"), destination)
+
+        self.write_user_metadata(name, updated, filename=filename, before_replace=check)
+        if metadata is None:
+            item["user_metadata"] = updated
+        else:
+            metadata.update(updated)
+
+    def save_preview(self, index, gallery, name, path, loaded_id):
+        item, _ = self._target(name, path, loaded_id)
+        preview = item.get("local_preview") or ""
+        base, extension = os.path.splitext(preview)
+        if base != os.path.splitext(item["filename"])[0] or extension[1:].lower() not in ui_extra_networks.allowed_preview_extensions():
+            raise gr.Error("Invalid checkpoint preview path.")
+
+        def write_image(image, geninfo, destination):
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(destination)) as folder:
+                temporary = os.path.join(folder, "preview" + extension)
+                images.save_image_with_geninfo(image, geninfo, temporary)
+                self._check_output(name, path, loaded_id, Path(preview), destination)
+                os.replace(temporary, destination)
+
+        return super().save_preview(index, gallery, name, item=item, write_image=write_image)
+
+    def setup_ui(self, gallery):
+        super().setup_ui(gallery, extra_inputs=[self.edit_path, self.loaded_id], refresh_on_success_only=True)
+
+    def put_values_into_components(self, name, path):
+        item, identity = self._target(name, path)
+        user_metadata = dict(item.get("user_metadata") or {})
+        values = super().put_values_into_components(name, item=dict(item, user_metadata=user_metadata))
 
         vae = user_metadata.get('vae_te', None)
         if vae is None:     # fallback to old type
@@ -71,16 +145,22 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         vae = _module_update(vae)
 
         version = user_metadata.get("sd_arch", "Unknown")
+        self._target(name, path, identity)
 
         return [
             *values[0:5],
             vae,
             version,
+            identity,
             uuid.uuid4().hex,
         ]
 
     def create_editor(self):
         self.create_default_editor_elems()
+        self.edit_path = gr.Textbox(visible=False, elem_id=f"{self.id_part}_path")
+        # Capture this ID with the browser's form values, even if a later open finishes while queued.
+        self.loaded_id = gr.Textbox(visible=False)
+        self.edit_path.do_not_save_to_config = self.loaded_id.do_not_save_to_config = True
         self.edit_generation = gr.Textbox(visible=False)
         self.refresh_result = gr.JSON(visible=False)
         self.edit_generation.do_not_save_to_config = self.refresh_result.do_not_save_to_config = True
@@ -113,12 +193,13 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             self.edit_notes,
             self.select_vae,
             self.sd_version,
+            self.loaded_id,
             self.edit_generation,
         ]
 
         edit = self.button_edit.click(
             fn=self.put_values_into_components,
-            inputs=[self.edit_name_input],
+            inputs=[self.edit_name_input, self.edit_path],
             outputs=viewed_components,
         )
         edit.then(fn=lambda: gr.update(visible=True), inputs=[], outputs=[self.box])
@@ -128,6 +209,8 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             self.edit_notes,
             self.select_vae,
             self.sd_version,
+            self.edit_path,
+            self.loaded_id,
         ]
 
         # The client can show newly scanned IDs before Gradio knows them. Validate against the live registry on save.
