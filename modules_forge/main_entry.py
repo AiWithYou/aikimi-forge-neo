@@ -10,7 +10,6 @@ from gradio.context import Context
 from rich import print_json
 
 from backend import memory_management
-from backend.args import dynamic_args
 from backend.logging import setup_logger
 from modules import (
     infotext_utils,
@@ -456,7 +455,9 @@ def checkpoint_from_infotext(title, default):
 def refresh_checkpoint_selection(current, choices):
     if current in choices:
         return gr.update(choices=choices, value=current)
-    info = sd_models.get_closet_checkpoint_match(current, from_infotext=True)
+    info = sd_models.get_closet_checkpoint_match(current)
+    if info is None or info.name != current:
+        info = sd_models.get_closet_checkpoint_match(current, from_infotext=True)
     value = info.tile(shared.opts.sd_checkpoint_dropdown_use_short) if info is not None else choices[0]
     return gr.update(choices=choices, value=value if value in choices else choices[0])
 
@@ -590,7 +591,6 @@ def refresh_model_loading_parameters(*, refresh: bool = True):
     if ckpt.lower().endswith(".gguf") and not forge_unet_storage_dtype_options.get(shared.opts.forge_unet_storage_dtype, (None, False))[1]:
         logger.warning("GGUF requires fp16 LoRA ; overriding option")
 
-    dynamic_args.online_lora = lora_fp16
     logger.info(f"Patch LoRAs on-the-fly: {lora_fp16}")
     if not ckpt.lower().endswith(".gguf") and lora_fp16:
         logger.warning("on-the-fly WILL be slower ; enable only if you know what you are doing")
@@ -645,6 +645,15 @@ def checkpoint_change(ckpt_name: str, preset: str, save=True, refresh=True) -> b
 
 
 def resolve_loading_modules(module_values: list) -> list:
+    """Use existing registrations for a temporary Hires pass."""
+    if not module_values:
+        return []
+    ensure_module_registry()
+    return resolve_module_values([value.strip().strip('"') if isinstance(value, str) else value for value in module_values])
+
+
+def modules_change(module_values: list, preset: str, save=True, refresh=True) -> bool:
+    """Resolve every selector before atomically updating the active and preset module paths."""
     from modules_forge.local_assets import local_path, remember
 
     module_values = [value.strip().strip('"') if isinstance(value, str) else value for value in module_values or []]
@@ -654,12 +663,7 @@ def resolve_loading_modules(module_values: list) -> list:
     if external:
         remember("forge_module", external)
         _rebuild_module_registry(_ordered_module_roots())
-    return resolve_module_values(module_values)
-
-
-def modules_change(module_values: list, preset: str, save=True, refresh=True) -> bool:
-    """Resolve every selector before atomically updating the active and preset module paths."""
-    modules = resolve_loading_modules(module_values)
+    modules = resolve_module_values(module_values)
     current_modules = getattr(shared.opts, "forge_additional_modules", [])
     active_changed = modules != current_modules
     preset_name = f"forge_additional_modules_{preset}" if preset is not None else None

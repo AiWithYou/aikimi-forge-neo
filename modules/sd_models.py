@@ -431,6 +431,8 @@ def _match_checkpoint(search_string, aliases, listed, from_infotext=False):
         # not take precedence over the earlier file in a subdirectory.
         name = _CheckpointList.checksum_base(search_string)
         info = aliases.get(search_string)
+        if info is None and search_string in aliases:
+            return None
         if name is None:
             if os.path.basename(search_string) == search_string and search_string.lower().endswith(_CheckpointList.extensions):
                 files = [i for i in listed.values() if os.path.basename(i.filename) == search_string]

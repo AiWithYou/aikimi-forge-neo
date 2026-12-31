@@ -1410,13 +1410,15 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
                 self.hr_checkpoint_info = self.hr_selection.info
                 self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.infotext_title()
 
+            self.hr_loading_modules = None
             if isinstance(self.hr_additional_modules, list):
+                self.hr_loading_modules = _hires_loading_modules(self.hr_additional_modules)
                 if self.hr_additional_modules == []:
                     self.extra_generation_params["Hires Module 1"] = "Built-in"
                 elif "Use same choices" in self.hr_additional_modules:
                     self.extra_generation_params["Hires Module 1"] = "Use same choices"
                 else:
-                    for i, m in enumerate(self.hr_additional_modules):
+                    for i, m in enumerate(self.hr_loading_modules):
                         self.extra_generation_params[f"Hires Module {i+1}"] = main_entry.module_infotext_reference(m)
 
             if self.hr_scheduler is None:
@@ -1498,10 +1500,10 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
                 decoded_samples = None
 
         selection = self.hr_selection
-        if selection is not None:
-            selection.current()
-        modules = _hires_loading_modules(self.hr_additional_modules)
-        if selection is not None or (modules is not None and modules != shared.opts.forge_additional_modules):
+        target = selection.current() if selection is not None else None
+        modules = self.hr_loading_modules
+        switch = target is not None and (self.firstpass_image is not None or target is not self.sd_model.sd_checkpoint_info)
+        if switch or (modules is not None and modules != shared.opts.forge_additional_modules):
             loaded, _ = sd_models.forge_model_reload(selection=selection, additional_modules=modules)
             if selection is not None:
                 self.hr_checkpoint_info = loaded.sd_checkpoint_info

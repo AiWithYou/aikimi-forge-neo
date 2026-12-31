@@ -603,6 +603,49 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.assertEqual(ui.checkpoint_from_infotext("model.ckpt", "None"), "None")
         self.assertIs(match(ui.checkpoint_from_infotext(title, "None")), match(str(first)))
 
+    def test_refresh_and_paste_reject_an_ambiguous_checksum(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        ui, opts, _ = load_main_entry()
+        tiles = self.namespace["checkpoint_tiles"]
+        match = self.namespace["get_closet_checkpoint_match"]
+        ui.sd_models.get_closet_checkpoint_match = match
+        ui.sd_models.checkpoint_tiles = tiles
+        opts.sd_checkpoint_dropdown_use_short = True
+        literal = str(self.make_file(self.models, "model [aaaaaaaaaa].ckpt"))
+        self.files = [literal]
+        self.list_models()
+        previous = tiles(True)[0]
+        self.assertEqual(previous, "model [aaaaaaaaaa]")
+        base = str(self.make_file(self.models))
+        self.files.append(base)
+        self.hashes.sha256_from_cache = lambda f, *_: "a" * 64 if f == base else None
+        self.list_models()
+        for default in ("Use same checkpoint", "None"):
+            self.assertEqual(ui.refresh_checkpoint_selection(previous, [default, *tiles(True)])["value"], default)
+            self.assertEqual(ui.checkpoint_from_infotext(previous, default), default)
+
+    def test_refresh_keeps_an_exact_registered_name_after_the_first_hash(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        ui, opts, _ = load_main_entry()
+        tiles = self.namespace["checkpoint_tiles"]
+        match = self.namespace["get_closet_checkpoint_match"]
+        ui.sd_models.get_closet_checkpoint_match = match
+        ui.sd_models.checkpoint_tiles = tiles
+        base = str(self.make_file(self.models))
+        opts.sd_checkpoint_dropdown_use_short = False
+        self.files = [base, str(self.make_file(self.models / "sub"))]
+        self.hashes.sha256_from_cache = lambda *_: None
+        self.list_models()
+        current = match(base).tile(False)
+        self.assertEqual(current, "model.ckpt")
+        match(base).calculate_shorthash()
+        for default in ("Use same checkpoint", "None"):
+            updated = ui.refresh_checkpoint_selection(current, [default, *tiles(False)])
+            self.assertIs(match(updated["value"]), match(base))
+            self.assertEqual(ui.checkpoint_from_infotext(current, default), default)
+
     def test_refresh_keeps_the_selected_model_after_hashing_and_moving_it(self):
         from tools.tests.test_additional_module_identity import load_main_entry
 

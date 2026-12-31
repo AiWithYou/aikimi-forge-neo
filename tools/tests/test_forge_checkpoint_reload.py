@@ -195,6 +195,21 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         self.assertFalse(self.namespace["dynamic_args"].online_lora)
         self.assertEqual(self.data.forge_hash, str(self.data.forge_loading_parameters))
 
+    def test_gguf_mode_is_untouched_when_the_ui_refreshes_during_unload(self):
+        checkpoint = self.root / "alternate.gguf"
+        checkpoint.touch()
+        self.namespace["CheckpointInfo"](str(checkpoint)).register()
+        selection = self.namespace["CheckpointSelection"](str(checkpoint))
+        loader = self.install_loader(self.ui.refresh_model_loading_parameters)
+        with (
+            patch.object(self.ui, "dynamic_args", self.namespace["dynamic_args"], create=True),
+            stub_modules({"backend.loader": loader}),
+            self.assertRaisesRegex(RuntimeError, "stop before loading weights"),
+        ):
+            self.reload(selection=selection)
+        self.assertTrue(self.namespace["dynamic_args"].online_lora)
+        self.assertIs(self.data.forge_loading_parameters["checkpoint_info"], self.info)
+
     def test_temporary_file_replaced_while_unloading_is_rejected_before_loading(self):
         selection = self.namespace["CheckpointSelection"](str(self.source))
         loader = self.install_loader(lambda: self.rewrite_outside_legacy_hash(self.source))
