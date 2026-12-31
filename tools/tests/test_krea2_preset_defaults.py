@@ -166,10 +166,12 @@ class Krea2PresetDefaultTests(unittest.TestCase):
         calls.sd_models.get_closet_checkpoint_match.return_value = object()
         calls.checkpoint_change.return_value = False
         namespace.update(
+            ensure_module_registry=mock.Mock(),
+            _module_scan_lock=mock.MagicMock(),
             resolve_loading_modules=calls.resolve_loading_modules,
             dtype_change=calls.dtype_change,
             _module_setting_changes=calls.module_setting_changes,
-            modules_change=calls.modules_change,
+            _apply_loading_modules=calls.apply_loading_modules,
             checkpoint_change=calls.checkpoint_change,
             refresh_model_loading_parameters=calls.refresh_model_loading_parameters,
             sd_models=calls.sd_models,
@@ -194,7 +196,7 @@ class Krea2PresetDefaultTests(unittest.TestCase):
                 mock.call.module_setting_changes(["resolved-vae.safetensors"], "krea"),
                 mock.call.set("forge_preset", "krea"),
                 mock.call.dtype_change("Automatic", "krea", save=False, refresh=False),
-                mock.call.modules_change(
+                mock.call.apply_loading_modules(
                     ["resolved-vae.safetensors"],
                     "krea",
                     save=False,
