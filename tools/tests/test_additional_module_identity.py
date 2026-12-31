@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
 import os
 import sys
@@ -13,6 +14,8 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import ModuleType, SimpleNamespace
 from unittest import mock
+
+from gradio.state_holder import SessionState
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN_ENTRY = ROOT / "modules_forge" / "main_entry.py"
@@ -66,7 +69,7 @@ class FakeOptions:
         self.save_calls.append(filename)
 
 
-def load_main_entry():
+def load_main_entry(*, case=None):
     backend = ModuleType("backend")
     memory_management = ModuleType("backend.memory_management")
     memory_management.bnb_enabled = lambda: False
@@ -151,7 +154,10 @@ def load_main_entry():
     module_name = "_test_additional_module_main_entry"
     spec = importlib.util.spec_from_file_location(module_name, MAIN_ENTRY)
     module = importlib.util.module_from_spec(spec)
-    with stub_modules(stubs):
+    # Gradio looks up the component's source module again when building Blocks config.
+    if case is not None:
+        case.enterContext(stub_modules({module_name: module}))
+    with stub_modules(stubs), mock.patch("gradio.component_meta.create_or_modify_pyi"):
         assert spec.loader is not None
         spec.loader.exec_module(module)
     return module, opts, shared
@@ -224,7 +230,7 @@ class ModuleStubIsolationTests(unittest.TestCase):
 
 class CheckpointManagerStartupTests(unittest.TestCase):
     def setUp(self):
-        self.ui, self.opts, _ = load_main_entry()
+        self.ui, self.opts, _ = load_main_entry(case=self)
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(mock.patch.object(self.ui.local_assets, "LIBRARY", self.root / "library.json"))
         self.enterContext(mock.patch.object(self.ui.model_catalog, "ROOT", self.root))
@@ -243,6 +249,109 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.enterContext(mock.patch.object(self.ui, "refresh_model_loading_parameters"))
         block = self.build_header()
         return next(event for event in block.fns.values() if (self.ui.ui_vae._id, "input") in event.targets)
+
+    def module_session(self, *, local=False):
+        self.ui.shared.cmd_opts.webui_is_non_local = not local
+        self.enterContext(mock.patch.object(self.ui, "refresh_model_loading_parameters"))
+        block = self.build_header()
+        save = next(event for event in block.fns.values() if event.fn is self.ui.modules_from_input)
+        return block, SessionState(block), save
+
+    def test_late_initial_response_keeps_refreshed_module_choices_and_allows_the_next_input(self):
+        folder = self.root / "models/VAE"
+        folder.mkdir(parents=True)
+        for name in ("a.sft", "b.sft", "c.sft"):
+            (folder / name).touch()
+        block, state, save = self.module_session()
+        initial = next(event for event in block.fns.values() if (block._id, "load") in event.targets)
+        delayed = initial.fn()
+        (folder / "d.sft").touch()
+        update = asyncio.run(block.process_api(self.ui._event_refresh["id"], [], state=state))["data"][1]
+        choices = dict(update["choices"])
+        asyncio.run(block.process_api(save, [[choices["d.sft"]], "xl"], state=state))
+        asyncio.run(block.postprocess_data(initial, delayed, state))
+        self.assertEqual(dict(state[self.ui.ui_vae._id].choices), choices)
+        selected = [choices["d.sft"], choices["b.sft"]]
+        result = asyncio.run(block.process_api(save, [selected, "xl"], state=state))["data"][0]
+        self.assertCountEqual(result["value"], selected)
+        expected = [str((folder / name).resolve()) for name in ("b.sft", "d.sft")]
+        self.assertEqual(self.opts.forge_additional_modules, expected)
+        self.assertEqual(len(self.opts.save_calls), 2)
+
+    def test_other_session_can_restore_a_module_without_stale_choice_warnings(self):
+        path = self.root / "models/text_encoder/d.gguf"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        block, state, save = self.module_session()
+        selected = [dict(self.ui.ui_vae.choices)[path.name]]
+        refresh = self.ui._event_refresh["id"]
+        path.unlink()
+        asyncio.run(block.process_api(refresh, [], state=state))
+        self.assertEqual(state[self.ui.ui_vae._id].choices, [])
+        path.touch()
+        asyncio.run(block.process_api(refresh, [], state=SessionState(block)))
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message=".*not in the list of choices.*")
+            asyncio.run(block.process_api(save, [selected, "xl"], state=state))
+        self.assertEqual(self.opts.forge_additional_modules_xl, [str(path.resolve())])
+        self.assertEqual(state[self.ui.ui_vae._id].choices, self.ui.ui_vae.choices)
+        path.unlink()
+        asyncio.run(block.process_api(refresh, [], state=SessionState(block)))
+        with self.assertRaises(self.ui.gr.Error):
+            asyncio.run(block.process_api(save, [selected, "xl"], state=state))
+        self.assertEqual(len(self.opts.save_calls), 1)
+
+    def test_remote_module_input_rejects_malformed_or_unlisted_values_without_clearing(self):
+        path = self.root / "models/VAE/chosen.sft"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        saved = [str(path.resolve())]
+        self.opts.data.update(forge_additional_modules=saved, forge_additional_modules_xl=saved)
+        block, state, save = self.module_session()
+        selected = self.ui.ui_vae.value[0]
+        self.assertTrue(save.preprocess)
+        self.assertEqual(save.api_visibility, "private")
+        unknown = [self.ui._UNRESOLVED_MODULE_PREFIX + "000000000000"]
+        for payload in (None, selected, 1, {}, [None], [[]], [selected, 1], [path.name], saved, ["module:unknown"], unknown):
+            with self.subTest(payload=payload):
+                with self.assertRaises(self.ui.gr.Error) as caught:
+                    asyncio.run(block.process_api(save, [payload, "xl"], state=state))
+                self.assertNotIn(selected, str(caught.exception))
+                self.assertNotIn(path.name, str(caught.exception))
+        self.assertEqual(self.opts.forge_additional_modules, saved)
+        self.assertEqual(self.opts.save_calls, [])
+        asyncio.run(block.process_api(save, [[], "xl"], state=state))
+        self.assertEqual(self.opts.forge_additional_modules, [])
+        self.assertEqual(self.opts.forge_additional_modules_xl, [])
+        self.assertEqual(len(self.opts.save_calls), 1)
+
+    def test_remote_unresolved_module_can_be_displayed_but_not_saved_as_a_path(self):
+        self.opts.data["forge_additional_modules_xl"] = ["missing.sft"]
+        block, state, save = self.module_session()
+        dropdown = self.ui.ui_vae
+        self.assertTrue(dropdown.value[0].startswith(self.ui._UNRESOLVED_MODULE_PREFIX))
+        self.assertEqual(dropdown.preprocess(dropdown.value), dropdown.value)
+        with self.assertRaises(self.ui.ModuleResolutionError):
+            asyncio.run(block.process_api(save, [dropdown.value, "xl"], state=state))
+        self.assertEqual(self.opts.save_calls, [])
+        self.assertEqual(self.opts.forge_additional_modules_xl, ["missing.sft"])
+
+    def test_module_dropdown_keeps_config_initial_value_and_local_path_input(self):
+        block, state, save = self.module_session(local=True)
+        dropdown = self.ui.ui_vae
+        config = next(item for item in block.get_config_file()["components"] if item["id"] == dropdown._id)
+        self.assertEqual((config["type"], config["props"]["name"]), ("dropdown", "dropdown"))
+        self.assertIn("model_selection", config["props"]["elem_classes"])
+        self.assertTrue(config["props"]["multiselect"])
+        self.assertTrue(config["props"]["allow_custom_value"])
+        self.assertEqual(config["props"]["value"], [])
+        self.assertEqual(config["api_info"]["type"], "array")
+        self.assertEqual(type(dropdown)(["first"], multiselect=True).choices, [("first", "first")])
+        path = self.root / "external.gguf"
+        path.touch()
+        result = asyncio.run(block.process_api(save, [[str(path)], "xl"], state=state))["data"][0]
+        self.assertEqual(self.opts.forge_additional_modules, [str(path.resolve())])
+        self.assertEqual(result["value"], [dict(result["choices"])[path.name]])
 
     def test_latest_module_input_and_explicit_restores_use_one_serial_queue(self):
         with (

@@ -244,14 +244,14 @@ class CheckpointSelectorUiTests(unittest.TestCase):
         self.assertEqual(local_assets.selection("forge")["checkpoints"]["xl"], path)
 
     def test_forge_checkpoint_ui_is_visible_and_excludes_config_defaults(self):
-        ui, _, _ = load_main_entry()
+        ui, _, _ = load_main_entry(case=self)
         with patch.object(ui, "refresh_models", return_value=([], [])), gr.Blocks() as tab:
             ui.make_checkpoint_manager_ui()
         self.addCleanup(tab.close)
         self.assert_selector_visible(tab, "setting_sd_model_checkpoint")
 
     def test_forge_header_groups_have_distinct_layout_hooks(self):
-        ui, _, _ = load_main_entry()
+        ui, _, _ = load_main_entry(case=self)
         with patch.object(ui, "refresh_models", return_value=([], [])), gr.Blocks() as tab:
             ui.make_checkpoint_manager_ui()
         self.addCleanup(tab.close)
