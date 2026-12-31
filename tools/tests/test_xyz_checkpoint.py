@@ -228,6 +228,25 @@ class XYZCheckpointTests(unittest.TestCase):
         self.assertEqual(shared.opts.sd_model_checkpoint, self.a.filename)
         self.assertIsNone(sd_models.checkpoint_aliases.get(str(target)))
 
+    def test_persistent_xyz_link_uses_its_unambiguous_title(self):
+        self.p.override_settings_restore_afterwards = False
+        for target_name in ("payload", "elsewhere.ckpt"):
+            with self.subTest(target=target_name):
+                target = self.root / target_name
+                target.touch()
+                link = Path(self.b.filename)
+                link.unlink()
+                try:
+                    link.symlink_to(target)
+                except OSError as exc:
+                    self.skipTest(f"Symlinks unavailable: {exc}")
+                shared.opts.data["sd_model_checkpoint"] = self.b.filename
+                self.selected.clear()
+                self.grid("X", [self.a.title, self.b.title])
+                self.assertEqual(self.selected, [self.a, self.b])
+                self.assertIs(sd_models.select_checkpoint(), self.b)
+                self.assertIsNone(sd_models.checkpoint_aliases.get(str(target)))
+
     def test_persistent_override_keeps_the_regular_setting_path(self):
         self.p.override_settings.update(sd_model_checkpoint=self.b.title)
         self.p.override_settings_restore_afterwards = False
