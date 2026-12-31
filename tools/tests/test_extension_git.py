@@ -108,6 +108,45 @@ class ExtensionGitListTests(unittest.TestCase):
         )
         self.assertEqual(disabled.status, "latest")
 
+    def test_missing_cache_directory_does_not_hide_git_pointers(self):
+        pointer = self.add("pointer", git_dir=False)
+        (self.root / "pointer" / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+        first, second = self.add("first"), self.add("second")
+        with patch.object(cache, "MetadataCache", side_effect=FileNotFoundError):
+            self.assertEqual([row["name"] for row in self.api_list()], ["pointer"])
+            pointer.have_info_from_repo = False
+            ui_extensions.preload_extensions_git_metadata()
+        self.assertTrue(pointer.have_info_from_repo)
+        self.assertFalse(first.have_info_from_repo or second.have_info_from_repo)
+
+    def test_transient_cache_initialization_failure_only_skips_the_affected_extension(self):
+        first = self.add("first")
+        self.add("second")
+        self.add("third")
+        store = cache.MetadataCache(self.root / "store")
+        with (
+            patch.object(cache, "MetadataCache", side_effect=[FileNotFoundError, store]),
+            patch.object(store, "_connect", wraps=store._connect) as connect,
+        ):
+            self.assertEqual([row["name"] for row in self.api_list()], ["second", "third"])
+            connect.assert_called_once()
+        self.assertFalse(first.have_info_from_repo)
+        self.assertEqual([row["name"] for row in self.api_list()], ["first", "second", "third"])
+
+    def test_api_captures_each_row_before_reading_the_next_repository(self):
+        first, second = self.add("first"), self.add("second")
+        first.commit_date, first.commit_hash = 100, "11111111"
+
+        def read_second():
+            # A concurrent refresh of the first repository is partway through its update.
+            first.commit_date = 200
+            self.read_repo(second)
+
+        second.do_read_info_from_repo = read_second
+        rows = self.api_list()
+        self.assertEqual((rows[0]["commit_date"], rows[0]["commit_hash"]), (100, "11111111"))
+        self.assertEqual(first.commit_date, 200)
+
     def test_other_thread_can_read_committed_entries_and_replace_the_next_one(self):
         store = cache.cache("extensions-git")
         first, second = self.add("first"), self.add("second")
@@ -122,9 +161,9 @@ class ExtensionGitListTests(unittest.TestCase):
 
         read = second.read_info_from_repo
 
-        def read_after_update():
+        def read_after_update(**kwargs):
             pool.submit(update).result(timeout=5)
-            read()
+            read(**kwargs)
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             second.read_info_from_repo = read_after_update

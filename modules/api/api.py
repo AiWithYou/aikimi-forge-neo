@@ -1034,7 +1034,8 @@ class Api:
 
         extensions.list_extensions()
         ext_list = []
-        for ext in extensions.read_extensions_git_metadata():
+
+        def append_row(ext):
             if ext.remote is not None:
                 ext_list.append(
                     {
@@ -1047,6 +1048,8 @@ class Api:
                         "enabled": ext.enabled,
                     }
                 )
+
+        extensions.read_extensions_git_metadata(append_row)
         return ext_list
 
     def launch(self, server_name, port, root_path):
