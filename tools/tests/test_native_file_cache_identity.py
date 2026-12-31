@@ -85,21 +85,57 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
         other.write_bytes(self.path.read_bytes().replace(b"old-alias", b"new-alias"))
         return [self.path, other] * 4
 
-    def test_get_many_chunks_unique_keys_and_restores_values(self):
+    def test_get_many_connects_once_per_nonempty_call_and_restores_values(self):
         keys = [("model", i) for i in range(501)]
         value = {("alias", 1): [("日本語", None)]}
         self.metadata[keys[0]] = value
         self.metadata[keys[-1]] = False
         with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
             self.assertEqual(self.metadata.get_many([]), {})
+            with self.assertRaises(TypeError):
+                self.metadata.get_many([*keys, object()])
             connect.assert_not_called()
             self.assertEqual(self.metadata.get_many(keys[:-1] + keys[:2]), {keys[0]: value})
-            self.assertEqual(connect.call_count, 1)
+            connect.assert_called_once()
+            connect.reset_mock()
             self.assertEqual(self.metadata.get_many(iter(keys)), {keys[0]: value, keys[-1]: False})
-            self.assertEqual(connect.call_count, 3)
+            connect.assert_called_once()
 
-    def test_set_many_chunks_and_restores_encoded_entries(self):
-        for count, connections in ((0, 0), (1, 1), (500, 1), (501, 2)):
+    def test_batches_expose_committed_changes_between_chunks(self):
+        cache = self.metadata
+        other = MetadataCache(self.root / "metadata")
+        reads, writes = [], []
+
+        class ObservedConnection(sqlite3.Connection):
+            def executemany(self, sql, parameters, /):
+                writes.append((len(parameters), len(other)))
+                return super().executemany(sql, parameters)
+
+            def execute(self, sql, parameters=(), /):
+                reads.append(len(parameters))
+                if len(reads) == 2:
+                    other[500] = -1
+                return super().execute(sql, parameters)
+
+        with patch.object(cache, "_connect", lambda: sqlite3.connect(cache.filename, factory=ObservedConnection)):
+            cache.set_many((i, i) for i in range(501))
+            self.assertEqual(writes, [(500, 0), (1, 500)])
+            self.assertEqual(other[500], 500)
+            self.assertEqual(cache.get_many([*range(500), 0, 500])[500], -1)
+            self.assertEqual(reads, [500, 1])
+
+    def test_get_many_closes_connection_on_decode_error(self):
+        cache = self.metadata
+        with closing(cache._connect()) as connection:
+            with connection:
+                connection.execute("INSERT INTO metadata VALUES (?, ?)", (cache._key("bad"), "{"))
+            with patch.object(cache, "_connect", return_value=connection), self.assertRaises(json.JSONDecodeError):
+                cache.get_many(["bad"])
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
+    def test_set_many_connects_once_per_nonempty_call_and_restores_encoded_entries(self):
+        for count, connections in ((0, 0), (1, 1), (500, 1), (501, 1)):
             with self.subTest(count=count):
                 entries = {("model", i): {("alias", count): [("日本語", None), False]} for i in range(count)}
                 with patch.object(self.metadata, "_connect", wraps=self.metadata._connect) as connect:
@@ -144,28 +180,28 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
             self.assertIsNone(cache.get("key"))
             self.assertEqual(connect.call_count, 3)
 
-    def test_connection_scope_rolls_back_and_discards_unusable_handles(self):
+    def test_set_many_commits_each_chunk_and_discards_failed_connection(self):
         cache = self.metadata
         with cache.connection_scope():
             with cache._connection() as failed:
                 failed.execute(
-                    "CREATE TEMP TRIGGER reject_value BEFORE INSERT ON metadata WHEN NEW.value = '2' "
+                    "CREATE TEMP TRIGGER reject_value BEFORE INSERT ON metadata WHEN NEW.value = '501' "
                     "BEGIN SELECT RAISE(ABORT, 'bad value'); END"
                 )
                 statements = []
                 failed.set_trace_callback(statements.append)
             with self.assertRaisesRegex(sqlite3.IntegrityError, "bad value"):
-                cache.set_many({"first": 1, "second": 2})
-            self.assertIn("ROLLBACK", statements)
+                cache.set_many((i, i) for i in range(502))
+            self.assertEqual([sql for sql in statements if sql in ("COMMIT", "ROLLBACK")], ["COMMIT", "ROLLBACK"])
             with self.assertRaises(sqlite3.ProgrammingError):
                 failed.execute("SELECT 1")
-            self.assertEqual(len(cache), 0)
-            cache["second"] = 2
+            self.assertEqual(cache.get_many(range(502)), {i: i for i in range(500)})
+            cache[501] = 501
             with cache._connection() as closed:
                 closed.close()
             with self.assertRaises(sqlite3.ProgrammingError):
                 len(cache)
-            self.assertEqual(cache["second"], 2)
+            self.assertEqual(cache[501], 501)
 
     def test_connection_scope_is_thread_local_and_closes_on_exit(self):
         cache = self.metadata
@@ -430,7 +466,7 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
                 )
 
     def test_listing_batches_misses_and_reuses_them_after_reopen(self):
-        for count, chunks in ((36, 1), (501, 2)):
+        for count in (36, 501):
             with self.subTest(count=count):
                 self.metadata.clear()
                 ns, expected = self.listing(count, cached=False)
@@ -439,13 +475,15 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
                     patch.object(self.metadata, "set_many", wraps=self.metadata.set_many) as save,
                 ):
                     ns["list_models"]()
-                self.assertEqual(connect.call_count, 3 * chunks)  # Metadata and hash reads, then metadata writes.
+                self.assertEqual(connect.call_count, 3)  # Metadata and hash reads, then metadata writes.
                 save.assert_called_once()
                 self.dump_cache.assert_not_called()
                 self.assert_listing(ns, expected)
                 self.metadata = self.caches["safetensors-metadata"] = MetadataCache(self.root / "metadata")
                 ns["read_metadata_from_safetensors"] = Mock()
-                ns["list_models"]()
+                with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                    ns["list_models"]()
+                self.assertEqual(connect.call_count, 2)
                 ns["read_metadata_from_safetensors"].assert_not_called()
                 self.assert_listing(ns, expected)
 

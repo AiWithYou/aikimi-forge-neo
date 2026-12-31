@@ -144,7 +144,7 @@ class LoraMetadataReplacementTests(unittest.TestCase):
         self.assertCountEqual(
             [call.args[0] for call in version.call_args_list], [e.filename for e in self.entries.values()]
         )
-        self.assertEqual(connect.call_count, 4)
+        self.assertEqual(connect.call_count, 2)
         self.assertEqual({e.name: (e.alias, e.metadata, e.hash, e.shorthash) for e in self.entries.values()}, expected)
         read.assert_not_called()
         self.reads.assert_not_called()
@@ -246,13 +246,11 @@ class LoraMetadataReplacementTests(unittest.TestCase):
         self.assertCountEqual(batches["hashes"].call_args.args[0], ["lora/plain", "lora/other"])
         self.assertCountEqual(
             [call.args[0] for call in connect.call_args_list],
-            [self.metadata.filename] * 2
-            + [self.caches["hashes-addnet"].filename] * 2
-            + [self.caches["hashes"].filename],
+            [db.filename for db in self.caches.values()],
         )
 
     def test_listing_batches_misses_and_reuses_them_after_reopen(self):
-        for count, chunks in ((64, 1), (501, 2)):
+        for count in (64, 501):
             with self.subTest(count=count):
                 self.metadata.clear()
                 expected = {f"adapter-{i}": f"alias-{i}" for i in range(count)}
@@ -264,14 +262,16 @@ class LoraMetadataReplacementTests(unittest.TestCase):
                 ):
                     self.scan()
                 save.assert_called_once()
-                self.assertEqual(connect.call_count, 3 * chunks)  # Metadata and hash reads, then metadata writes.
+                self.assertEqual(connect.call_count, 3)  # Metadata and hash reads, then metadata writes.
                 self.assertEqual(self.reads.call_count, count)
                 self.assertEqual({name: entry.alias for name, entry in self.entries.items()}, expected)
 
                 self.metadata.close()
                 self.metadata = self.caches["safetensors-metadata"] = MetadataCache(self.root / "safetensors-metadata")
                 self.reads.reset_mock()
-                self.scan()
+                with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                    self.scan()
+                self.assertEqual(connect.call_count, 2)
                 self.reads.assert_not_called()
                 self.assertEqual({name: entry.alias for name, entry in self.entries.items()}, expected)
 
