@@ -764,6 +764,57 @@ class UIContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "未反映"):
             self.ui.restore_original(state, padded, 0, state.token, dirty)
 
+    def test_draft_skips_pixels_without_a_reference_or_with_changed_settings(self):
+        source = Image.new("RGB", (256, 256))
+        state, padded, *_ = self.ui.prepare_canvas(source, 32, 0, 0, 0, "v2", "forest")
+        with (
+            patch.object(self.ui, "normalize_image", wraps=normalize_image) as normalized,
+            patch.object(self.ui, "sha256", wraps=self.ui.sha256) as hashed,
+        ):
+            self.ui.draft_changed(source, 32, 0, 0, 0, "v2", "forest", None, None, None)
+            for settings in (
+                (33, 0, 0, 0, "v2", "forest"),
+                (32, 0, 0, 0, "v1", "forest"),
+                (32, 0, 0, 0, "v2", "sea"),
+            ):
+                draft = self.ui.draft_changed(source, *settings, state, state.token, padded)
+                self.assertTrue(draft[0])
+                self.assertFalse(draft[3]["interactive"])
+            normalized.assert_not_called()
+            hashed.assert_not_called()
+
+    def test_invalid_source_is_handled_before_invalid_draft_settings(self):
+        state, padded, *_ = self.ui.prepare_canvas(Image.new("RGB", (256, 256)), 32, 0, 0, 0, "v2", "")
+        invalid = Image.new("CMYK", (256, 256))
+        for left, version, scene in (
+            (32, "v2", None),
+            (10**400, "v2", ""),
+            (32.5, "v2", ""),
+            (32, "unknown", ""),
+            (32, "v2", "x" * 10001),
+        ):
+            with patch.object(self.ui, "normalize_image", wraps=normalize_image) as normalized:
+                draft = self.ui.draft_changed(invalid, left, 0, 0, 0, version, scene, state, state.token, padded)
+                normalized.assert_called_once_with(invalid)
+                self.assertTrue(draft[0])
+                self.assertFalse(draft[3]["interactive"])
+
+    def test_reverting_margins_rechecks_exif_oriented_transparent_pixels(self):
+        source = Image.new("RGBA", (256, 320), (1, 2, 3, 0))
+        source.getexif()[274] = 6
+        state, padded, *_ = self.ui.prepare_canvas(source, 32, 0, 0, 0, "v2", "forest")
+        self.assertTrue(self.ui.draft_changed(source, 64, 0, 0, 0, "v2", "forest", state, state.token, padded)[0])
+        source.putpixel((0, 0), (4, 2, 3, 0))
+        for left in (64, 32):
+            draft = self.ui.draft_changed(source, left, 0, 0, 0, "v2", "forest", state, state.token, padded)
+            self.assertTrue(draft[0])
+            self.assertFalse(draft[3]["interactive"])
+        source.putpixel((0, 0), (1, 2, 3, 0))
+        restored = self.ui.draft_changed(source, 32.0, 0, 0, 0, "v2", " forest ", state, state.token, padded)
+        self.assertFalse(restored[0])
+        self.assertTrue(restored[3]["interactive"])
+        self.assertIn("サイズ一致", restored[5])
+
     def test_new_preparation_rejects_old_binding_even_at_same_dimensions(self):
         source = Image.new("RGB", (256, 256))
         first, padded, *_ = self.ui.prepare_canvas(source, 32, 0, 0, 0, "v2", "")
@@ -823,14 +874,18 @@ class UIContractTests(unittest.TestCase):
         state, padded, *_ = self.ui.prepare_canvas(source, 32, 0, 0, 0, "v2", "forest")
         changed = self.ui.draft_changed(source, 33, 0, 0, 0, "v2", "forest", state, state.token, padded)
         self.assertTrue(changed[0])
-        reverted = self.ui.draft_changed(source, 32, 0, 0, 0, "v2", "forest", state, state.token, padded)
+        with patch.object(self.ui, "generated_status", wraps=self.ui.generated_status) as status:
+            reverted = self.ui.draft_changed(source, 32, 0, 0, 0, "v2", "forest", state, state.token, padded)
+            status.assert_called_once_with(state, padded, False)
         self.assertFalse(reverted[0])
         self.assertTrue(reverted[3]["interactive"])
 
     def test_same_preparation_keeps_binding_and_feather_choice(self):
         source = Image.new("RGB", (256, 256))
         state, padded, *_ = self.ui.prepare_canvas(source, 32, 0, 0, 0, "v2", "forest")
-        result = self.ui.prepare_for_ui(source.copy(), 32.0, 0, 0, 0, "v2", " forest ", padded, state, state.token)
+        with patch.object(self.ui, "generated_status", wraps=self.ui.generated_status) as status:
+            result = self.ui.prepare_for_ui(source.copy(), 32.0, 0, 0, 0, "v2", " forest ", padded, state, state.token)
+            status.assert_called_once_with(result[0], padded, False)
         self.assertEqual(result[0].token, state.token)
         self.assertEqual(result[6], state.token)
         self.assertNotIn("value", result[9])
@@ -853,8 +908,10 @@ class UIContractTests(unittest.TestCase):
         state, *_ = self.ui.prepare_canvas(source, 32, 0, 0, 0, "v2", "")
         result = self.ui.prepare_for_ui(source, 32, 0, 0, 0, "v2", "", source, state, state.token)
         self.assertFalse(result[11]["interactive"])
+        self.assertIn("選び直して", result[10])
         draft = self.ui.draft_changed(source, 32, 0, 0, 0, "v2", "", state, state.token, source)
         self.assertFalse(draft[3]["interactive"])
+        self.assertEqual(draft[5], "今回の参照から生成した画像を選んでください。")
 
     def test_changed_feather_removes_stale_download(self):
         restored, download = self.ui.feather_changed()
