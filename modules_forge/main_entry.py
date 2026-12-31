@@ -524,6 +524,14 @@ _refresh_callbacks = []
 MODULE_SELECTION_QUEUE = {"queue": True, "concurrency_id": "forge-module-selection", "concurrency_limit": 1}
 
 
+def _keep_checkpoint_hash(info, title, tile):
+    # A display label may fall back to a bare filename when two titles collide.
+    if title in (info.hash, info.sha256) or title.endswith(f" [{info.hash}]"):
+        return True
+    suffix = f" [{info.shorthash}]"
+    return info.shorthash and (title == info.shorthash or title.endswith(suffix)) and not tile.endswith(suffix)
+
+
 def checkpoint_from_infotext(title, default):
     if not title or title == default:
         return title
@@ -533,9 +541,15 @@ def checkpoint_from_infotext(title, default):
         return default
     short = shared.opts.sd_checkpoint_dropdown_use_short
     value = info.tile(short)
-    if info.shorthash:
-        # The hash may have changed since the dropdown was populated.
-        return gr.update(value=value, choices=[default, *sd_models.checkpoint_tiles(short)])
+    keep_hash = _keep_checkpoint_hash(info, title, value)
+    if keep_hash:
+        value = title
+    if info.shorthash or keep_hash:
+        # Keep the verified request available to the dropdown and the API.
+        choices = [default, *sd_models.checkpoint_tiles(short)]
+        if value not in choices:
+            choices.append(value)
+        return gr.update(value=value, choices=choices)
     return value
 
 
@@ -548,7 +562,10 @@ def _checkpoint_for_selection(current):
 
 def saved_checkpoint_value(current):
     """Restore a dropdown label, never a coincidental hash or flattened API alias."""
-    info = _checkpoint_for_selection(current)
+    return _saved_checkpoint_value(current, _checkpoint_for_selection(current))
+
+
+def _saved_checkpoint_value(current, info):
     if info is not None and (
         current in (info.name, info.filename, info.name_for_extra, info.short_title)
         or (info.shorthash and os.path.basename(current) == os.path.basename(info.title))
@@ -560,7 +577,10 @@ def saved_checkpoint_value(current):
 def refresh_checkpoint_selection(current, choices):
     if current in choices:
         return gr.update(choices=choices, value=current)
-    value = saved_checkpoint_value(current)
+    info = _checkpoint_for_selection(current)
+    if info is not None and _keep_checkpoint_hash(info, current, info.tile(shared.opts.sd_checkpoint_dropdown_use_short)):
+        return gr.update(choices=[*choices, current], value=current)
+    value = _saved_checkpoint_value(current, info)
     return gr.update(choices=choices, value=value if value in choices else choices[0])
 
 

@@ -256,7 +256,11 @@ class CheckpointInfo:
         if self.shorthash:
             if checkpoint_aliases.get(self.short_title) is self:
                 return self.short_title
-        elif _CheckpointList.checksum_base(self.short_title) is None and not self.short_title.lower().endswith(_CheckpointList.extensions):
+        elif (
+            checkpoint_aliases.get(self.short_title) is self
+            and _CheckpointList.checksum_base(self.short_title) is None
+            and not self.short_title.lower().endswith(_CheckpointList.extensions)
+        ):
             return self.short_title
         basename = os.path.basename(self.filename)
         title = f"{basename} [{self.shorthash}]" if self.shorthash else basename
@@ -432,6 +436,7 @@ class CheckpointSelection:
             expected = info.sha256
         self._confirmed = None
         self._resolved = None
+        self._legacy_version = None
         self.info = self._bind(info, expected, expected, name)
 
     @property
@@ -468,6 +473,7 @@ class CheckpointSelection:
                         or model_hash(info.filename) != checksum or info.file_version() != version
                     ):
                         raise ValueError("The selected checkpoint changed before its hash was known.")
+                    self._legacy_version = version
                 elif not expected or not expected.startswith(checksum):
                     raise ValueError("The selected checkpoint does not match the requested hash.")
 
@@ -510,11 +516,28 @@ class CheckpointSelection:
                 raise ValueError("The selected checkpoint changed before its hash was known.")
             expected = observed
 
-    def verify_switch(self, info):
-        # Fast Refiner bypasses the loader that normally verifies the full digest.
-        if self._version[-1] is None or (self.sha256 and info.hash_version(self.sha256) != self._version):
+    def verify_switch(self, info) -> str:
+        """Verify a fast Refiner switch and return the identifier for generation metadata."""
+        # The in-place load bypasses the loader that normally verifies the full digest.
+        digest = self.sha256
+        if self._version[-1] is None or (digest and info.hash_version(digest) != self._version):
             raise ValueError("The selected checkpoint changed or could not be verified.")
+        if not digest and self._legacy_version != self._version and model_hash(info.filename) != info.hash:
+            raise ValueError("The selected checkpoint changed before the Refiner switch.")
         self.verify_file(info)
+        if digest:
+            # A new entry can still be waiting for the digest we just verified.
+            if info.sha256 != digest:
+                return f"{os.path.basename(info.filename)} [{digest[:10]}]"
+            return info.infotext_title()
+
+        # Avoid recording an ambiguous stem, even if one of the files later disappears.
+        full = f"{os.path.basename(info.filename)} [{info.hash}]"
+        short = f"{info.name_for_extra} [{info.hash}]"
+        for title in (full, short, info.hash):
+            if get_closet_checkpoint_match(title, from_infotext=True) is info:
+                return title
+        return full
 
     def verify_file(self, info):
         if self._resolved is not info or info.file_version() != self._version:

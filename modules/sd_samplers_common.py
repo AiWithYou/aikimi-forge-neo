@@ -281,7 +281,6 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
     if selection.is_loaded(shared.sd_model):
         return False
 
-    cfg_denoiser.p.extra_generation_params["Refiner"] = refiner_checkpoint_info.infotext_title()
     cfg_denoiser.p.extra_generation_params["Refiner switch at"] = refiner_switch_at
 
     if opts.refiner_fast_sd:
@@ -299,7 +298,7 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
         )
         from backend.utils import load_torch_file
 
-        selection.verify_switch(refiner_checkpoint_info)
+        cfg_denoiser.p.extra_generation_params["Refiner"] = selection.verify_switch(refiner_checkpoint_info)
         for i, loaded_models in enumerate(current_loaded_models):
             if isinstance(loaded_models.model, UnetPatcher):
                 idx = i

@@ -534,6 +534,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
             for _ in range(100):
                 self.assertIs(target.current(), fresh)
         self.hash_cache.get.assert_not_called()
+        self.assertIn("aaaaaaaaaa", target.verify_switch(fresh))
         other = self.selection(path)
         self.hashes.sha256 = lambda *_: "b" * 64
         self.hash_cache.get.return_value = {"file_identity": version, "sha256": "b" * 64}
@@ -968,6 +969,114 @@ class CheckpointPathIdentityTests(unittest.TestCase):
             opts.sd_checkpoint_dropdown_use_short = short
             self.assertEqual(ui.checkpoint_from_infotext(title, "None"), "None")
             self.assertEqual(ui.checkpoint_from_infotext(title, "Use same checkpoint"), "Use same checkpoint")
+
+    def test_paste_preserves_explicit_hashes_that_would_disappear_from_the_dropdown(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        ui, opts, _ = load_main_entry()
+        match = ui.sd_models.get_closet_checkpoint_match = self.namespace["get_closet_checkpoint_match"]
+        tiles = ui.sd_models.checkpoint_tiles = self.namespace["checkpoint_tiles"]
+        path = self.make_file(self.models / "sub", "filter.ckpt")
+        self.files = [str(path)]
+        self.namespace["model_hash"] = self.model_hash
+        path.write_bytes(bytes(0x100000) + b"A" * 0x10000)
+        self.list_models()
+        target = match(str(path))
+        labels = [target.hash, *(f"{name} [{target.hash}]" for name in (target.name, path.name, path.stem))]
+        captured = set()
+        for name in labels:
+            for short in (False, True):
+                opts.sd_checkpoint_dropdown_use_short = short
+                for default in ("Use same checkpoint", "None"):
+                    with self.subTest(title=name, short=short, default=default):
+                        update = ui.checkpoint_from_infotext(name, default)
+                        self.assertIsInstance(update, dict)
+                        self.assertEqual(update["value"], name)
+                        self.assertEqual(update["choices"].count(name), 1)
+                        refresh = ui.refresh_checkpoint_selection(name, [default, *tiles(short)])
+                        self.assertEqual(refresh["value"], name)
+                        self.assertIn(name, refresh["choices"])
+                        self.assertIs(self.selection(name).current(), target)
+                        captured.add(name)
+        path.write_bytes(bytes(0x100000) + b"B" * 0x10000)
+        for value in captured:
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.selection(value)
+        self.list_models()
+        for value in labels:
+            self.assertEqual(ui.refresh_checkpoint_selection(value, ["None", *tiles(True)])["value"], "None")
+
+    def test_paste_keeps_full_digest_and_a_short_digest_when_the_long_title_conflicts(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        ui, opts, _ = load_main_entry()
+        match = ui.sd_models.get_closet_checkpoint_match = self.namespace["get_closet_checkpoint_match"]
+        tiles = ui.sd_models.checkpoint_tiles = self.namespace["checkpoint_tiles"]
+        opts.sd_checkpoint_dropdown_use_short = False
+        model = str(self.make_file(self.models))
+        self.files = [model, str(self.make_file(self.models, "model.ckpt [aaaaaaaaaa].gguf"))]
+        self.hashes.sha256_from_cache = lambda path, *_: "a" * 64 if path == model else None
+        self.list_models()
+        target = match(model)
+        self.assertEqual(target.tile(), "model.ckpt")
+        for title in (target.sha256, target.short_title, target.shorthash):
+            with self.subTest(title=title):
+                update = ui.checkpoint_from_infotext(title, "None")
+                self.assertEqual(update["value"], title)
+                self.assertIn(title, update["choices"])
+                self.assertEqual(ui.refresh_checkpoint_selection(title, ["None", *tiles()])["value"], title)
+                self.assertIs(self.selection(title).current(), target)
+
+    def test_fast_switch_records_a_verified_checksum_even_when_stems_collide(self):
+        from tools.tests.test_additional_module_identity import load_main_entry
+
+        ui, opts, _ = load_main_entry()
+        opts.sd_checkpoint_dropdown_use_short = True
+        ui.sd_models.get_closet_checkpoint_match = self.namespace["get_closet_checkpoint_match"]
+        ui.sd_models.checkpoint_tiles = self.namespace["checkpoint_tiles"]
+        path = self.make_file(self.models, "filter.ckpt")
+        other = self.make_file(self.models, "filter.gguf")
+        self.files = [str(path), str(other)]
+        self.namespace["model_hash"] = Mock(wraps=self.model_hash)
+        path.write_bytes(bytes(0x100000) + b"A" * 0x10000)
+        self.list_models()
+        choice = self.selection(str(path))
+        self.namespace["model_hash"].reset_mock()
+        recorded = choice.verify_switch(choice.current())
+        self.assertEqual(recorded, f"{path.name} [{choice.info.hash}]")
+        self.namespace["model_hash"].assert_called_once()
+        self.namespace["model_hash"].reset_mock()
+        pasted = ui.checkpoint_from_infotext(recorded, "None")["value"]
+        replay = self.selection(pasted)
+        self.assertEqual(replay.verify_switch(replay.current()), recorded)
+        self.namespace["model_hash"].assert_called_once()
+        path.write_bytes(bytes(0x100000) + b"B" * 0x10000)
+        stale = self.selection(str(path))
+        with self.assertRaisesRegex(ValueError, "changed"):
+            stale.verify_switch(stale.current())
+        self.files = [str(other), str(self.make_file(self.models, "xfilter.ckpt"))]
+        self.list_models()
+        self.assertEqual(ui.checkpoint_from_infotext(recorded, "None"), "None")
+        with self.assertRaises(ValueError):
+            self.selection(pasted)
+
+    def test_fast_switch_never_records_a_colliding_short_name(self):
+        path = self.make_file(self.models / "sub")
+        self.namespace["model_hash"] = lambda p: "1234abcd" if p == str(path) else "11111111"
+        self.files = [str(path)]
+        for label, expected in (
+            ("model.ckpt [1234abcd]", "model [1234abcd]"),
+            ("model [1234abcd]", "1234abcd"),
+            ("1234abcd", "model.ckpt [1234abcd]"),
+        ):
+            with self.subTest(label=label):
+                self.files.append(str(self.make_file(self.models, label + ".gguf")))
+                self.list_models()
+                choice = self.selection(str(path))
+                title = choice.verify_switch(choice.current())
+                self.assertEqual(title, expected)
+                match = self.namespace["get_closet_checkpoint_match"](title, from_infotext=True)
+                self.assertIn(match, (choice.info, None))
 
     def test_paste_requires_an_exact_name_and_the_recorded_checksum(self):
         from tools.tests.test_additional_module_identity import load_main_entry
