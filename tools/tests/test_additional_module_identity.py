@@ -256,10 +256,14 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         return editor.button_edit.click.call_args.kwargs["fn"]("model")[5]
 
     def refresh_editor(self, editor, selected):
-        click = editor.refresh.click.call_args.kwargs
+        scan = editor.refresh.click
+        scan.call_args.kwargs["fn"]()
+        click = scan.return_value.success.call_args.kwargs
         self.assertIs(click["inputs"], editor.select_vae)
         self.assertIs(click["outputs"], editor.select_vae)
-        return click["fn"](selected)
+        update = click["fn"](selected)
+        self.assertNotIn("value", update)
+        return {**update, "value": selected}
 
     def dropdown(self, update):
         with warnings.catch_warnings():
@@ -298,6 +302,50 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertNotIn(str(self.root), repr(view))
         with self.assertRaises(self.ui.ModuleResolutionError):
             self.ui.resolve_generation_module_values(view["value"])
+
+    def test_delayed_refresh_cannot_undo_new_selection_or_write_the_previous_card(self):
+        first = self.root / "models/VAE/first.safetensors"
+        second = first.with_name("second.safetensors")
+        first.parent.mkdir(parents=True)
+        first.touch()
+        second.touch()
+        editor = self.build_editor({"vae_te": [str(first)]})
+        opened = self.open_editor(editor)
+        second_id = self.dropdown(opened)[second.name]
+        scan = editor.refresh.click
+        self.assertEqual(scan.call_args.kwargs.get("inputs"), [])
+        scan.call_args.kwargs["fn"]()
+        rebuild = scan.return_value.success.call_args.kwargs
+        self.assertIs(rebuild["preprocess"], False)
+        callback = rebuild["fn"]
+        for action, latest in (("add", [*opened["value"], second_id]), ("switch", [second_id])):
+            with self.subTest(action=action):
+                reply = callback(opened["value"])
+                self.assertEqual(reply.get("value", latest), latest)
+                self.assertIn(second_id, dict(reply["choices"][1:]).values())
+
+    def test_opening_another_card_cancels_the_previous_dropdown_refresh(self):
+        editor = self.build_editor()
+        edit = editor.button_edit.click.call_args.kwargs
+        scan = editor.refresh.click.return_value
+        self.assertEqual(edit.get("cancels"), [scan, scan.success.return_value])
+
+    def test_late_refresh_uses_the_selection_after_the_scan(self):
+        vae = self.root / "models/VAE/old.safetensors"
+        vae.parent.mkdir(parents=True)
+        vae.touch()
+        editor = self.build_editor({"vae_te": [str(vae)]})
+        missing = self.open_editor(editor)["value"]
+        vae.unlink()
+        scan = editor.refresh.click
+        self.assertEqual(scan.call_args.kwargs.get("inputs"), [])
+        scan.call_args.kwargs["fn"]()
+        options = scan.return_value.success.call_args.kwargs["fn"](missing)
+        self.assertNotIn("value", options)
+        self.assertIn(missing[0], dict(options["choices"][1:]).values())
+        with self.assertRaises(self.ui.gr.Error):
+            editor.save_user_metadata("model", "edited", "", missing, "xl")
+        editor.write_user_metadata.assert_not_called()
 
     def test_editor_refresh_rescans_only_modules_and_keeps_missing_preset_choices(self):
         removed = self.root / "models/VAE/removed.safetensors"

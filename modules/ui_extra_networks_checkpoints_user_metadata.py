@@ -13,7 +13,6 @@ def _module_update(values, *, refresh=False):
     if isinstance(values, str):
         values = [values]
     if refresh:
-        main_entry.refresh_module_registry()
         modules, _, missing = main_entry.checkpoint_module_snapshot()
         # Keep unavailable selections removable even if a different tab refreshed the registry first.
         for index, key in enumerate(values or (), start=1):
@@ -26,6 +25,9 @@ def _module_update(values, *, refresh=False):
 
     choices = sorted(((label, key) for key, (label, _) in modules.items()), key=lambda item: item[0].casefold())
     choices.extend((label, key) for key, label in missing.items())
+    # A refresh must not overwrite a selection changed while the scan was in flight.
+    if refresh:
+        return gr.update(choices=["Built in", *choices])
     return gr.update(choices=["Built in", *choices], value=values)
 
 
@@ -86,7 +88,11 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             self.select_vae.do_not_save_to_config = True
             self.refresh = ToolButton(refresh_symbol)
 
-            self.refresh.click(fn=refresh_modules, inputs=self.select_vae, outputs=self.select_vae, show_progress='hidden')
+            scan = self.refresh.click(fn=main_entry.refresh_module_registry, inputs=[], outputs=[], show_progress="hidden")
+            # Read the current IDs after scanning. A removed ID must still be shown for reselection.
+            choices = scan.success(
+                fn=refresh_modules, inputs=self.select_vae, outputs=self.select_vae, preprocess=False, show_progress="hidden"
+            )
 
         self.edit_notes = gr.TextArea(label='Notes', lines=4)
 
@@ -102,9 +108,13 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             self.sd_version,
         ]
 
-        self.button_edit\
-            .click(fn=self.put_values_into_components, inputs=[self.edit_name_input], outputs=viewed_components)\
-            .then(fn=lambda: gr.update(visible=True), inputs=[], outputs=[self.box])
+        edit = self.button_edit.click(
+            fn=self.put_values_into_components,
+            inputs=[self.edit_name_input],
+            outputs=viewed_components,
+            cancels=[scan, choices],
+        )
+        edit.then(fn=lambda: gr.update(visible=True), inputs=[], outputs=[self.box])
 
         edited_components = [
             self.edit_description,
