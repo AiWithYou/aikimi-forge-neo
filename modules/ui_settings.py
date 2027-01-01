@@ -1,4 +1,5 @@
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 
@@ -338,6 +339,13 @@ class UiSettings:
                 results, checks = {}, {}
                 failed = 0
 
+                def write_progress(line):
+                    stream = shared.progress_print_out
+                    stream.write(line)
+                    flush = getattr(stream, "flush", None)
+                    if callable(flush):
+                        flush()
+
                 def read_hashes():
                     with ExitStack() as stack:
                         scoped = False
@@ -370,13 +378,17 @@ class UiSettings:
                 with ThreadPoolExecutor(max_workers=max_thread) as executor:
                     workers = {executor.submit(read_hashes) for _ in range(min(max_thread, len(requests)))}
                     completed = 0
+                    last_progress = None
                     # Observe worker failures too, even if a reader exits with a file still pending.
                     for future in as_completed([*workers, *futures.values()]):
                         if future in workers:
                             future.result()
                             continue
                         completed += 1
-                        shared.progress_print_out.write(f"{completed} / {len(requests)} \n")
+                        now = time.monotonic()
+                        if last_progress is None or completed == len(requests) or now - last_progress >= 1:
+                            write_progress(f"{completed} / {len(requests)} \n")
+                            last_progress = now
 
                     # Earlier reads can go stale while the remaining checkpoints are being hashed.
                     for info, (digest, version) in collect(futures):
@@ -391,7 +403,7 @@ class UiSettings:
 
                 succeeded = sd_models.apply_checkpoint_hashes(results)
                 skipped = len(requests) - succeeded - failed
-                shared.progress_print_out.write("Finish calculating hash for all checkpoints\n")
+                write_progress("Finish calculating hash for all checkpoints\n")
                 return f"Checkpoint hashes: {succeeded} succeeded, {skipped} skipped, {failed} failed."
 
             calculate_all_checkpoint_hash.click(
