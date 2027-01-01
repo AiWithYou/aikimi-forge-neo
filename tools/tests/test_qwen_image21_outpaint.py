@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import gradio as gr
 from gradio.state_holder import SessionState
-from PIL import Image
+from PIL import ExifTags, Image, PngImagePlugin
 
 from modules_forge.qwen_image21.outpaint import (
     MAX_CANVAS_PIXELS,
@@ -98,6 +98,44 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(original.getpixel((0, 0)), (12, 34, 56))
         self.assertEqual(padded.getpixel((plan.left, plan.top)), (12, 34, 56))
 
+    def test_upright_rgb_and_rgba_need_only_one_independent_copy(self):
+        for mode, color in (("RGB", (12, 34, 56)), ("RGBA", (12, 34, 56, 0))):
+            source = Image.new(mode, (256, 256), color)
+            if mode == "RGBA":
+                source.getexif()[ExifTags.Base.Orientation] = 1
+            stream = io.BytesIO()
+            source.save(stream, format="PNG", exif=source.getexif())
+            with Image.open(stream) as png:
+                for image in (source, png):
+                    with self.subTest(mode=mode, kind=type(image)):
+                        with patch.object(Image.Image, "copy", autospec=True, side_effect=Image.Image.copy) as copy:
+                            original = normalize_image(image)
+                        copy.assert_called_once_with(image)
+                        self.assertEqual((original.mode, original.getpixel((0, 0))), (mode, color))
+                        original.putpixel((0, 0), (255,) * len(color))
+                        self.assertEqual(image.getpixel((0, 0)), color)
+
+    def test_plugin_copies_can_share_pixels_or_reuse_the_same_image(self):
+        class SharingPng(PngImagePlugin.PngImageFile):
+            def copy(self):
+                return self._new(self.im)
+
+        class CachingPng(PngImagePlugin.PngImageFile):
+            def copy(self):
+                return cached
+
+        cached = self.source.copy()
+        stream = io.BytesIO()
+        self.source.save(stream, format="PNG")
+        for plugin in (SharingPng, CachingPng):
+            with self.subTest(plugin=plugin), plugin(io.BytesIO(stream.getvalue())) as source:
+                first = normalize_image(source)
+                second = normalize_image(source)
+                first.putpixel((0, 0), (255, 0, 0))
+                first.close()
+                self.assertEqual(source.getpixel((0, 0)), (12, 34, 56))
+                self.assertEqual(second.getpixel((0, 0)), (12, 34, 56))
+
     def test_missing_input(self):
         with self.assertRaises(ValueError):
             prepare(None)
@@ -130,6 +168,27 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(normalize_image(original).size, original.size)
         self.assertEqual(plan.size, (320, 256))
 
+    def test_rotated_exif_child_offset_matches_rewritten_metadata(self):
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = 6
+        exif[ExifTags.IFD.Exif] = {ExifTags.Base.DateTimeOriginal: "2026:01:01 00:00:00"}
+        self.source.info["exif"] = exif.tobytes()
+        original = normalize_image(self.source)
+        rewritten = Image.Exif()
+        rewritten.load(original.info["exif"])
+        self.assertEqual(original.getexif()[ExifTags.IFD.Exif], rewritten[ExifTags.IFD.Exif])
+
+    def test_repeated_normalization_reads_remaining_xmp_orientation(self):
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_itxt("XML:com.adobe.xmp", "<tiff:Orientation>6 </tiff:Orientation>")
+        stream = io.BytesIO()
+        Image.new("RGB", (256, 288)).save(stream, format="PNG", pnginfo=metadata)
+        with Image.open(stream) as source:
+            original = normalize_image(source)
+        self.assertEqual(original.size, (288, 256))
+        # The space leaves the XMP tag intact. A fresh read must see the same orientation.
+        self.assertEqual(normalize_image(original).size, normalize_image(original.copy()).size)
+
     def test_reference_uses_aligned_origin_after_exif_and_blends_only_the_reference(self):
         source = Image.new("RGBA", (256, 288), (1, 2, 3, 0))
         source.putpixel((0, 287), (255, 0, 128, 128))
@@ -155,6 +214,13 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(original.mode, "RGBA")
         self.assertEqual(original.getpixel((0, 0))[3], 0)
         self.assertEqual(padded.getpixel((plan.left, plan.top)), (128, 128, 128))
+
+    def test_rgb_transparency_key_still_requires_rgba_conversion(self):
+        self.source.info["transparency"] = (12, 34, 56)
+        self.source.putpixel((1, 0), (12, 34, 57))
+        original = normalize_image(self.source)
+        self.assertEqual(original.getpixel((0, 0)), (12, 34, 56, 0))
+        self.assertEqual(original.getpixel((1, 0)), (12, 34, 57, 255))
 
 
 class StitchTests(unittest.TestCase):
