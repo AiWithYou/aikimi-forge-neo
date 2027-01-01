@@ -25,11 +25,13 @@ class CheckpointEditorTests(unittest.TestCase):
         for model in (self.b, self.a):
             model.parent.mkdir()
             self.register(model)
-            model.with_suffix(".json").write_text('{"notes":"original"}', encoding="utf-8")
+            metadata = {"description": model.parent.name, "extra": 1, "notes": "original"}
+            model.with_suffix(".json").write_text(json.dumps(metadata), encoding="utf-8")
             Image.new("RGB", (2, 2), "blue").save(model.with_suffix(".png"))
         self.page = SimpleNamespace(
             name="checkpoints", extra_networks_tabname="checkpoints", lister=Mock(),
             allowed_directories_for_previews=lambda: [str(self.root)], find_preview=lambda _: None,
+            find_description=lambda _: "text",
         )
         self.show(self.a)
         self.before = self.files()
@@ -112,6 +114,38 @@ class CheckpointEditorTests(unittest.TestCase):
         e.button_replace_preview.click.return_value.success.assert_called_once()
         e.button_replace_preview.click.return_value.then.assert_not_called()
         self.assert_blocked({**other, e.loaded_id: ""}, self.b)
+
+    def test_open_reads_the_current_json_once_after_a_stale_list_is_published(self):
+        e = self.editor
+        sidecar = self.a.with_suffix(".json")
+        latest = {"description": "new", "notes": "saved", "sd_arch": "xl", "extra": 2}
+        sidecar.write_text(json.dumps(latest), encoding="utf-8")
+        self.show(self.a)
+        with patch("json.load", wraps=json.load) as read:
+            form = self.open(self.a)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual((form[e.edit_description], form[e.edit_notes], form[e.sd_version]), ("new", "saved", "xl"))
+        self.submit(self.save, form, self.a)
+        self.submit(self.preview, form, self.a)
+        self.assertEqual(json.loads(sidecar.read_text(encoding="utf-8"))["extra"], 2)
+
+    def test_open_rejects_a_metadata_change_during_form_assembly(self):
+        sidecar = self.a.with_suffix(".json")
+        with patch.object(self.editor, "get_card_html", side_effect=lambda *a, **kw: sidecar.write_text("{}", encoding="utf-8")):
+            with self.assertRaises(gr.Error):
+                self.open(self.a)
+
+    def test_open_does_not_reuse_a_removed_or_unreadable_json(self):
+        sidecar = self.a.with_suffix(".json")
+        self.item["description"] = "removed"
+        self.item["user_metadata"]["notes"] = "removed"
+        sidecar.unlink()
+        form = self.open(self.a)
+        self.assertEqual((form[self.editor.edit_description], form[self.editor.edit_notes]), ("text", ""))
+        for invalid in ("{", "[]"):
+            sidecar.write_text(invalid, encoding="utf-8")
+            with self.subTest(invalid=invalid), self.assertRaises(gr.Error):
+                self.open(self.a)
 
     def test_reordered_registration_and_other_tab_rebuild_require_the_displayed_file(self):
         form = self.open(self.a)

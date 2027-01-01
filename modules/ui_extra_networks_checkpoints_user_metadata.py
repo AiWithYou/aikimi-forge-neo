@@ -18,6 +18,28 @@ refresh_symbol = '\U0001f504'  # 🔄
 _save_lock = RLock()
 
 
+def metadata_version(filename):
+    try:
+        stat = os.stat(os.path.splitext(filename)[0] + ".json")
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def read_checkpoint_metadata(filename):
+    # Missing notes are normal. An unreadable sidecar must not turn into an empty edit.
+    try:
+        with open(os.path.splitext(filename)[0] + ".json", encoding="utf-8") as file:
+            metadata = json.load(file)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise gr.Error("Cannot read checkpoint metadata.") from exc
+    if not isinstance(metadata, dict):
+        raise gr.Error("Invalid checkpoint metadata.")
+    return metadata
+
+
 def _check_temporary(temporary, stamp):
     current = temporary.lstat()
     if not stamp.st_ino or not os.path.samestat(stamp, current) or (current.st_size, current.st_mtime_ns) != (stamp.st_size, stamp.st_mtime_ns):
@@ -226,6 +248,7 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             ):
                 raise gr.Error("The checkpoint list changed. Reopen the editor.")
             replace(temporary, destination)
+            item["_checkpoint_edit"] = object()
             return True
         finally:
             lock.release()
@@ -257,13 +280,17 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             metadata = item.get("user_metadata")
             if metadata is not None and not isinstance(metadata, dict):
                 raise gr.Error("Invalid checkpoint metadata.")
-            updated = dict(metadata or {}, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
+            form_id, source = item.get("_checkpoint_form", (loaded_id, metadata))
+            if form_id != loaded_id:
+                raise gr.Error("The checkpoint changed. Reopen the editor.")
+            updated = dict(source or {}, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
 
             def check(destination, *, final=True):
                 return self._check_output(name, path, loaded_id, Path(filename).with_suffix(".json"), destination, final=final)
 
             self.write_user_metadata(name, updated, filename=filename, item=item, check=check)
-            if metadata is None:
+            item.pop("_checkpoint_form", None)
+            if metadata is None or source is not metadata:
                 item["user_metadata"] = updated
             else:
                 metadata.update(updated)
@@ -299,9 +326,14 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         super().setup_ui(gallery, extra_inputs=[self.edit_path, self.loaded_id], refresh_on_success_only=True)
 
     def put_values_into_components(self, name, path):
-        item, identity, _ = self._target(name, path)
-        user_metadata = dict(item.get("user_metadata") or {})
-        values = super().put_values_into_components(name, item=dict(item, user_metadata=user_metadata))
+        item, identity, filename = self._target(name, path)
+        edit = item.get("_checkpoint_edit")
+        stamp = metadata_version(filename)
+        user_metadata = read_checkpoint_metadata(filename)
+        snapshot = dict(item, user_metadata=user_metadata)
+        if not user_metadata:
+            snapshot["description"] = self.page.find_description(os.path.splitext(filename)[0]) or ""
+        values = super().put_values_into_components(name, item=snapshot)
 
         vae = user_metadata.get('vae_te', None)
         if vae is None:     # fallback to old type
@@ -310,6 +342,17 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
 
         version = user_metadata.get("sd_arch", "Unknown")
         self._target(name, path, identity)
+        if metadata_version(filename) != stamp:
+            raise gr.Error("The checkpoint metadata changed. Reopen the editor.")
+        # Keep unedited fields from disk without publishing the form to the card before save.
+        stale = item.get("user_metadata") != user_metadata
+        with _save_lock:
+            if self.page.items.get(name) is not item or item.get("_checkpoint_edit") is not edit:
+                raise gr.Error("The checkpoint changed. Reopen the editor.")
+            if stale:
+                item["_checkpoint_form"] = identity, user_metadata
+            else:
+                item.pop("_checkpoint_form", None)
 
         return [
             *values[0:5],
