@@ -221,14 +221,18 @@ def _digest(path: str, *version, check_cancel=None) -> str:
     return _cached_digest(path, *version)
 
 
-def file_identity(path: Path, *, check_cancel=None) -> dict:
+def file_identity_with_version(path: Path, *, check_cancel=None) -> tuple[dict, tuple]:
     path = Path(path).resolve()
     before = file_version(path)
     digest = _digest(str(path), *before, check_cancel=check_cancel)
     _check_version(path, before)
     if check_cancel is not None:
         check_cancel()
-    return {"path": str(path), "size": before[0], "sha256": digest}
+    return {"path": str(path), "size": before[0], "sha256": digest}, before
+
+
+def file_identity(path: Path, *, check_cancel=None) -> dict:
+    return file_identity_with_version(path, check_cancel=check_cancel)[0]
 
 
 def identity(path: Path) -> dict:

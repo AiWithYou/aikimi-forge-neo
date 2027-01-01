@@ -28,7 +28,7 @@ class RefinerLoraCacheTests(unittest.TestCase):
         )
         model = FixtureModel(
             sd_checkpoint_info=SimpleNamespace(filename="base"), forge_objects=Mock(),
-            extra_generation_params={}, set_clip_skip=Mock(), loaded_checkpoint=(None, (1, 2, 3, 4)),
+            extra_generation_params={}, set_clip_skip=Mock(), current_lora_hash=str([]), loaded_checkpoint=(None, (1, 2, 3, 4)),
         )
         self.data = SimpleNamespace(opts=self.opts, sd_model=model, forge_loading_parameters={})
         self.activate = Mock(side_effect=lambda p, data: self.assertIs(p.extra_network_data, data))

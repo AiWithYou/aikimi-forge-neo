@@ -6,6 +6,7 @@ import gradio as gr
 
 from modules import (
     aikimi_diagnostics,
+    cache,
     errors,
     script_callbacks,
     scripts,
@@ -325,9 +326,34 @@ class UiSettings:
             )
 
             def calculate_all_checkpoint_hash_fn(max_thread):
+                from collections import deque
+                from concurrent.futures import Future
+                from contextlib import ExitStack
+
+                if max_thread is None:
+                    max_thread = 1
                 requests = sd_models.checkpoint_hash_requests()
+                futures = {info: Future() for info in requests}
+                pending = deque(futures.items())
                 results, checks = {}, {}
                 failed = 0
+
+                def read_hashes():
+                    with ExitStack() as stack:
+                        scoped = False
+                        while True:
+                            try:
+                                info, future = pending.popleft()
+                            except IndexError:
+                                return
+                            try:
+                                # Open lazily so a cache initialization failure belongs to just this file.
+                                if not scoped:
+                                    stack.enter_context(cache.cache("hashes").connection_scope())
+                                    scoped = True
+                                future.set_result(info.read_hash())
+                            except Exception as e:
+                                future.set_exception(e)
 
                 def collect(futures):
                     nonlocal failed
@@ -342,8 +368,14 @@ class UiSettings:
                             yield info, result
 
                 with ThreadPoolExecutor(max_workers=max_thread) as executor:
-                    futures = {info: executor.submit(info.read_hash) for info in requests}
-                    for completed, _ in enumerate(as_completed(futures.values()), 1):
+                    workers = {executor.submit(read_hashes) for _ in range(min(max_thread, len(requests)))}
+                    completed = 0
+                    # Observe worker failures too, even if a reader exits with a file still pending.
+                    for future in as_completed([*workers, *futures.values()]):
+                        if future in workers:
+                            future.result()
+                            continue
+                        completed += 1
                         shared.progress_print_out.write(f"{completed} / {len(requests)} \n")
 
                     # Earlier reads can go stale while the remaining checkpoints are being hashed.
