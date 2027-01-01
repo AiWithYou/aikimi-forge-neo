@@ -163,10 +163,16 @@ class DefaultLoraTests(unittest.TestCase):
                 self.assertEqual(p.main_prompt, expected)
                 self.assertEqual(p._all_prompts_c, [expected.replace("cat", "cat/* keep */") + " # note"])
 
-    def test_multiline_edits_keep_line_comments_when_the_default_is_appended(self):
+    def test_edits_keep_block_comments_outside_tags_and_line_comments_on_their_lines(self):
         for source, changed, expected in (
+            ("cat /*before*/<lora:A:0>/*after*/", "cat", "cat/*before*/<lora:A:1.0>/*after*/"),
+            ("cat /*before*/<lora:A:0>/*after*/", "cat<lora:A:0.5>", "cat/*before*/<lora:A:0.5>/*after*/"),
+            ("cat/*first*/<lora:B:0>/*last*/", "cat<lora:B:0.5>", "cat/*first*/<lora:B:0.5><lora:A:1.0>/*last*/"),
             ("cat<lora:A:0> # keep\ndog", "cat<lora:B:0.5>\ndog", "cat<lora:B:0.5> # keep\ndog<lora:A:1.0>"),
             ("cat<lora:A:0> // keep\ndog", "cat<lora:B:0.5>\ndog", "cat<lora:B:0.5> // keep\ndog<lora:A:1.0>"),
+            ("cat<lora:A:0> # keep\ndog\n", "cat<lora:B:0.5>\ndog", "cat<lora:B:0.5> # keep\ndog<lora:A:1.0>"),
+            ("cat<lora:A:0> // keep\ndog # tail\n\n", "cat<lora:B:0.5>\ndog", "cat<lora:B:0.5> // keep\ndog<lora:A:1.0> # tail"),
+            ("cat # keep\n/* open\ndog\t // tail\n", "cat\n/* open\ndog", "cat # keep\n/* open\ndog<lora:A:1.0>\t // tail"),
             (
                 "cat/* note\n# still block */<lora:A:0> // keep\ndog # yes\nfox",
                 "cat<lora:B:0.5>\nwolf\nbird",
@@ -188,6 +194,7 @@ class DefaultLoraTests(unittest.TestCase):
         p.setup_prompts()
         self.comments.ScriptComments().process(p)
         self.parse(p, prompts=["cat"])
+        self.assertEqual(p._all_prompts_c, ["cat<lora:A:1.0> # note"])
         self.assertEqual(self.comments.strip_comments(p._all_prompts_c[0]), "cat<lora:A:1.0>")
 
     def test_tag_replacement_keeps_trailing_block_and_line_comments(self):

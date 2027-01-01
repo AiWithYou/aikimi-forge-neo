@@ -9,62 +9,75 @@ if TYPE_CHECKING:
 
 
 _block_comment = re.compile(r"/\*.*?\*/", re.DOTALL)
-_line_comment = re.compile(r"[^\S\n]*(?:#|//).*")
+# Start only at the beginning of a whitespace run, not at every space within it.
+_line_comment = re.compile(r"(?:^|(?<=\S))[^\S\n]*(?:#|//).*", re.MULTILINE)
+
+
+def _block_region(text: str):
+    """Avoid retrying each unmatched opener after the last possible closing delimiter."""
+    head, closer, tail = text.rpartition("*/")
+    return head + closer, tail
 
 
 def strip_comments(text: str) -> str:
     if not shared.opts.enable_prompt_comments:
         return text
 
-    return _line_comment.sub("", _block_comment.sub("", text))
+    body, tail = _block_region(text)
+    return _line_comment.sub("", _block_comment.sub("", body) + tail)
 
 
 def _prompt_lines(raw: str):
     """Split only at newlines outside block comments."""
     start = 0
-    for match in re.finditer(_block_comment.pattern + r"|\n", raw, re.DOTALL):
+    body, tail = _block_region(raw)
+    for match in re.finditer(_block_comment.pattern + r"|\n", body, re.DOTALL):
         if match[0] == "\n":
             yield raw[start:match.start()]
             start = match.end()
-    yield raw[start:]
+    first, *rest = tail.split("\n")
+    yield body[start:] + first
+    yield from rest
+
+
+def _update_line(raw: str, line: str) -> str:
+    original = strip_comments(raw)
+    if original == raw:
+        return line
+    if original == line:
+        return raw
+
+    # Extend the changed range to whole tags, even when their multipliers share a suffix.
+    start = len(commonprefix((original, line)))
+    end = len(line) - len(commonprefix((original[start:][::-1], line[start:][::-1])))
+    for tag in re.finditer(r"<[^<>]*>", line):
+        if tag.start() < start < tag.end():
+            start = tag.start()
+        if tag.start() < end < tag.end():
+            end = tag.end()
+
+    # Keep leading blocks before the edit even when the intervening spaces were removed.
+    leading = len(original) - len(original[start:].lstrip())
+    parts = []
+    cursor = skipped = 0
+    body, _ = _block_region(raw)
+    for block in _block_comment.finditer(body):
+        pos = block.start() - skipped
+        if pos >= len(original):
+            break
+        target = min(pos, start) if pos <= leading else max(end, pos + len(line) - len(original))
+        parts.extend((line[cursor:target], block[0]))
+        cursor = target
+        skipped += len(block[0])
+
+    # The rest of the raw line includes trailing blocks, whitespace and any line comment.
+    return "".join(parts) + line[cursor:] + raw[len(original) + skipped:]
 
 
 def update_prompt_with_comments(raw: str, prompt: str) -> str:
-    """Apply only the changed text, leaving surrounding comments in place."""
-    without_blocks = _block_comment.sub("", raw)
-    original = _line_comment.sub("", without_blocks)
-    if original == raw:
-        return prompt
-    if prompt == original:
-        return raw
-
-    # Find the edit in the active prompt, excluding the unchanged prefix and suffix.
-    start = end = len(original)
-    if prompt.startswith(original):
-        replacement = prompt[start:]
-    elif "\n" in original and original.count("\n") == prompt.count("\n"):
-        # A tag edit and a default appended on a later line must not erase intervening comments.
-        lines = zip(_prompt_lines(raw), prompt.split("\n"), strict=True)
-        updated = "\n".join(update_prompt_with_comments(line, edited) for line, edited in lines)
-        return updated if strip_comments(updated) == prompt else prompt
-    else:
-        start = len(commonprefix((original, prompt)))
-        suffix = len(commonprefix((original[start:][::-1], prompt[start:][::-1])))
-        end -= suffix
-        replacement = prompt[start:len(prompt) - suffix]
-
-    # Map back through the two comment removals in reverse order.
-    for pattern, text in ((_line_comment, without_blocks), (_block_comment, raw)):
-        for match in pattern.finditer(text):
-            if match.start() >= end:
-                break
-            if match.start() <= start:
-                start += len(match[0])
-            end += len(match[0])
-
-    # Replacing even a space between two blocks can put the first block inside the edit.
-    blocks = "".join(_block_comment.findall(raw, start, end))
-    updated = raw[:start] + replacement + blocks + raw[end:]
+    """Keep comments on the corresponding lines, including when a final newline is removed."""
+    sources = _prompt_lines(raw)
+    updated = "\n".join(_update_line(next(sources, ""), line) for line in prompt.split("\n"))
     return updated if strip_comments(updated) == prompt else prompt
 
 
