@@ -165,6 +165,42 @@ class CheckpointEditorTests(unittest.TestCase):
         with self.assertRaises(gr.Error):
             self.open(self.a)
 
+    def test_replacing_parent_with_another_hard_link_changes_the_edit_target(self):
+        self.b.unlink()
+        try:
+            os.link(self.a, self.b)
+        except OSError:
+            self.skipTest("Hard links are unavailable")
+        del self.registry[self.b]
+        form = self.open(self.a)
+        self.a.parent.rename(self.root / "previous")
+        self.b.parent.rename(self.a.parent)
+        self.before = self.files()
+        self.assert_blocked(form, self.a)
+
+        fresh = self.open(self.a)
+        (self.a.parent / "another.txt").touch()
+        for event in (self.save, self.preview):
+            previous = self.files()
+            self.submit(event, fresh, self.a)
+            self.assertNotEqual(self.files(), previous)
+
+    def test_missing_parent_identity_cannot_authorize_a_save(self):
+        form = self.open(self.a)
+        real_stat = Path.stat
+
+        def weak_parent(path, *args, **kwargs):
+            if path == self.a.parent:
+                return SimpleNamespace(st_dev=0, st_ino=0)
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", weak_parent):
+            with self.assertRaises(gr.Error):
+                self.open(self.a)
+            with self.assertRaises(gr.Error):
+                self.submit(self.save, form, self.a)
+        self.assertEqual(self.files(), self.before)
+
     def test_shared_sidecar_via_a_directory_alias_is_also_ambiguous(self):
         alias = self.root / "alias"
         try:
@@ -248,6 +284,20 @@ class CheckpointEditorTests(unittest.TestCase):
         with Image.open(preview) as image:
             self.assertEqual(image.size, (3, 3))
         self.assertFalse(model.with_name("sample.PNG").exists())
+
+    def test_regular_file_check_reuses_the_file_stamp_stat(self):
+        from modules.file_identity import cache_file_identity
+
+        del self.registry[self.b]
+        with patch("os.stat", wraps=os.stat) as calls:
+            self.editor._target("same", str(self.a))
+        paths = [os.fspath(call.args[0]) for call in calls.call_args_list if call.args]
+        self.assertEqual(paths.count(str(self.a)), 1)
+        self.assertEqual(paths.count(str(self.a.parent)), 1)
+
+        self.assertIsNotNone(cache_file_identity(self.a.parent))
+        with self.assertRaises(OSError):
+            cache_file_identity(self.a.parent, require_regular=True)
 
     def test_form_rejects_a_missing_change_stamp(self):
         with patch("modules.file_identity.cache_file_identity", return_value=("unknown", None)), self.assertRaises(gr.Error):

@@ -1,6 +1,5 @@
 import json
 import os.path
-import stat
 import tempfile
 import uuid
 from pathlib import Path
@@ -85,14 +84,16 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         if not registered:
             raise gr.Error(stale)
         try:
-            if not stat.S_ISREG(model.stat().st_mode):
+            stamp = cache_file_identity(filename, require_regular=True)
+            if stamp[-1] is None:
                 raise gr.Error(stale)
-            stamp = cache_file_identity(filename)
+            parent = model.parent.stat()
         except OSError as exc:
             raise gr.Error(stale) from exc
-        if stamp[-1] is None or self.page.items.get(name) is not item or item.get("filename") != filename:
+        if not parent.st_ino or self.page.items.get(name) is not item or item.get("filename") != filename:
             raise gr.Error(stale)
-        identity = json.dumps([filename, item.get("local_preview"), stamp])
+        # Two folders can share a hard-linked model but have separate metadata and previews.
+        identity = json.dumps([filename, item.get("local_preview"), stamp, parent.st_dev, parent.st_ino])
         if loaded_id is not ... and identity != loaded_id:
             raise gr.Error(stale)
         return item, identity, registered

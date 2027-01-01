@@ -4,8 +4,10 @@ import os
 import stat
 
 
-def cache_file_identity(filename):
+def cache_file_identity(filename, *, require_regular=False):
     info = os.stat(filename)
+    if require_regular and not stat.S_ISREG(info.st_mode):
+        raise OSError("Expected a regular file")
     size, modified, changed, inode = info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
     if os.name == "nt" and stat.S_ISREG(info.st_mode):
         from modules_forge.local_assets import file_version
