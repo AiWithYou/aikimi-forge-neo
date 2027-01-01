@@ -228,6 +228,7 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
             {"Embedding", "EmbeddingDatabase", "DirWithTextualInversionEmbeddings", "create_embedding_from_data"},
             {
                 "os": os,
+                "stat": stat,
                 "nullcontext": nullcontext,
                 "torch": torch,
                 "devices": SimpleNamespace(device="cpu"),
@@ -246,6 +247,89 @@ class NativeFileCacheIdentityTests(unittest.TestCase):
             path = roots[i % len(roots)] / f"embedding-{i:03}.safetensors"
             save_file({"weight": torch.full((1, 8), float(i))}, str(path))
             yield path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_embedding_full_load_only_sorts_display_names(self):
+        ti = self.embedding_module()
+        root = self.root / "embeddings"
+        files = list(self.write_embeddings([root], 3))
+        for track_snapshot in (True, False):
+            with self.subTest(track_snapshot=track_snapshot):
+                db = ti.EmbeddingDatabase(track_snapshot=track_snapshot)
+                db.add_embedding_dir(root)
+                lookup, words = db.ids_lookup, db.word_embeddings
+                sort = Mock(wraps=sorted)
+                with patch.dict(db.register_embedding_by_name.__globals__, sorted=sort):
+                    db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+                self.assertIs(db.ids_lookup, lookup)
+                self.assertIs(db.word_embeddings, words)
+                self.assertEqual(list(words), [path.stem for path, _ in files])
+                self.assertEqual([ids for ids, _ in lookup[0]], [[0, 0, 0]] * 3)
+                self.assertEqual(len({id(ids) for ids, _ in lookup[0]}), 3)
+                self.assertEqual(db.loaded_snapshot is not None, track_snapshot)
+                self.assertEqual(sort.call_count, 1)
+
+    def test_embedding_lookup_keeps_last_success_order_separate_from_display_order(self):
+        ti = self.embedding_module()
+        db = ti.EmbeddingDatabase()
+        for index, name in enumerate(("Z", "a", "A", "Z", "a", "A")):
+            root = self.root / str(index)
+            root.mkdir()
+            path = root / f"{name}.safetensors"
+            if index == 5:
+                path.write_bytes(b"broken")
+            else:
+                save_file({"weight": torch.full((1, 8), float(index))}, str(path))
+            db.add_embedding_dir(root)
+        db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        ti.errors.report.assert_called_once_with("Error loading embedding A.safetensors", exc_info=True)
+        self.assertEqual(list(db.word_embeddings), ["a", "A", "Z"])
+        self.assertEqual([e for _, e in db.ids_lookup[0]], [db.word_embeddings[k] for k in ("A", "Z", "a")])
+        self.assertEqual([e.vec[0, 0].item() for _, e in db.ids_lookup[0]], [2, 3, 4])
+        self.assertEqual(db.find_embedding_at_position([0, 0, 0], 0), (db.word_embeddings["A"], 3))
+
+    def test_embedding_hooks_keep_incremental_lookup_references(self):
+        ti = self.embedding_module()
+        root = self.root / "embeddings"
+        list(self.write_embeddings([root], 3))
+        db = ti.EmbeddingDatabase()
+        db.add_embedding_dir(root)
+        for target in (db, type(db)):
+            for name in ("load_from_file", "register_embedding", "register_embedding_by_name"):
+                original = getattr(db, name)
+                references = []
+
+                def observe(*args, original=original, references=references, **kwargs):
+                    result = original(*args, **kwargs)
+                    references.append(db.ids_lookup[0])
+                    return result
+
+                with self.subTest(target=target, name=name), patch.object(target, name, side_effect=observe):
+                    db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+                    self.assertEqual([len(entries) for entries in references], [2, 3, 3])
+
+    def test_embedding_interrupted_reload_keeps_successful_entries_searchable(self):
+        ti = self.embedding_module()
+        db = ti.EmbeddingDatabase()
+        db.add_embedding_dir(self.root)
+        (self.root / "other.sft").write_bytes(self.path.read_bytes())
+        read = Mock(side_effect=[load_file(self.path), KeyboardInterrupt])
+        with patch.dict(db.load_from_file.__globals__, load_torch_file=read), self.assertRaises(KeyboardInterrupt):
+            db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        (loaded,) = db.word_embeddings.values()
+        self.assertEqual(db.find_embedding_at_position([0, 0, 0], 0), (loaded, 3))
+        self.assertIsNone(db.loaded_snapshot)
+        db.load_from_dir(db.embedding_dirs[self.root])
+        self.assertCountEqual([e.name for _, e in db.ids_lookup[0]], ["adapter", "other"])
+
+    def test_embedding_failed_creation_prevents_snapshot_reuse(self):
+        ti = self.embedding_module()
+        db = ti.EmbeddingDatabase()
+        db.add_embedding_dir(self.root)
+        with patch.dict(db.load_from_file.__globals__, create_embedding_from_data=Mock(return_value=None)):
+            db.load_textual_inversion_embeddings(force_reload=True, sync_with_sd_model=False)
+        ti.errors.report.assert_called_once_with("Error loading embedding adapter.safetensors", exc_info=True)
+        self.assertIsNone(db.loaded_snapshot)
+        self.assertEqual((db.word_embeddings, db.ids_lookup), ({}, {}))
 
     def test_embedding_hashes_are_batched_across_directories_per_database(self):
         ti = self.embedding_module()
