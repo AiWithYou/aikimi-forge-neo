@@ -1,0 +1,164 @@
+"""Exercise prompt parsing and LoRA activation without loading a model."""
+
+import os
+import re
+import sys
+import unittest
+from dataclasses import dataclass, field
+from functools import lru_cache
+from runpy import run_path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import modules
+from modules import extra_networks
+from tools.tests.test_runtime_efficiency import ROOT, load_definitions
+
+
+class DefaultLoraTests(unittest.TestCase):
+    def setUp(self):
+        self.opts = SimpleNamespace(
+            sd_lora="A", extra_networks_default_multiplier=1.0, lora_add_hashes_to_infotext=False,
+            enable_prompt_comments=True, save_prompt_comments=True,
+        )
+        styles = SimpleNamespace(
+            apply_styles_to_prompt=lambda text, _: text, apply_negative_styles_to_prompt=lambda text, _: text,
+        )
+        shared = Mock(opts=self.opts, prompt_styles=styles)
+        entries = {name: SimpleNamespace(filename=f"{name}.safetensors") for name in ("A", "B")}
+        self.networks = SimpleNamespace(
+            available_networks=entries,
+            available_network_aliases={**entries, "alias": SimpleNamespace(filename="./A.safetensors")},
+            forbidden_network_aliases=set(), load_networks=Mock(return_value={}),
+        )
+        with patch.multiple(modules, scripts=SimpleNamespace(Script=object), shared=shared, create=True):
+            self.comments = SimpleNamespace(**run_path(str(ROOT / "modules/processing_scripts/comments.py")))
+        self.enterContext(patch.dict(sys.modules, {"modules.processing_scripts.comments": self.comments}))
+        scope = dict(
+            __name__=__name__, dataclass=dataclass, field=field, re=re, os=os, lru_cache=lru_cache,
+            extra_networks=extra_networks, networks=self.networks, shared=shared, opts=self.opts,
+        )
+        load_definitions("extensions-builtin/sd_forge_lora/extra_networks_lora.py", {"ExtraNetworkLora"}, scope)
+        self.enterContext(patch.dict(extra_networks.extra_network_registry, {"lora": scope["ExtraNetworkLora"]()}, clear=True))
+        load_definitions("modules/processing.py", {"StableDiffusionProcessing", "StableDiffusionProcessingTxt2Img"}, scope)
+        self.processing = scope["StableDiffusionProcessingTxt2Img"]
+        self.scope = scope
+
+    def parse(self, p, iteration=0, prompts=None):
+        p.iteration = iteration
+        p.prompts = p.all_prompts[iteration * p.batch_size : (iteration + 1) * p.batch_size] if prompts is None else prompts
+        p.parse_extra_network_prompts()
+
+    def test_reactivation_does_not_change_other_batches_or_override_zero(self):
+        self.opts.extra_networks_default_multiplier = 0.75
+        p = self.processing(prompt=["cat", "dog<lora:A:0>", "fox"], n_iter=3, enable_hr=True)
+        p.setup_prompts()
+        for i, expected in enumerate(["cat<lora:A:0.75>", "dog<lora:A:0>", "fox<lora:A:0.75>"]):
+            self.parse(p, i)
+            for data in (p.extra_network_data, p.hr_extra_network_data, p.extra_network_data, p.hr_extra_network_data):
+                extra_networks.activate(p, data)
+                weight = 0.0 if i == 1 else 0.75
+                self.networks.load_networks.assert_called_with(["A"], [weight], [weight])
+            self.assertEqual(p.all_prompts[i], expected)
+            self.assertEqual(p.all_hr_prompts[i], expected)
+            self.assertEqual(p.all_prompts[i + 1 :], p.prompt[i + 1 :])
+            self.assertEqual(p.main_prompt, "cat<lora:A:0.75>")
+
+    def test_per_row_storage_and_independent_first_row_conditions_including_partial_batch(self):
+        p = self.processing(
+            prompt=["cat", "dog<lora:A:0>", "fox<lora:A:0.25>"], batch_size=2, n_iter=2, enable_hr=True,
+            hr_prompt=["hi<lora:A:te=0.4:unet=0>", "lo", "last"],
+        )
+        p.setup_prompts()
+        self.parse(p)
+        self.assertEqual(p.prompts, ["cat", "dog"])
+        self.assertEqual(p.hr_prompts, ["hi", "lo"])
+        self.assertEqual(p.all_prompts, ["cat<lora:A:1.0>", "dog<lora:A:0>", "fox<lora:A:0.25>"])
+        self.assertEqual(p.all_hr_prompts, ["hi<lora:A:te=0.4:unet=0>", "lo<lora:A:1.0>", "last"])
+        extra_networks.activate(p, p.extra_network_data)
+        self.networks.load_networks.assert_called_with(["A"], [1.0], [1.0])
+        extra_networks.activate(p, p.hr_extra_network_data)
+        self.networks.load_networks.assert_called_with(["A"], [0.4], [0.0])
+        self.parse(p, 1)
+        self.assertEqual(p.all_hr_prompts[-1], "last<lora:A:1.0>")
+        self.assertEqual(p.extra_network_data["lora"][0].positional, ["A", "0.25"])
+
+    def test_aliases_respect_file_identity_explicit_duplicates_and_forbidden_names(self):
+        self.networks.available_network_aliases["B"] = self.networks.available_networks["A"]
+        self.networks.forbidden_network_aliases.add("b")
+        for prompt, names, te, unet in (
+            ("<lora:alias:0>", ["alias"], [0.0], [0.0]),
+            ("<lora:alias:0.6>", ["alias"], [0.6], [0.6]),
+            ("<lora:alias:0.6><lora:A:0.2:0.3>", ["alias", "A"], [0.6, 0.2], [0.6, 0.3]),
+            ("<lora:B:0.5>", ["B", "A"], [0.5, 1.0], [0.5, 1.0]),
+        ):
+            with self.subTest(prompt=prompt):
+                p = self.processing(prompt=prompt)
+                p.setup_prompts()
+                self.parse(p)
+                extra_networks.activate(p, p.extra_network_data)
+                self.networks.load_networks.assert_called_with(names, te, unet)
+                self.assertEqual(p.all_prompts[0], prompt + ("<lora:A:1.0>" if names[0] == "B" else ""))
+
+    def test_comments_preserve_order_on_paste_and_ignore_commented_tags(self):
+        for suffix in (" # note", " // <lora:A:0>", " /* // */ # note", "/* x\ny */ // note", "\n# last"):
+            with self.subTest(suffix=suffix):
+                p = self.processing(prompt="cat<lora:B:0.5>" + suffix)
+                p.setup_prompts()
+                self.comments.ScriptComments().process(p)
+                self.parse(p)
+                raw = p._all_prompts_c[0]
+                self.assertEqual(raw.replace("<lora:A:1.0>", ""), p.prompt)
+                pasted = self.comments.strip_comments(raw)
+                self.assertEqual(pasted, self.comments.strip_comments(p.prompt) + "<lora:A:1.0>")
+                self.assertEqual(extra_networks.parse_prompt(pasted)[1], p.extra_network_data)
+
+    def test_before_batch_changes_replace_stale_prompt_and_grid_tags(self):
+        for current in ("cat", "cat<lora:B:0.5>", "cat<lora:A:0.6>"):
+            with self.subTest(current=current):
+                p = self.processing(prompt="cat/* keep */<lora:A:0> # note")
+                p.setup_prompts()
+                self.comments.ScriptComments().process(p)
+                self.parse(p, prompts=[current])
+                expected = current if "lora:A" in current else current + "<lora:A:1.0>"
+                self.assertEqual(p.all_prompts, [expected])
+                self.assertEqual(p.main_prompt, expected)
+                self.assertEqual(p._all_prompts_c, [expected.replace("cat", "cat/* keep */") + " # note"])
+
+    def test_replacing_a_line_break_does_not_hide_the_new_prompt_inside_an_old_comment(self):
+        p = self.processing(prompt="cat # note\n")
+        p.setup_prompts()
+        self.comments.ScriptComments().process(p)
+        self.parse(p, prompts=["cat"])
+        self.assertEqual(self.comments.strip_comments(p._all_prompts_c[0]), "cat<lora:A:1.0>")
+
+    def test_empty_activation_and_refiner_changes_do_not_reintroduce_default(self):
+        load_definitions("modules/sd_samplers_common.py", {
+            "_parse_replacements", "apply_lora_for_refiner", "_activate_refiner_extra_networks",
+        }, self.scope)
+        p = self.processing(prompt="cat")
+        p.setup_prompts()
+        self.parse(p)
+        base = p.extra_network_data
+        for setting, names in (("A=B", ["B"]), ("-A", []), ("-A\nB+0.5", ["B"])):
+            with self.subTest(setting=setting):
+                self.opts.refiner_lora_replacement = setting
+                p.extra_network_data = base
+                self.scope["_activate_refiner_extra_networks"](p)
+                self.assertEqual(self.networks.load_networks.call_args.args[0], names)
+        extra_networks.activate(p, {})
+        self.networks.load_networks.assert_called_with([], [], [])
+        self.assertEqual(p.all_prompts, ["cat<lora:A:1.0>"])
+
+    def test_no_implicit_tags_when_disabled_unregistered_or_outside_generation(self):
+        self.assertEqual(extra_networks.parse_prompts(["cat"]), (["cat"], {}))
+        for name, disabled in (("None", False), ("missing", False), ("A", True)):
+            with self.subTest(name=name, disabled=disabled):
+                self.opts.sd_lora = name
+                p = self.processing(prompt="cat", enable_hr=True, disable_extra_networks=disabled)
+                p.setup_prompts()
+                self.parse(p)
+                self.assertEqual(p.extra_network_data, {})
+                self.assertEqual(p.hr_extra_network_data, {})
+                self.assertEqual(p.all_prompts, ["cat"])
+                self.assertEqual(p.all_hr_prompts, ["cat"])

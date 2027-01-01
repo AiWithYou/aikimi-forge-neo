@@ -1,4 +1,5 @@
 import re
+from os.path import commonprefix
 from typing import TYPE_CHECKING
 
 from modules import scripts, shared
@@ -7,16 +8,42 @@ if TYPE_CHECKING:
     from modules.processing import StableDiffusionProcessing
 
 
+_block_comment = re.compile(r"/\*.*?\*/", re.DOTALL)
+_line_comment = re.compile(r"[^\S\n]*(?:#|//).*")
+
+
 def strip_comments(text: str) -> str:
     if not shared.opts.enable_prompt_comments:
         return text
 
-    # multi line comment (/* */)
-    text = re.sub(r"\/\*.*?\*\/", "", text, flags=re.DOTALL)
-    # single line comment (# | //)
-    text = re.sub(r"[^\S\n]*(\#|\/\/).*", "", text)
+    return _line_comment.sub("", _block_comment.sub("", text))
 
-    return text
+
+def update_prompt_with_comments(raw: str, prompt: str) -> str:
+    """Keep appended tags active even when the final line ends in a comment."""
+    without_blocks = _block_comment.sub("", raw)
+    original = _line_comment.sub("", without_blocks)
+    if prompt == original:
+        return raw
+
+    end = len(raw)
+    if comment := _line_comment.search(without_blocks, without_blocks.rfind("\n") + 1):
+        # Map the start of the line comment back through removed block comments.
+        end = comment.start()
+        for block in _block_comment.finditer(raw):
+            if block.start() > end:
+                break
+            end += len(block[0])
+
+    if prompt.startswith(original):
+        return raw[:end] + prompt[len(original):] + raw[end:]
+
+    # A batch script can replace trailing tags or entire lines. Keep the raw
+    # prefix only if the resulting prompt still parses as the new text.
+    prefix = len(commonprefix((original, prompt)))
+    start = end - (len(original) - prefix)
+    updated = raw[:start] + prompt[prefix:] + raw[end:]
+    return updated if strip_comments(updated) == prompt else prompt + raw[end:]
 
 
 class ScriptComments(scripts.Script):

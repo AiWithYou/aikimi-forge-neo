@@ -1,3 +1,4 @@
+import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -15,12 +16,45 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
         super().__init__("lora")
         self.errors = {}
 
-    def activate(self, p: "StableDiffusionProcessing", params_list: list["extra_networks.ExtraNetworkParams"]):
-        additional: str = shared.opts.sd_lora
-        if additional != "None" and additional in networks.available_networks and not any(x for x in params_list if x.items[0] == additional):
-            p.all_prompts = [x + f"<lora:{additional}:{shared.opts.extra_networks_default_multiplier}>" for x in p.all_prompts]
-            params_list.append(extra_networks.ExtraNetworkParams(items=[additional, shared.opts.extra_networks_default_multiplier]))
+    @staticmethod
+    def add_default_lora(p: "StableDiffusionProcessing", prompt: str, data: dict, index: int, is_hr: bool):
+        name = shared.opts.sd_lora
+        default = networks.available_networks.get(name)
+        if name == "None" or default is None:
+            return
 
+        def matches(explicit):
+            if explicit == name:
+                return True
+            if explicit.lower() in networks.forbidden_network_aliases:
+                entry = networks.available_networks.get(explicit)
+            else:
+                entry = networks.available_network_aliases.get(explicit)
+            if entry is None:
+                return False
+            if entry is default or entry.filename == default.filename:
+                return True
+            return os.path.normcase(os.path.realpath(entry.filename)) == os.path.normcase(os.path.realpath(default.filename))
+
+        if not any(matches(params.positional[0]) for params in data.get("lora", ()) if params.positional):
+            weight = str(shared.opts.extra_networks_default_multiplier)
+            data["lora"].append(extra_networks.ExtraNetworkParams([name, weight]))
+            prompt += f"<lora:{name}:{weight}>"
+
+        index += p.iteration * p.batch_size
+        if is_hr:
+            p.all_hr_prompts[index] = prompt
+            return
+
+        p.all_prompts[index] = prompt
+        if index == 0:
+            p.main_prompt = prompt
+        if hasattr(p, "_all_prompts_c"):
+            from modules.processing_scripts.comments import update_prompt_with_comments
+
+            p._all_prompts_c[index] = update_prompt_with_comments(p._all_prompts_c[index], prompt)
+
+    def activate(self, p: "StableDiffusionProcessing", params_list: list["extra_networks.ExtraNetworkParams"]):
         names: list[str] = []
         te_multipliers: list[float] = []
         unet_multipliers: list[float] = []
