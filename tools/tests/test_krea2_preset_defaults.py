@@ -1,4 +1,5 @@
 import ast
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -163,9 +164,20 @@ class Krea2PresetDefaultTests(unittest.TestCase):
 
         calls = mock.Mock()
         calls.resolve_loading_modules.return_value = ["resolved-vae.safetensors"]
-        calls.sd_models.get_closet_checkpoint_match.return_value = object()
+        filename = os.path.abspath("unchanged.safetensors")
+        calls.sd_models.get_closet_checkpoint_match.return_value = SimpleNamespace(filename=filename)
         calls.checkpoint_change.return_value = False
+        defaults = {
+            "forge_preset": "krea",
+            "sd_model_checkpoint": filename,
+            "forge_checkpoint_krea": filename,
+            "forge_unet_storage_dtype": "Automatic",
+            "forge_unet_storage_dtype_krea": "Automatic",
+            "forge_additional_modules": ["resolved-vae.safetensors"],
+            "forge_additional_modules_krea": ["resolved-vae.safetensors"],
+        }
         namespace.update(
+            os=os,
             ensure_module_registry=mock.Mock(),
             _module_scan_lock=mock.MagicMock(),
             resolve_loading_modules=calls.resolve_loading_modules,
@@ -177,7 +189,7 @@ class Krea2PresetDefaultTests(unittest.TestCase):
             sd_models=calls.sd_models,
             shared=mock.Mock(
                 config_filename="config.json",
-                opts=mock.Mock(set=calls.set, save=calls.save),
+                opts=SimpleNamespace(data={}, get_default=defaults.__getitem__, set=calls.set, save=calls.save),
             ),
         )
 

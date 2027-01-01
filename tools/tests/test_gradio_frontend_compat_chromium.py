@@ -207,6 +207,46 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
         self.assertEqual(page.evaluate("window.edits"), ["B", "B", "other:A"])
         self.assertEqual(page.exceptions, [])
 
+    def test_slow_preset_observer_cannot_delay_the_lock_or_replay_the_preset(self):
+        observing, release, observed_last = threading.Event(), threading.Event(), threading.Event()
+        observed, applied = [], []
+
+        def observe(value):
+            observed.append(value)
+            if value == "B":
+                observing.set()
+                if not release.wait(15):
+                    raise TimeoutError("Observer was not released")
+            else:
+                observed_last.set()
+
+        def apply(value):
+            applied.append(value)
+            return [value]
+
+        with gr.Blocks(analytics_enabled=False) as demo:
+            preset = gr.Dropdown(["A", "B", "C"], value="A", interactive=True, elem_id="forge_ui_preset")
+            modules = gr.Dropdown(
+                ["A", "B", "C"], value=["A"], multiselect=True, interactive=True, elem_id="setting_sd_modules"
+            )
+            preset.input(observe, preset, queue=False, trigger_mode="always_last", show_progress="hidden")
+            preset.input(apply, preset, modules, trigger_mode="multiple", show_progress="hidden")
+
+        page = self.open_demo(demo)
+        self.addCleanup(release.set)
+        self.choose(page, "forge_ui_preset", 1)
+        self.assertTrue(observing.wait(5))
+        locked = page.evaluate("document.querySelector('#setting_sd_modules').inert")
+        self.choose(page, "forge_ui_preset", 2)
+        self.assertTrue(page.wait_for("#forge_ui_preset input", "element.value === 'C'"))
+        self.assertEqual(applied, [])
+        release.set()
+        self.assertTrue(observed_last.wait(5))
+        self.assertTrue(page.wait_for("#setting_sd_modules .token > span", "element.textContent === 'C'"))
+        self.assertTrue(page.wait_for("#setting_sd_modules", "!element.inert"))
+        self.assertEqual((locked, observed, applied), (True, ["B", "C"], ["B", "C"]))
+        self.assertEqual(page.exceptions, [])
+
     def test_new_preset_survives_both_a_pending_failure_and_a_running_recovery(self):
         recovering, release = threading.Event(), threading.Event()
         calls = []

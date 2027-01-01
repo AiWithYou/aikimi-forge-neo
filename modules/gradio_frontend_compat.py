@@ -78,6 +78,23 @@ _BLOCKS_EDITS = (
         b'this.forgePreset=n.config?.components?.find(c=>c.props?.elem_id==="forge_ui_preset")?.id,'
         b'this.forgeRefresh=n.config?.components?.find(c=>c.props?.elem_id==="forge_refresh_checkpoint")?.id,',
     ),
+    # Gradio awaits each listener before gathering the next one's inputs.
+    # Start the restore immediately, but let it submit only at its registered
+    # position. Dispatch by function so a deferred observer replays only itself.
+    (
+        b'for(let a=0;a<(i?.length||0);a++){const t=i?i[a]:void 0;',
+        b'if(e.type==="event"&&i?.length>1&&this.forgeModules!=null&&('
+        b'e.event_name==="input"&&e.target_id===this.forgePreset||'
+        b'e.event_name==="click"&&e.target_id===this.forgeRefresh)){'
+        b'const core=i.find(d=>d.targets.length===1&&d.outputs.includes(this.forgeModules)&&'
+        b'(e.event_name==="click"||d.trigger_modes==="multiple"&&d.inputs[0]===this.forgePreset));'
+        b'if(core){let ready;const run=(d,gate)=>this.dispatch({...e,type:"fn",fn_index:d.id,'
+        b'forgeWait:gate,forgeObserver:d!==core});'
+        b'const main=run(core,new Promise(resolve=>ready=resolve));'
+        b'try{for(const d of i)if(d===core){ready();await main}else await run(d)}'
+        b'finally{ready()}return}}'
+        b'for(let a=0;a<(i?.length||0);a++){const t=i?i[a]:void 0;',
+    ),
     (
         b"await this.handle_data(t.outputs,_.data)",
         b"await this.handle_data(t.outputs,isModuleInput&&this.queue.has(t.id)||"
@@ -102,7 +119,7 @@ _BLOCKS_EDITS = (
         b"this.cancel(t.cancels);"
         b'const isModuleInput=this.forgeModules!=null&&t.targets.length===1&&'
         b'e.event_name==="input"&&e.target_id===this.forgeModules;'
-        b"const hasModules=this.forgeModules!=null&&t.outputs.includes(this.forgeModules);"
+        b"const hasModules=!e.forgeObserver&&this.forgeModules!=null&&t.outputs.includes(this.forgeModules);"
         b"const presetInput=hasModules&&this.forgePreset!=null&&t.targets.length===1&&"
         b'e.event_name==="input"&&e.target_id===this.forgePreset;'
         b'const presetRecovery=hasModules&&this.forgePreset!=null&&e.type==="fn"&&'
@@ -135,7 +152,7 @@ _BLOCKS_EDITS = (
     ),
     (
         b"}=t.get_triggers();try{let E=null;",
-        b"}=t.get_triggers();if(previous)await previous;try{let E=null;",
+        b"}=t.get_triggers();if(previous)await previous;if(e.forgeWait)await e.forgeWait;try{let E=null;",
     ),
     (
         b"}}}}create(e){const i=new Map",

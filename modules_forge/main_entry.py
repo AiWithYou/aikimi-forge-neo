@@ -1008,23 +1008,38 @@ def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: st
         ensure_module_registry()
     with _module_scan_lock:
         resolved_modules = resolve_loading_modules(ui_vae)
-        if sd_models.get_closet_checkpoint_match(ui_checkpoint) is None:
+        checkpoint = sd_models.get_closet_checkpoint_match(ui_checkpoint)
+        if checkpoint is None:
             raise ValueError("The selected checkpoint is not available; refresh the model list and reselect it")
 
         _module_setting_changes(resolved_modules, ui_forge_preset)
-        # Recovery reads these options. A failed write must not leave a tentative preset active.
-        keys = (
-            "forge_preset", "sd_model_checkpoint", f"forge_checkpoint_{ui_forge_preset}",
-            "forge_unet_storage_dtype", f"forge_unet_storage_dtype_{ui_forge_preset}",
-            "forge_additional_modules", f"forge_additional_modules_{ui_forge_preset}",
-        )
+        filename = os.path.abspath(checkpoint.filename)
+        # Callbacks can modify a module list in place. Keep both snapshots independent.
+        modules = resolved_modules.copy()
+        expected = {
+            "forge_preset": ui_forge_preset,
+            "sd_model_checkpoint": filename,
+            f"forge_checkpoint_{ui_forge_preset}": filename,
+            "forge_unet_storage_dtype": ui_forge_unet_dtype,
+            f"forge_unet_storage_dtype_{ui_forge_preset}": ui_forge_unet_dtype,
+            "forge_additional_modules": modules,
+            f"forge_additional_modules_{ui_forge_preset}": modules,
+        }
         missing = object()
-        previous = {key: shared.opts.data.get(key, missing) for key in keys}
+        previous = {}
+        for key in expected:
+            value = shared.opts.data.get(key, missing)
+            previous[key] = value.copy() if isinstance(value, list) else value
         try:
             shared.opts.set("forge_preset", ui_forge_preset)
             dtype_change(ui_forge_unet_dtype, ui_forge_preset, save=False, refresh=False)
             _apply_loading_modules(resolved_modules, ui_forge_preset, save=False, refresh=False)
             checkpoint_change(ui_checkpoint, ui_forge_preset, save=False, refresh=False)
+            # Options.set returns False both for unchanged values and for rejected changes.
+            for key, value in expected.items():
+                current = shared.opts.data[key] if key in shared.opts.data else shared.opts.get_default(key)
+                if current != value:
+                    raise ValueError(f"Could not apply preset setting: {key}")
             shared.opts.save(shared.config_filename)
         except Exception:
             for key, value in previous.items():

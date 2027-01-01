@@ -473,6 +473,62 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertEqual(self.opts.save_calls, ["config.json"])
         self.assertEqual(self.ui.recover_preset_ui()[0]["value"], "krea")
 
+    def test_preset_checks_effective_values_when_an_option_callback_rejects_a_change(self):
+        from tools.tests.test_api_public_state import load_isolated_options_module
+
+        options = load_isolated_options_module()
+        defaults = {
+            "forge_preset": "xl",
+            "sd_model_checkpoint": "model.safetensors",
+            "forge_checkpoint_krea": "model.safetensors",
+            "forge_unet_storage_dtype": "Automatic",
+            "forge_unet_storage_dtype_krea": "Automatic",
+            "forge_additional_modules": ["old.sft"],
+            "forge_additional_modules_krea": ["old.sft"],
+        }
+        for key in defaults:
+            for explicit in (True, False):
+                labels = {k: options.OptionInfo(v) for k, v in defaults.items()}
+                labels[key].onchange = mock.Mock(side_effect=ValueError("rejected"))
+                opts = options.Options(labels, restricted_opts=set())
+                if not explicit:
+                    opts.data.clear()
+                before = opts.data.copy()
+                with (
+                    self.subTest(key=key, explicit=explicit),
+                    mock.patch.object(self.ui.shared, "opts", opts),
+                    mock.patch.object(options.errors, "display"),
+                    mock.patch.object(opts, "save") as save,
+                    mock.patch.object(self.ui, "refresh_model_loading_parameters"),
+                ):
+                    with self.assertRaises(ValueError):
+                        self.ui._load_presets("other.safetensors", [], "float8-e4m3fn", "krea")
+                    labels[key].onchange.assert_called_once()
+                    save.assert_not_called()
+                    self.assertEqual(opts.data, before)
+
+    def test_preset_callback_cannot_mutate_the_expected_or_previous_module_list(self):
+        previous = ["old.sft"]
+        self.opts.data["forge_additional_modules"] = previous
+        self.opts.data["forge_additional_modules_krea"] = ["other.sft"]
+        original_set = self.opts.set
+
+        def mutate(key, value):
+            result = original_set(key, value)
+            if key == "forge_additional_modules":
+                previous.clear()
+                value.append("unexpected.sft")
+            return result
+
+        with (
+            mock.patch.object(self.opts, "set", side_effect=mutate),
+            mock.patch.object(self.ui, "refresh_model_loading_parameters"),
+            self.assertRaises(ValueError),
+        ):
+            self.ui._load_presets("other.safetensors", [], "Automatic", "krea")
+        self.assertEqual(self.opts.forge_additional_modules, ["old.sft"])
+        self.assertEqual(self.opts.save_calls, [])
+
     def test_frozen_module_change_cannot_partially_apply_a_preset(self):
         installed = self.root / "models" / "VAE" / "chosen.safetensors"
         installed.parent.mkdir(parents=True)
