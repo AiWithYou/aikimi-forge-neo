@@ -8,10 +8,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from runpy import run_path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import modules
-from modules import extra_networks
+from modules import errors, extra_networks
+from tools.tests import test_runtime_efficiency as runtime_tests
 from tools.tests.test_runtime_efficiency import ROOT, load_definitions
 
 
@@ -36,7 +37,7 @@ class DefaultLoraTests(unittest.TestCase):
         self.enterContext(patch.dict(sys.modules, {"modules.processing_scripts.comments": self.comments}))
         scope = dict(
             __name__=__name__, dataclass=dataclass, field=field, re=re, os=os, lru_cache=lru_cache,
-            extra_networks=extra_networks, networks=self.networks, shared=shared, opts=self.opts,
+            errors=errors, extra_networks=extra_networks, networks=self.networks, shared=shared, opts=self.opts,
         )
         load_definitions("extensions-builtin/sd_forge_lora/extra_networks_lora.py", {"ExtraNetworkLora"}, scope)
         self.enterContext(patch.dict(extra_networks.extra_network_registry, {"lora": scope["ExtraNetworkLora"]()}, clear=True))
@@ -58,11 +59,48 @@ class DefaultLoraTests(unittest.TestCase):
             for data in (p.extra_network_data, p.hr_extra_network_data, p.extra_network_data, p.hr_extra_network_data):
                 extra_networks.activate(p, data)
                 weight = 0.0 if i == 1 else 0.75
-                self.networks.load_networks.assert_called_with(["A"], [weight], [weight])
+                self.networks.load_networks.assert_called_with(["A"], [weight], [weight], on_restore=ANY)
             self.assertEqual(p.all_prompts[i], expected)
             self.assertEqual(p.all_hr_prompts[i], expected)
             self.assertEqual(p.all_prompts[i + 1 :], p.prompt[i + 1 :])
             self.assertEqual(p.main_prompt, "cat<lora:A:0.75>")
+
+    def test_repeated_read_errors_keep_restored_weights_but_unknown_names_clear_them(self):
+        from modules_forge import local_assets
+
+        fixture = runtime_tests.LoraTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.ns.update(update_available_networks_by_names=Mock(), list_available_networks=Mock())
+        self.opts.sd_lora = "a"
+        self.networks.available_networks = fixture.ns["available_networks"]
+        self.networks.load_networks = Mock(wraps=fixture.ns["load_networks"])
+        applied = object(), object()
+        fixture.patcher.side_effect = lambda *_args, **_kwargs: applied
+        model = fixture.model
+        original = model.forge_objects_original
+        p = self.processing(prompt="cat", enable_hr=True)
+        p.setup_prompts()
+        self.parse(p)
+        extra_networks.activate(p, p.extra_network_data)
+
+        locked = PermissionError("locked")
+        with patch.object(errors, "display") as report:
+            with patch.object(local_assets, "file_version", side_effect=locked):
+                for data in (p.extra_network_data, p.hr_extra_network_data):
+                    model.forge_objects = original.shallow_copy()
+                    extra_networks.activate(p, data)
+                    for objects in (model.forge_objects, model.forge_objects_after_applying_lora):
+                        self.assertEqual((objects.unet, objects.clip), applied)
+                    self.assertIsNone(model.current_lora_hash)
+                    self.assertIs(report.call_args.args[0], locked)
+            self.assertEqual(report.call_count, 2)
+            _, unknown = extra_networks.parse_prompt("<lora:missing:1>")
+            extra_networks.activate(p, unknown)
+            self.assertIsInstance(report.call_args.args[0], ValueError)
+            self.assertEqual(self.networks.load_networks.call_args.args[0], [])
+            for objects in (model.forge_objects, model.forge_objects_after_applying_lora):
+                self.assertEqual((objects.unet, objects.clip), (original.unet, original.clip))
 
     def test_per_row_storage_and_independent_first_row_conditions_including_partial_batch(self):
         p = self.processing(
@@ -76,9 +114,9 @@ class DefaultLoraTests(unittest.TestCase):
         self.assertEqual(p.all_prompts, ["cat<lora:A:1.0>", "dog<lora:A:0>", "fox<lora:A:0.25>"])
         self.assertEqual(p.all_hr_prompts, ["hi<lora:A:te=0.4:unet=0>", "lo<lora:A:1.0>", "last"])
         extra_networks.activate(p, p.extra_network_data)
-        self.networks.load_networks.assert_called_with(["A"], [1.0], [1.0])
+        self.networks.load_networks.assert_called_with(["A"], [1.0], [1.0], on_restore=ANY)
         extra_networks.activate(p, p.hr_extra_network_data)
-        self.networks.load_networks.assert_called_with(["A"], [0.4], [0.0])
+        self.networks.load_networks.assert_called_with(["A"], [0.4], [0.0], on_restore=ANY)
         self.parse(p, 1)
         self.assertEqual(p.all_hr_prompts[-1], "last<lora:A:1.0>")
         self.assertEqual(p.extra_network_data["lora"][0].positional, ["A", "0.25"])
@@ -97,7 +135,7 @@ class DefaultLoraTests(unittest.TestCase):
                 p.setup_prompts()
                 self.parse(p)
                 extra_networks.activate(p, p.extra_network_data)
-                self.networks.load_networks.assert_called_with(names, te, unet)
+                self.networks.load_networks.assert_called_with(names, te, unet, on_restore=ANY)
                 self.assertEqual(p.all_prompts[0], prompt + ("<lora:A:1.0>" if names[0] == "B" else ""))
 
     def test_comments_preserve_order_on_paste_and_ignore_commented_tags(self):
@@ -124,6 +162,26 @@ class DefaultLoraTests(unittest.TestCase):
                 self.assertEqual(p.all_prompts, [expected])
                 self.assertEqual(p.main_prompt, expected)
                 self.assertEqual(p._all_prompts_c, [expected.replace("cat", "cat/* keep */") + " # note"])
+
+    def test_multiline_edits_keep_line_comments_when_the_default_is_appended(self):
+        for source, changed, expected in (
+            ("cat<lora:A:0> # keep\ndog", "cat<lora:B:0.5>\ndog", "cat<lora:B:0.5> # keep\ndog<lora:A:1.0>"),
+            ("cat<lora:A:0> // keep\ndog", "cat<lora:B:0.5>\ndog", "cat<lora:B:0.5> // keep\ndog<lora:A:1.0>"),
+            (
+                "cat/* note\n# still block */<lora:A:0> // keep\ndog # yes\nfox",
+                "cat<lora:B:0.5>\nwolf\nbird",
+                "cat/* note\n# still block */<lora:B:0.5> // keep\nwolf # yes\nbird<lora:A:1.0>",
+            ),
+        ):
+            with self.subTest(source=source):
+                p = self.processing(prompt=source)
+                p.setup_prompts()
+                self.comments.ScriptComments().process(p)
+                self.parse(p, prompts=[changed])
+                self.assertEqual(p._all_prompts_c, [expected])
+                active = self.comments.strip_comments(p._all_prompts_c[0])
+                self.assertEqual(active, p.main_prompt)
+                self.assertEqual(extra_networks.parse_prompt(active)[1], p.extra_network_data)
 
     def test_replacing_a_line_break_does_not_hide_the_new_prompt_inside_an_old_comment(self):
         p = self.processing(prompt="cat # note\n")
@@ -207,7 +265,7 @@ class DefaultLoraTests(unittest.TestCase):
                 self.scope["_activate_refiner_extra_networks"](p)
                 self.assertEqual(self.networks.load_networks.call_args.args[0], names)
         extra_networks.activate(p, {})
-        self.networks.load_networks.assert_called_with([], [], [])
+        self.networks.load_networks.assert_called_with([], [], [], on_restore=ANY)
         self.assertEqual(p.all_prompts, ["cat<lora:A:1.0>"])
 
     def test_no_implicit_tags_when_disabled_unregistered_or_outside_generation(self):

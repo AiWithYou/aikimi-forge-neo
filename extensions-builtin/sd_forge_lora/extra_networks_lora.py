@@ -6,7 +6,7 @@ if TYPE_CHECKING:
 
 import networks
 
-from modules import extra_networks, shared
+from modules import errors, extra_networks, shared
 
 
 class ExtraNetworkLora(extra_networks.ExtraNetwork):
@@ -75,7 +75,17 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
             te_multipliers.append(te_multiplier)
             unet_multipliers.append(unet_multiplier)
 
-        self.errors.update(networks.load_networks(names, te_multipliers, unet_multipliers))
+        def on_restore(exc):
+            task = f"activating extra network {self.name}"
+            if params_list:
+                task += f" with arguments {params_list}"
+            errors.display(exc, task)
+
+        failed = networks.load_networks(names, te_multipliers, unet_multipliers, on_restore=on_restore)
+        if failed is None:
+            # Raising here would trigger an empty activation and undo the restoration.
+            return
+        self.errors.update(failed)
 
         if shared.opts.lora_add_hashes_to_infotext:
             if not getattr(p, "is_hr_pass", False) or not hasattr(p, "lora_hashes"):

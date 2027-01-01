@@ -19,6 +19,16 @@ def strip_comments(text: str) -> str:
     return _line_comment.sub("", _block_comment.sub("", text))
 
 
+def _prompt_lines(raw: str):
+    """Split only at newlines outside block comments."""
+    start = 0
+    for match in re.finditer(_block_comment.pattern + r"|\n", raw, re.DOTALL):
+        if match[0] == "\n":
+            yield raw[start:match.start()]
+            start = match.end()
+    yield raw[start:]
+
+
 def update_prompt_with_comments(raw: str, prompt: str) -> str:
     """Apply only the changed text, leaving surrounding comments in place."""
     without_blocks = _block_comment.sub("", raw)
@@ -32,6 +42,11 @@ def update_prompt_with_comments(raw: str, prompt: str) -> str:
     start = end = len(original)
     if prompt.startswith(original):
         replacement = prompt[start:]
+    elif "\n" in original and original.count("\n") == prompt.count("\n"):
+        # A tag edit and a default appended on a later line must not erase intervening comments.
+        lines = zip(_prompt_lines(raw), prompt.split("\n"), strict=True)
+        updated = "\n".join(update_prompt_with_comments(line, edited) for line, edited in lines)
+        return updated if strip_comments(updated) == prompt else prompt
     else:
         start = len(commonprefix((original, prompt)))
         suffix = len(commonprefix((original[start:][::-1], prompt[start:][::-1])))
