@@ -135,6 +135,66 @@ class CheckpointEditorTests(unittest.TestCase):
             with self.assertRaises(gr.Error):
                 self.open(self.a)
 
+    def test_save_merges_only_editable_fields_after_an_older_list_replaces_the_row(self):
+        sidecar = self.a.with_suffix(".json")
+        sidecar.write_text('{"extra":2,"tags":["keep"]}', encoding="utf-8")
+        form = self.open(self.a)
+        self.show(self.a)
+        self.item["user_metadata"]["sd_version_str"] = self.item["sd_version_str"] = "removed"
+        with (
+            patch("json.load", wraps=json.load) as read,
+            patch.object(self.editor, "_target", wraps=self.editor._target) as target,
+            patch("os.scandir", wraps=os.scandir) as scan,
+        ):
+            self.submit(self.save, form, self.a)
+        saved = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(saved, {"extra": 2, "tags": ["keep"], "description": "", "notes": "edited", "vae_te": [], "sd_arch": "xl"})
+        self.assertEqual(self.item["user_metadata"], saved)
+        self.assertNotIn("sd_version_str", self.item)
+        self.assertEqual((read.call_count, target.call_count, scan.call_count), (1, 3, 1))
+
+    def test_save_does_not_overwrite_json_changed_during_flush(self):
+        form = self.open(self.a)
+        sidecar = self.a.with_suffix(".json")
+        for before, after in ((None, b"{}"), (b"{}", None), (b'{"n":1}', b'{"n":2}')):
+            sidecar.unlink(missing_ok=True)
+            if before is not None:
+                sidecar.write_bytes(before)
+
+            def change(_, after=after):
+                if after is None:
+                    sidecar.unlink()
+                else:
+                    stamp = sidecar.stat() if sidecar.exists() else None
+                    sidecar.write_bytes(after)
+                    if stamp:
+                        os.utime(sidecar, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+            with self.subTest(after=after), patch("os.fsync", change), self.assertRaises(gr.Error):
+                self.submit(self.save, form, self.a)
+            self.assertEqual(sidecar.read_bytes() if sidecar.exists() else None, after)
+            self.assertFalse(list(self.a.parent.glob(".aikimi-*")))
+        self.page.lister.update_file_entry.assert_not_called()
+
+    def test_overlapping_previews_invalidate_old_reads_until_the_last_cache_update(self):
+        form = self.open(self.a)
+        counts = []
+
+        def update(path):
+            counts.append(self.item.get("_checkpoint_previews", 0))
+            if len(counts) == 1:
+                self.submit(self.preview, form, self.a)
+                self.submit(self.save, form, self.a)
+                counts.append(self.item.get("_checkpoint_previews", 0))
+                raise OSError("cache unavailable")
+
+        self.page.lister.update_file_entry.side_effect = update
+        with self.assertRaises(OSError):
+            self.submit(self.preview, form, self.a)
+        self.assertEqual(counts, [1, 2, 1, 1])
+        self.assertFalse(self.item.get("_checkpoint_previews"))
+        self.page.lister.reset.assert_called_once()
+
     def test_open_does_not_reuse_a_removed_or_unreadable_json(self):
         sidecar = self.a.with_suffix(".json")
         self.item["description"] = "removed"
@@ -636,7 +696,9 @@ class CheckpointEditorTests(unittest.TestCase):
             wait = patch.dict(locks, _save_lock=lock) if wait_for_save else patch.object(self.models, "_checkpoint_lock", lock)
             with self.subTest(ext=ext, wait_for_save=wait_for_save), wait:
                 self.submit(event, form, self.a)
-                lock.__enter__.assert_called_once()
+                self.assertEqual(lock.acquire.call_count, 2)
+                # One wait, plus a short registry lock when the preview cache update finishes.
+                self.assertEqual(lock.__enter__.call_count, 2 if event is self.preview and not wait_for_save else 1)
                 self.assertEqual(self.a.with_suffix(ext).read_bytes(), expected[0])
                 self.assertFalse(list(self.a.parent.glob(".aikimi-*")))
 

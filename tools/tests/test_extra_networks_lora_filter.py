@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -388,6 +389,50 @@ class ExtraNetworksPageTests(unittest.TestCase):
         with patch.object(page, "create_item", return_value=cached):
             response = self.module.get_single_card(page.name, "txt2img", model.stem)
         self.assertNotIn('<span class="description">old</span>', json.loads(response.body)["html"])
+
+    def test_single_card_rechecks_files_after_waiting_for_either_publication_lock(self):
+        model = self.root / "sample.ckpt"
+        page = self.checkpoint_page(model)
+        metadata = page._refresh_checkpoint_card.__globals__["checkpoint_metadata"]
+        sidecar = model.with_suffix(".json")
+        for owner, key in ((metadata, "_save_lock"), (self.sd_models, "_checkpoint_lock")):
+            sidecar.write_text('{"description":"old"}', encoding="utf-8")
+            page.create_html("txt2img")
+            row = page.items[model.stem]
+            busy = MagicMock()
+            busy.acquire.side_effect = [False, True]
+
+            def render(*args, busy=busy, **kwargs):
+                busy.__enter__.side_effect = lambda: sidecar.write_text('{"description":"new value"}', encoding="utf-8")
+                return "old"
+
+            with self.subTest(key=key), patch.object(owner, key, busy), patch.object(page, "create_item_html", render):
+                response = self.module.get_single_card(page.name, "txt2img", model.stem)
+                self.assertFalse(json.loads(response.body).get("html"))
+                self.assertIs(page.items[model.stem], row)
+            self.assertIn("new value", self.module.get_single_card(page.name, "txt2img", model.stem).body.decode())
+
+    def test_later_single_card_can_publish_even_if_the_older_render_finishes_first(self):
+        model = self.root / "sample.ckpt"
+        page = self.checkpoint_page(model)
+        page.create_html("txt2img")
+        first_ready, second_ready = threading.Event(), threading.Event()
+
+        def render(tab, *args, **kwargs):
+            if tab == "txt2img":
+                first_ready.set()
+                self.assertTrue(second_ready.wait(10))
+            else:
+                second_ready.set()
+                first.result(10)
+            return tab
+
+        with patch.object(page, "create_item_html", render), ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(self.module.get_single_card, page.name, "txt2img", model.stem)
+            self.assertTrue(first_ready.wait(10))
+            second = self.module.get_single_card(page.name, "img2img", model.stem)
+            self.assertFalse(json.loads(first.result(10).body).get("html"))
+            self.assertEqual(json.loads(second.body), {"html": "img2img"})
 
     def test_single_checkpoint_card_refreshes_modules_and_description_using_lookup_name(self):
         model = self.root / "sample.safetensors"

@@ -98,6 +98,8 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
 
     def _refresh_checkpoint_card(self, tabname, name):
+        from contextlib import ExitStack
+
         items = self.items
         aliases = sd_models.checkpoint_aliases
         listed = items.get(name)
@@ -118,7 +120,12 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
             or checkpoint._abspath != path or listed["filename"] != path
         ):
             return
-        edit = listed.get("_checkpoint_edit")
+        # A later GET for this row wins even if the earlier render finishes first.
+        with sd_models._checkpoint_lock:
+            if self.items is not items or items.get(name) is not listed or listed.get("_checkpoint_previews"):
+                return
+            request = listed["_checkpoint_get"] = object()
+            edit = listed.get("_checkpoint_edit")
         stamp = self._model_version(path)
         index = listed["sort_keys"]["default"]
         create = self.create_item
@@ -134,28 +141,36 @@ class ExtraNetworksPageCheckpoints(ui_extra_networks.ExtraNetworksPage):
                 return
             item = item.copy()
             item["sort_keys"] = dict(item["sort_keys"], default=index)
-            item.pop("_checkpoint_form", None)
             version = checkpoint_metadata.metadata_version(path)
             self.read_user_metadata(item, use_cache=False)
         if not item:
             return
         card = self.create_item_html(tabname, item, self.card_tpl, allowed_directories=directories)
-        if (
-            not card or not self._matches(item, checkpoint) or stamp[-1] is None
-            or self._model_version(path) != stamp or checkpoint_metadata.metadata_version(path) != version
-        ):
+        if not card or not self._matches(item, checkpoint) or stamp[-1] is None:
             return
 
-        # Check the exact row and any completed JSON/preview replacement before publishing.
-        with checkpoint_metadata._save_lock, sd_models._checkpoint_lock:
-            if (
-                aliases is not sd_models.checkpoint_aliases or aliases.get(path) is not checkpoint
-                or self.items is not items or listed.get("_checkpoint_lookup_name") != path or listed["filename"] != path
-                or items.get(name) is not listed or listed.get("_checkpoint_edit") is not edit
-            ):
+        # Never carry a file check across a lock wait. Drop both locks before rechecking.
+        for attempt in range(2):
+            if self._model_version(path) != stamp or checkpoint_metadata.metadata_version(path) != version:
                 return
-            items[name] = item
-        return card
+            with ExitStack() as held:
+                for lock in (checkpoint_metadata._save_lock, sd_models._checkpoint_lock):
+                    if not lock.acquire(blocking=False):
+                        break
+                    held.callback(lock.release)
+                else:
+                    if (
+                        aliases is not sd_models.checkpoint_aliases or aliases.get(path) is not checkpoint
+                        or self.items is not items or items.get(name) is not listed
+                        or listed.get("_checkpoint_lookup_name") != path or listed["filename"] != path
+                        or listed.get("_checkpoint_edit") is not edit or listed.get("_checkpoint_get") is not request
+                    ):
+                        return
+                    items[name] = item
+                    return card
+            if not attempt:
+                with lock:
+                    pass
 
     def list_items(self):
         checkpoints = sd_models.checkpoints_list

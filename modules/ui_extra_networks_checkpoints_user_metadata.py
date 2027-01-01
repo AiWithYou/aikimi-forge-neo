@@ -26,6 +26,18 @@ def metadata_version(filename):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _save_version(path):
+    from modules.file_identity import cache_file_identity
+
+    try:
+        stamp = cache_file_identity(path, require_regular=True)
+    except FileNotFoundError:
+        return None
+    if stamp[-1] is None:
+        raise gr.Error("Cannot verify the checkpoint metadata. Reopen the editor.")
+    return stamp
+
+
 def read_checkpoint_metadata(filename):
     # Missing notes are normal. An unreadable sidecar must not turn into an empty edit.
     try:
@@ -249,27 +261,45 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
                 raise gr.Error("The checkpoint list changed. Reopen the editor.")
             replace(temporary, destination)
             item["_checkpoint_edit"] = object()
+            if destination.suffix != ".json":
+                # The preview is not visible to a card until the directory cache is updated.
+                item["_checkpoint_previews"] = item.get("_checkpoint_previews", 0) + 1
             return True
         finally:
             lock.release()
 
-    def write_user_metadata(self, name, metadata, *, filename, item, check):
+    def write_user_metadata(self, name, edits, *, filename, item, check):
         expected = Path(filename).with_suffix(".json")
         output = expected.parent.resolve() / expected.name
         if not ui_extra_networks.path_is_parent(expected.parent, output):
             raise gr.Error("The checkpoint folder changed. Reopen the editor.")
 
+        source = version = None
+
+        def check_json(destination, *, final=True):
+            nonlocal source, version
+            registry = check(destination, final=final)
+            current = _save_version(destination)
+            if source is None:
+                # Read once after the output check. A retry must still describe this same file.
+                version = current
+                source = read_checkpoint_metadata(destination)
+            elif current != version:
+                raise gr.Error("The checkpoint metadata changed. Reopen the editor.")
+            return registry
+
         def write(file):
-            file.write(json.dumps(metadata, indent=4, ensure_ascii=False).encode("utf-8"))
+            file.write(json.dumps(source | edits, indent=4, ensure_ascii=False).encode("utf-8"))
             file.flush()
             os.fsync(file.fileno())
 
-        self._write_output(name, item, check, output, write)
+        self._write_output(name, item, check_json, output, write)
         try:
             self.page.lister.update_file_entry(str(expected))
         except OSError:
             self.page.lister.reset()
             gr.Warning("The notes were saved, but the checkpoint list needs refreshing.")
+        return source
 
     def save_user_metadata(self, name, desc, notes, vae, sd_version, path, loaded_id):
         if not all(isinstance(value, str) for value in (name, desc, notes)) or sd_version not in ("Unknown", *presets.PresetArch.choices()):
@@ -280,20 +310,18 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             metadata = item.get("user_metadata")
             if metadata is not None and not isinstance(metadata, dict):
                 raise gr.Error("Invalid checkpoint metadata.")
-            form_id, source = item.get("_checkpoint_form", (loaded_id, metadata))
-            if form_id != loaded_id:
-                raise gr.Error("The checkpoint changed. Reopen the editor.")
-            updated = dict(source or {}, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
+            edits = dict(description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
 
             def check(destination, *, final=True):
                 return self._check_output(name, path, loaded_id, Path(filename).with_suffix(".json"), destination, final=final)
 
-            self.write_user_metadata(name, updated, filename=filename, item=item, check=check)
-            item.pop("_checkpoint_form", None)
-            if metadata is None or source is not metadata:
-                item["user_metadata"] = updated
+            source = self.write_user_metadata(name, edits, filename=filename, item=item, check=check)
+            if metadata == source:
+                metadata.update(edits)
             else:
-                metadata.update(updated)
+                item["user_metadata"] = source | edits
+            if "sd_version_str" not in source:
+                item.pop("sd_version_str", None)
 
     def save_preview(self, index, gallery, name, path, loaded_id):
         item, _, filename = self._target(name, path, loaded_id, preview=True)
@@ -311,7 +339,10 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
                 raise gr.Error("The preview folder changed. Reopen the editor.")
             return self._check_output(name, path, loaded_id, Path(preview), output, preview=True, final=final)
 
+        replaced = False
+
         def write_image(image, geninfo, destination):
+            nonlocal replaced
             if Path(destination) != output:
                 raise gr.Error("The checkpoint preview changed. Reopen the editor.")
 
@@ -319,8 +350,20 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
                 images.save_image_with_geninfo(image, geninfo, file, extension)
 
             self._write_output(name, item, check, output, write)
+            replaced = True
 
-        return super().save_preview(index, gallery, name, item=item, write_image=write_image)
+        try:
+            return super().save_preview(index, gallery, name, item=item, write_image=write_image)
+        except Exception:
+            if replaced:
+                self.page.lister.reset()
+                item["preview"] = None
+            raise
+        finally:
+            if replaced:
+                with sd_models._checkpoint_lock:
+                    item["_checkpoint_previews"] -= 1
+                    item["_checkpoint_edit"] = object()
 
     def setup_ui(self, gallery):
         super().setup_ui(gallery, extra_inputs=[self.edit_path, self.loaded_id], refresh_on_success_only=True)
@@ -344,15 +387,9 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         self._target(name, path, identity)
         if metadata_version(filename) != stamp:
             raise gr.Error("The checkpoint metadata changed. Reopen the editor.")
-        # Keep unedited fields from disk without publishing the form to the card before save.
-        stale = item.get("user_metadata") != user_metadata
         with _save_lock:
             if self.page.items.get(name) is not item or item.get("_checkpoint_edit") is not edit:
                 raise gr.Error("The checkpoint changed. Reopen the editor.")
-            if stale:
-                item["_checkpoint_form"] = identity, user_metadata
-            else:
-                item.pop("_checkpoint_form", None)
 
         return [
             *values[0:5],

@@ -736,7 +736,13 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         editor = load_checkpoint_editor(self.ui)(None, tab, page)
         editor.get_metadata_table = mock.Mock(return_value=[])
         editor.get_card_html = mock.Mock(return_value="")
-        editor.write_user_metadata = mock.Mock(side_effect=lambda _, data, **kw: sidecar.write_text(json.dumps(data), encoding="utf-8"))
+
+        def write(_, edits, **kwargs):
+            source = json.loads(sidecar.read_text(encoding="utf-8"))
+            sidecar.write_text(json.dumps(source | edits), encoding="utf-8")
+            return source
+
+        editor.write_user_metadata = mock.Mock(side_effect=write)
         editor.button_edit = mock.Mock()
         editor.button_save = mock.Mock()
         editor.create_default_buttons = mock.Mock()
@@ -1054,7 +1060,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
             {"vae_te": expected, "description": "edited", "notes": "notes", "sd_arch": "xl", "extra": "retained"},
         )
         editor.write_user_metadata.assert_called_once()
-        self.assertEqual(editor.write_user_metadata.call_args.args, ("model", metadata))
+        self.assertEqual(editor.write_user_metadata.call_args.args, ("model", {k: v for k, v in metadata.items() if k != "extra"}))
         before = metadata.copy()
         editor.write_user_metadata.side_effect = OSError("cannot write metadata")
         with self.assertRaises(OSError):
