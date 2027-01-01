@@ -18,6 +18,12 @@
 - **生成と仕上げを調整する**　本家 Forge Neo（`6d5aa3bc`）から、Anima の4チャンネル RGBA VAE による透過画像生成、JSON Builder から MOSS Image への転送、LoRA 強度のステップ別制御を取り込みました。SolAttn、DeGrid、Spectrum、対応モデル限定の SLG、X/Y/Z plot の追加軸、プリセットの表示・並べ替え（`--disable-preset`／`--sort-preset`）も使えます。[各機能の操作と対応条件](docs/upstream-sync.md)
 - **軽量化した MiniMax H3 動画と REST API を使う**　標準プロファイル（`hybrid_w4`）を7ファイル合計 **33.80 GB**（Hybrid W4A8 本体、Vision 対応 Qwen3-VL W4A8、Lite 入力 VAE＋Sol 出力 VAE、モード別8ステップ Turbo）へ刷新し、条件再利用キャッシュと無音書き出しに対応しました。AI や外部ツールから呼び出せる認証付きの [動画 REST API](extensions-builtin/minimax-h3-studio/README.md#動画rest-api)（`/sdapi/v1/h3-video/`）も利用できます。
 
+## neo ブランチでの改善
+
+- **画面表示と一覧の読み込み**　WebUIの初回表示とタブ切り替えの待ち時間を短縮しました。LoRAやTextual Inversionの一覧を読み込む際の重複処理も減らしました。
+- **プリセットとチェックポイント**　プリセットを続けて切り替えると、設定が別のプリセットに保存される問題を修正しました。チェックポイントのカードを1枚だけ更新しても、一覧の並び順は変わりません。
+- **Hires.fixとAPI**　Hires.fixで追加モジュールを切り替えると、切り替え後のテキストエンコーダーで生成条件を計算します。txt2img・img2imgのAPIで `"disable_extra_networks": true` を指定すると、直前の生成に使ったLoRAを引き継ぎません。
+
 ## セットアップ方法
 
 <a id="quick-start"></a>
@@ -34,7 +40,7 @@
 
 ### 1. リポジトリをクローンする
 
-`neo` のソースは **ZIPで約13 MiB、展開後は同梱ファイルを含めて約25 MiB** です。Gitの履歴、Python環境、生成モデルには別途空き容量が必要です。
+`neo` のソースは **ZIPで約13 MiB、展開後は同梱ファイルを含めて約27 MiB** です。Gitの履歴、Python環境、生成モデルには別途空き容量が必要です。
 
 次のコマンドで `neo` の最新コミットだけを取得します。その後は [git pull](#更新方法) で更新できます。既存の環境を更新しても、取得済みのGit履歴は残ります。
 

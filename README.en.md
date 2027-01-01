@@ -18,6 +18,12 @@ English · [日本語](README.md)
 - **Control generation and finishing.** Features from Forge Neo (`6d5aa3bc`) include transparent Anima output with a four-channel RGBA VAE, layout transfer from JSON Builder to MOSS Image, and step-wise LoRA strength. SolAttn, DeGrid, Spectrum, model-specific SLG, new X/Y/Z plot axes and the preset options `--disable-preset` and `--sort-preset` are also available. [Controls and supported configurations](docs/upstream-sync.md)
 - **Use the lighter MiniMax H3 video stack and REST API.** The default `hybrid_w4` profile totals **33.80 GB** across 7 files (Hybrid W4A8 transformer, Vision-capable Qwen3-VL W4A8 text encoder, Lite INT8 input VAE + Sol INT8 output VAE, and mode-specific 8-step Turbo LoRAs), with conditioning reuse and optional silent MP4 output. An authenticated [video REST API](extensions-builtin/minimax-h3-studio/README.md#動画rest-api) (`/sdapi/v1/h3-video/`) is also available for scripts and AI agents.
 
+## Improvements on the neo branch
+
+- **WebUI and model lists.** The WebUI opens faster and switches tabs more quickly. It also skips redundant work when loading LoRA and Textual Inversion lists.
+- **Presets and checkpoints.** Switching presets in quick succession could save settings to the wrong preset. This is now fixed. Refreshing a single checkpoint card keeps the list in its original order.
+- **Hires.fix and the API.** When you switch additional modules in Hires.fix, the high-resolution pass uses the newly selected text encoder to compute conditioning. In the txt2img and img2img APIs, setting `"disable_extra_networks": true` prevents LoRAs from the previous generation from carrying over.
+
 ## Setup
 
 ### Requirements
@@ -32,7 +38,7 @@ GPU memory and disk space for model downloads and conversion depend on the model
 
 ### 1. Clone the repository
 
-The `neo` source is **about 13 MiB as a ZIP and 25 MiB unpacked**, including bundled files. Allow extra disk space for Git history, the Python environment, and model weights.
+The `neo` source is **about 13 MiB as a ZIP and 27 MiB unpacked**, including bundled files. Allow extra disk space for Git history, the Python environment, and model weights.
 
 The command below fetches only the latest commit on `neo`. You can still update with `git pull`. Updating an existing clone preserves its downloaded Git history.
 
