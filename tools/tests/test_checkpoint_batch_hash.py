@@ -131,6 +131,28 @@ class BatchHashTests(unittest.TestCase):
                 self.assertEqual(self.action(1), "Checkpoint hashes: 1 succeeded, 0 skipped, 0 failed.")
                 self.assertEqual(info.sha256, hashlib.sha256(b"model 0").hexdigest())
 
+    def test_console_disconnect_does_not_skip_an_uncached_hash(self):
+        for failure in ("start", "digest"):
+            with self.subTest(failure=failure):
+                info, = self.models(1)
+                self.cache.clear()
+                output = self.shared.progress_print_out = Mock()
+
+                def write(value, failure=failure):
+                    if failure == "start" and value.startswith("Calculating"):
+                        raise BrokenPipeError()
+                    if failure == "digest" and len(value) == 64:
+                        raise ValueError("closed")
+
+                output.write.side_effect = write
+                with redirect_stdout(output), patch.object(
+                    self.hashes, "calculate_sha256_real", wraps=self.hashes.calculate_sha256_real
+                ) as calculate:
+                    self.assertEqual(self.action(1), "Checkpoint hashes: 1 succeeded, 0 skipped, 0 failed.")
+                calculate.assert_called_once()
+                self.assertEqual(info.sha256, hashlib.sha256(b"model 0").hexdigest())
+                self.errors.display.assert_not_called()
+
     def test_reader_connections_are_reused_and_closed_before_verification(self):
         infos = self.models(12)
         store = self.caches["hashes"] = MetadataCache(self.root)
