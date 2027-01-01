@@ -173,12 +173,18 @@ def parse_prompt(prompt):
     return prompt, res
 
 
-def parse_prompts(prompts):
+def parse_prompts(prompts, *, p=None, is_hr=False):
     res = []
     extra_data = None
+    add_default = None
+    if p is not None and (not p.disable_extra_networks or getattr(p, "_default_lora_rows", None)):
+        add_default = getattr(extra_network_registry.get("lora"), "add_default_lora", None)
 
-    for prompt in prompts:
+    for index, prompt in enumerate(prompts):
         updated_prompt, parsed_extra_data = parse_prompt(prompt)
+        # Store each row independently. Only the first row controls the batch.
+        if add_default is not None:
+            add_default(p, prompt, parsed_extra_data, index, is_hr)
 
         if extra_data is None:
             extra_data = parsed_extra_data

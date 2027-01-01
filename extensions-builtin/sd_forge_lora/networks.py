@@ -2,6 +2,7 @@ import functools
 import logging
 import os.path
 import re
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import network
@@ -117,7 +118,11 @@ def load_network(name: str, network_on_disk: network.NetworkOnDisk):
     return net
 
 
-def load_networks(names: list[str], te_multipliers: list[float] = None, unet_multipliers: list[float] = None):
+def load_networks(
+    names: list[str], te_multipliers: list[float] = None, unet_multipliers: list[float] = None,
+    *, on_restore: Callable[[Exception], None] | None = None,
+):
+    """Return skipped networks. After restoring weights, notify the caller and return None or re-raise by default."""
     failed_networks = {}
     current_sd = sd_models.model_data.get_sd_model()
     if current_sd is None:
@@ -213,7 +218,7 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
                 unchanged = file_version(filename) == version
             if not unchanged:
                 raise ValueError(f"読み込み中に LoRA が変更されました。再実行してください: {os.path.basename(filename)}")
-    except Exception:
+    except Exception as exc:
         current_sd.current_lora_hash = None
         # Conditioning uses active, while sampling restores the saved copy.
         # Never carry Hires-only LoRAs or patches from before a Refiner reset.
@@ -222,6 +227,9 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
             current_sd.forge_objects_after_applying_lora = original
         fallback = current_sd.forge_objects_after_applying_lora
         active.unet, active.clip = fallback.unet, fallback.clip
+        if on_restore is not None:
+            on_restore(exc)
+            return None
         raise
 
     active.unet, active.clip = applied.unet, applied.clip
