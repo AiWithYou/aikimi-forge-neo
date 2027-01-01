@@ -330,6 +330,8 @@ class UiSettings:
                 from concurrent.futures import Future
                 from contextlib import ExitStack
 
+                if max_thread is None:
+                    max_thread = 1
                 requests = sd_models.checkpoint_hash_requests()
                 futures = {info: Future() for info in requests}
                 pending = deque(futures.items())

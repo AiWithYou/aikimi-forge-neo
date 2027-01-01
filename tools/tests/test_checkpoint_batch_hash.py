@@ -79,7 +79,8 @@ class BatchHashTests(unittest.TestCase):
 
     def test_empty_action_reports_counts_in_settings(self):
         with patch.object(self.sd.cache, "cache") as cache:
-            self.assertEqual(self.action(1), "Checkpoint hashes: 0 succeeded, 0 skipped, 0 failed.")
+            for workers in (1, None):
+                self.assertEqual(self.action(workers), "Checkpoint hashes: 0 succeeded, 0 skipped, 0 failed.")
             cache.assert_not_called()
         self.assertEqual(self.outputs, [self.result])
 
@@ -104,12 +105,12 @@ class BatchHashTests(unittest.TestCase):
             return verify(info, *args)
 
         with patch.object(store, "_connect", connect), patch.object(self.sd.CheckpointInfo, "verified_hash", check):
-            for workers in (4, 1):
+            for workers in (4, 1, None):
                 with self.subTest(workers=workers):
                     opened.clear()
                     closed.clear()
                     self.assertEqual(self.action(workers), "Checkpoint hashes: 12 succeeded, 0 skipped, 0 failed.")
-                    self.assertLessEqual(len(opened), workers)
+                    self.assertLessEqual(len(opened), workers or 1)
                     self.assertGreater(len(opened), 0)
                     self.assertCountEqual(opened, closed)
                     self.assertEqual(list(self.sd.checkpoints_list.values()), infos)
