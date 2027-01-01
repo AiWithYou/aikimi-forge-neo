@@ -470,6 +470,7 @@ class StableDiffusionProcessing:
         ):
             init_latent_hash = hash_tensor(self.init_latent)
         prompt_guidance = getattr(required_prompts, "distilled_cfg_scale", None)
+        lora_hash = getattr(shared.sd_model, "current_lora_hash", "")
         return (
             tuple(required_prompts),
             steps,
@@ -480,7 +481,8 @@ class StableDiffusionProcessing:
             self.distilled_cfg_scale if prompt_guidance is None else prompt_guidance,
             getattr(self, "hr_distilled_cfg", None),
             (str(sd_models.model_data.forge_loading_parameters), getattr(sd_models.model_data, "forge_hash", "") or ""),
-            getattr(shared.sd_model, "current_lora_hash", None),
+            # Two failed activations can fall back to different weights.
+            object() if lora_hash is None else lora_hash,
             opts.CLIP_stop_at_last_layers,
             opts.sdxl_crop_left,
             opts.sdxl_crop_top,
@@ -1709,10 +1711,14 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         self.all_hr_negative_prompts = [shared.prompt_styles.apply_negative_styles_to_prompt(x, self.styles) for x in self.all_hr_negative_prompts]
 
     def calculate_hr_conds(self):
-        lora_hash = getattr(shared.sd_model, "current_lora_hash", None)
+        lora_hash = getattr(shared.sd_model, "current_lora_hash", "")
         if self.hr_c is not None:
             # Reapplying the Hires LoRAs can pick up a replacement or a previously skipped file.
-            if self.hr_conds_lora_hash == lora_hash or self.disable_extra_networks or shared.opts.hires_fix_use_firstpass_conds:
+            if (
+                (lora_hash is not None and self.hr_conds_lora_hash == lora_hash)
+                or self.disable_extra_networks
+                or shared.opts.hires_fix_use_firstpass_conds
+            ):
                 return
             self.hr_c = None
 
@@ -1748,7 +1754,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
             if shared.opts.hires_fix_use_firstpass_conds:
                 self.calculate_hr_conds()
             else:
-                first_hash = getattr(shared.sd_model, "current_lora_hash", None)
+                first_hash = getattr(shared.sd_model, "current_lora_hash", "")
                 with devices.autocast():
                     extra_networks.activate(self, self.hr_extra_network_data)
 
@@ -1761,7 +1767,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
                 if (
                     not self.disable_extra_networks
                     and self.firstpass_image is None
-                    and first_hash != getattr(shared.sd_model, "current_lora_hash", None)
+                    and (first_hash is None or first_hash != getattr(shared.sd_model, "current_lora_hash", ""))
                 ):
                     super().setup_conds()
 

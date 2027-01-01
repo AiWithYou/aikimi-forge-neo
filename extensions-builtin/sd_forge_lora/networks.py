@@ -186,19 +186,33 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
     if current_sd.current_lora_hash == compiled_lora_targets_hash:
         return failed_networks
 
-    # Invalidate before mutating models; publish the key only after success.
-    # A failed read/patch must be retried, even when reverting to the old choice.
+    # Stage the whole set before publishing. A failed load must be retried,
+    # even if the next request reverts to the last successful choice.
+    reset = current_sd.current_lora_hash == str([])
     current_sd.current_lora_hash = None
-    current_sd.forge_objects.unet = current_sd.forge_objects_original.unet
-    current_sd.forge_objects.clip = current_sd.forge_objects_original.clip
+    active = current_sd.forge_objects
+    original = current_sd.forge_objects_original
+    try:
+        applied = active.shallow_copy()
+        applied.unet, applied.clip = original.unet, original.clip
+        for filename, strength_model, strength_clip, online_mode in compiled_lora_targets:
+            lora_sd = load_lora_state_dict(filename)
+            if any(key.startswith("lora_unet__") for key in lora_sd):
+                lora_sd = state_dict_prefix_replace(lora_sd, {"lora_unet__": "lora_unet_"})
+            applied.unet, applied.clip = load_lora_for_models(applied.unet, applied.clip, lora_sd, strength_model, strength_clip, filename=filename, online_mode=online_mode)
+    except Exception:
+        # Conditioning uses active, while sampling restores the saved copy.
+        # Never carry Hires-only LoRAs or patches from before a Refiner reset.
+        if reset or getattr(current_sd, "_applied_lora_targets", None) != compiled_lora_targets:
+            current_sd._applied_lora_targets = None
+            current_sd.forge_objects_after_applying_lora = original
+        fallback = current_sd.forge_objects_after_applying_lora
+        active.unet, active.clip = fallback.unet, fallback.clip
+        raise
 
-    for filename, strength_model, strength_clip, online_mode in compiled_lora_targets:
-        lora_sd = load_lora_state_dict(filename)
-        if any(key.startswith("lora_unet__") for key in lora_sd):
-            lora_sd = state_dict_prefix_replace(lora_sd, {"lora_unet__": "lora_unet_"})
-        current_sd.forge_objects.unet, current_sd.forge_objects.clip = load_lora_for_models(current_sd.forge_objects.unet, current_sd.forge_objects.clip, lora_sd, strength_model, strength_clip, filename=filename, online_mode=online_mode)
-
-    current_sd.forge_objects_after_applying_lora = current_sd.forge_objects.shallow_copy()
+    active.unet, active.clip = applied.unet, applied.clip
+    current_sd.forge_objects_after_applying_lora = applied
+    current_sd._applied_lora_targets = compiled_lora_targets
     current_sd.current_lora_hash = compiled_lora_targets_hash
     return failed_networks
 

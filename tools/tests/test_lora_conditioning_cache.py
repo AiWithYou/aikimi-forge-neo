@@ -15,6 +15,7 @@ class LoraConditioningCacheTests(unittest.TestCase):
         self.opts = Mock(CLIP_stop_at_last_layers=1, hires_fix_use_firstpass_conds=False)
         self.model = SimpleNamespace(current_lora_hash="A1", extra_generation_params={}, set_clip_skip=Mock())
         self.versions = {"A": "A1", "B": "B1"}
+        self.networks = SimpleNamespace(activate=self.activate)
         self.encode = Mock(side_effect=lambda model, prompts, *_: (prompts[0], model.current_lora_hash))
         parser = load_definitions("modules/prompt_parser.py", {"SdConditioning"}, {})
         scope = load_definitions("modules/processing.py", {"StableDiffusionProcessing", "StableDiffusionProcessingTxt2Img"}, {
@@ -24,7 +25,7 @@ class LoraConditioningCacheTests(unittest.TestCase):
             "args": SimpleNamespace(dynamic_args=SimpleNamespace(last_extra_generation_params={})),
             "sd_samplers": SimpleNamespace(find_sampler_config=lambda _: None),
             "devices": SimpleNamespace(autocast=nullcontext),
-            "extra_networks": SimpleNamespace(activate=self.activate),
+            "extra_networks": self.networks,
             "prompt_parser": SimpleNamespace(
                 SdConditioning=parser["SdConditioning"], get_learned_conditioning=self.encode,
                 get_multicond_learned_conditioning=self.encode,
@@ -65,6 +66,26 @@ class LoraConditioningCacheTests(unittest.TestCase):
                 self.p.setup_conds()
                 self.assertEqual(self.p.get_conds(), (("base", restored), ("negative", restored)))
                 self.assertEqual(self.hires(), (("hires", restored), ("negative", restored)))
+
+    def test_failed_activations_can_have_different_fallbacks(self):
+        # A success between two failed loads can change the fallback weights.
+        self.encode.side_effect = lambda model, prompts, *_: (prompts[0], model.clip)
+        self.model.current_lora_hash, self.model.clip = None, "previous"
+        self.versions["A"] = None
+
+        def apply(p, data):
+            self.activate(p, data)
+            self.model.clip = self.model.current_lora_hash or "original"
+
+        self.networks.activate = apply
+        self.p.setup_conds()
+        self.assertEqual(self.p.get_conds(), (("base", "original"), ("negative", "original")))
+
+        self.p.hr_c = None
+        self.p.calculate_hr_conds()
+        self.model.clip = "replacement"
+        self.p.calculate_hr_conds()
+        self.assertEqual((self.p.hr_c, self.p.hr_uc), (("hires", "replacement"), ("negative", "replacement")))
 
     def test_hires_recovers_from_skipped_lora_during_precomputation(self):
         self.versions["B"] = "no LoRA"

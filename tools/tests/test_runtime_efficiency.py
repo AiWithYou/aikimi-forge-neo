@@ -157,6 +157,38 @@ class LoraTests(unittest.TestCase):
         self.load()
         self.assertEqual(self.reader.call_count, 3)
 
+    def test_failed_reactivation_keeps_only_matching_loras(self):
+        applied = object(), object()
+        original = self.model.forge_objects_original
+        self.patcher.side_effect = lambda *_a, **_kw: applied
+        for reset, strength, online in [(False, 1, False), (False, 0.5, False), (False, 1, True), (True, 1, False)]:
+            with self.subTest(reset=reset, strength=strength, online=online):
+                self.ns["dynamic_args"].online_lora = False
+                self.reader.side_effect = None
+                self.load()
+                self.path.write_bytes(self.path.read_bytes() + b"x")
+                if reset:
+                    self.model.current_lora_hash = str([])
+                self.ns["dynamic_args"].online_lora = online
+                self.reader.side_effect = OSError("read failure")
+                expected = (original.unet, original.clip) if reset or online or strength != 1 else applied
+                for _ in range(2):
+                    with self.assertRaisesRegex(OSError, "read failure"):
+                        self.load(strength)
+                    self.assertIsNone(self.model.current_lora_hash)
+                    for objects in (self.model.forge_objects, self.model.forge_objects_after_applying_lora):
+                        self.assertEqual((objects.unet, objects.clip), expected)
+
+    def test_partial_patch_does_not_survive_a_failed_set(self):
+        self.load()
+        self.patcher.side_effect = [(object(), object()), RuntimeError("patch failure")]
+        with self.assertRaisesRegex(RuntimeError, "patch failure"):
+            self.ns["load_networks"](["a", "a"])
+        original = self.model.forge_objects_original
+        for objects in (self.model.forge_objects, self.model.forge_objects_after_applying_lora):
+            self.assertEqual((objects.unet, objects.clip), (original.unet, original.clip))
+        self.assertIsNone(self.model.current_lora_hash)
+
     def test_replaced_file_reloads_without_strength_change(self):
         self.load()
         old = self.path.stat()
