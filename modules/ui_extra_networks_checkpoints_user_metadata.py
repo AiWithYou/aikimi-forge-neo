@@ -55,7 +55,7 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         self.select_vae = None
         self.sd_version = 'Unknown'
 
-    def _target(self, name, path, loaded_id=..., *, preview=False):
+    def _target(self, name, path, loaded_id=..., *, preview=False, check_folder=False):
         from modules.file_identity import cache_file_identity
 
         # The browser identifies the displayed row. Only the current registered item supplies paths.
@@ -70,6 +70,7 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
 
         # page.items collapses equal stems, including .ckpt and .safetensors sharing a sidecar.
         registered = None
+        ambiguous = "Multiple checkpoints share the same metadata and preview. Use separate names or folders."
         stem = os.path.normcase(name)
         stems = {stem}
         if preview and stem.endswith(".preview"):
@@ -80,10 +81,21 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
                 registered = other
             elif os.path.splitext(os.path.normcase(other))[0].rpartition(os.sep)[2] in stems:
                 if Path(other).parent.resolve() == model.parent.resolve():
-                    raise gr.Error("Multiple checkpoints share the same metadata and preview. Use separate names or folders.")
+                    raise gr.Error(ambiguous)
         if not registered:
             raise gr.Error(stale)
         try:
+            if check_folder:
+                # A sibling may have appeared since the last scan, even while preparing the write.
+                with os.scandir(model.parent) as entries:
+                    for entry in entries:
+                        other, ext = os.path.splitext(entry.name)
+                        if os.path.normcase(other) not in stems or ext.lower() not in (".ckpt", ".safetensors", ".gguf"):
+                            continue
+                        if entry.name.endswith((".vae.ckpt", ".vae.safetensors")) or os.path.normcase(entry.name) == os.path.normcase(model.name):
+                            continue
+                        if entry.is_file():
+                            raise gr.Error(ambiguous)
             stamp = cache_file_identity(filename, require_regular=True)
             if stamp[-1] is None:
                 raise gr.Error(stale)
@@ -98,11 +110,11 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             raise gr.Error(stale)
         return item, identity, registered
 
-    def _check_output(self, name, path, loaded_id, expected, destination, *, preview=False):
+    def _check_output(self, name, path, loaded_id, expected, destination, *, preview=False, final=True):
         if expected.is_symlink() or expected.resolve() != Path(destination):
             raise gr.Error("The checkpoint output path changed or is a symbolic link.")
         registry = sd_models.checkpoints_list
-        self._target(name, path, loaded_id, preview=preview)
+        self._target(name, path, loaded_id, preview=preview, check_folder=final)
         return registry
 
     def _replace(self, name, item, check, temporary, destination):
@@ -156,15 +168,15 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         model = Path(filename)
         output = model.parent.resolve() / model.with_suffix(extension).name
 
-        def check(destination):
+        def check(destination, *, final=True):
             if output != Path(destination) or not any(
                 ui_extra_networks.path_is_parent(directory, output) for directory in self.page.allowed_directories_for_previews()
             ):
                 raise gr.Error("The preview folder changed. Reopen the editor.")
-            return self._check_output(name, path, loaded_id, Path(preview), output, preview=True)
+            return self._check_output(name, path, loaded_id, Path(preview), output, preview=True, final=final)
 
         def write_image(image, geninfo, destination):
-            check(destination)
+            check(destination, final=False)
             with tempfile.TemporaryDirectory(dir=output.parent) as folder:
                 temporary = os.path.join(folder, "preview" + extension)
                 images.save_image_with_geninfo(image, geninfo, temporary)

@@ -152,6 +152,27 @@ class CheckpointEditorTests(unittest.TestCase):
         self.a.write_bytes(b"replacement")
         self.assert_blocked(form, self.a)
 
+    def test_unlisted_checkpoint_added_during_save_cannot_share_the_output(self):
+        form = self.open(self.a)
+        encode = self.images.save_image_with_geninfo
+        for ext in (".ckpt", ".gguf", ".CkPt"):
+            sibling = self.a.with_suffix(ext)
+
+            def write_image(*args, sibling=sibling):
+                encode(*args)
+                sibling.touch()
+
+            for event, change in (
+                (self.save, patch("modules.atomic_file.os.fsync", lambda _, file=sibling: file.touch())),
+                (self.preview, patch.object(self.images, "save_image_with_geninfo", write_image)),
+            ):
+                with self.subTest(ext=ext, action=event["fn"].__name__), change:
+                    with self.assertRaises(gr.Error):
+                        self.submit(event, form, self.a)
+                    sibling.unlink()
+                    self.assertEqual(self.files(), self.before)
+        self.page.lister.update_file_entry.assert_not_called()
+
     def test_a_rebuild_while_reading_cannot_return_a_mixed_form(self):
         original = self.item
         original["preview"] = "a.png"
