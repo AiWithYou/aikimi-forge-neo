@@ -4,17 +4,23 @@ import ast
 import hashlib
 import io
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+from modules.metadata_cache import MetadataCache
 from tools.tests.test_hash_preview_efficiency import load_module
 from tools.tests.test_runtime_efficiency import ROOT, load_definitions
+
+
+class MemoryCache(dict):
+    connection_scope = nullcontext
 
 
 class BatchHashTests(unittest.TestCase):
@@ -22,9 +28,10 @@ class BatchHashTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
-        self.cache = {}
+        self.cache = MemoryCache()
+        self.caches = {"hashes": self.cache}
         self.shared = SimpleNamespace(cmd_opts=SimpleNamespace(ckpt_dirs=[], no_hashing=False), progress_print_out=io.StringIO())
-        self.hashes = load_module("modules/hashes.py", self.shared, {"hashes": self.cache})
+        self.hashes = load_module("modules/hashes.py", self.shared, self.caches)
         self.enterContext(redirect_stdout(io.StringIO()))
         self.errors = Mock()
         sd = self.sd = ModuleType("sd_models")
@@ -45,8 +52,9 @@ class BatchHashTests(unittest.TestCase):
         click = next(n for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
                      and ast.unparse(n.value.func) == "calculate_all_checkpoint_hash.click")
         button, self.result = Mock(), object()
-        scope = dict(sd_models=sd, shared=self.shared, self=self, errors=self.errors, ThreadPoolExecutor=ThreadPoolExecutor,
-                     as_completed=as_completed, calculate_all_checkpoint_hash=button, calculate_all_checkpoint_hash_threads=1)
+        scope = dict(sd_models=sd, cache=sd.cache, shared=self.shared, self=self, errors=self.errors,
+                     ThreadPoolExecutor=ThreadPoolExecutor, as_completed=as_completed,
+                     calculate_all_checkpoint_hash=button, calculate_all_checkpoint_hash_threads=1)
         exec(compile(ast.Module(body=[fn, click], type_ignores=[]), str(source), "exec"), scope)  # noqa: S102
         self.action = button.click.call_args.kwargs["fn"]
         self.outputs = button.click.call_args.kwargs.get("outputs")
@@ -70,8 +78,83 @@ class BatchHashTests(unittest.TestCase):
         return entry
 
     def test_empty_action_reports_counts_in_settings(self):
-        self.assertEqual(self.action(1), "Checkpoint hashes: 0 succeeded, 0 skipped, 0 failed.")
+        with patch.object(self.sd.cache, "cache") as cache:
+            self.assertEqual(self.action(1), "Checkpoint hashes: 0 succeeded, 0 skipped, 0 failed.")
+            cache.assert_not_called()
         self.assertEqual(self.outputs, [self.result])
+
+    def test_reader_connections_are_reused_and_closed_before_verification(self):
+        infos = self.models(12)
+        store = self.caches["hashes"] = MetadataCache(self.root)
+        opened, closed = [], []
+        verify = self.sd.CheckpointInfo.verified_hash
+
+        class Connection(sqlite3.Connection):
+            def close(self):
+                super().close()
+                closed.append(self)
+
+        def connect():
+            connection = sqlite3.connect(store.filename, factory=Connection)
+            opened.append(connection)
+            return connection
+
+        def check(info, *args):
+            self.assertCountEqual(opened, closed)
+            return verify(info, *args)
+
+        with patch.object(store, "_connect", connect), patch.object(self.sd.CheckpointInfo, "verified_hash", check):
+            for workers in (4, 1):
+                with self.subTest(workers=workers):
+                    opened.clear()
+                    closed.clear()
+                    self.assertEqual(self.action(workers), "Checkpoint hashes: 12 succeeded, 0 skipped, 0 failed.")
+                    self.assertLessEqual(len(opened), workers)
+                    self.assertGreater(len(opened), 0)
+                    self.assertCountEqual(opened, closed)
+                    self.assertEqual(list(self.sd.checkpoints_list.values()), infos)
+
+    def test_slow_first_file_does_not_hold_up_other_files_or_progress(self):
+        first, *_ = self.models(5)
+        progress = threading.Event()
+        caller = threading.current_thread()
+        read = first.read_hash
+
+        def slow_read():
+            self.assertTrue(progress.wait(5))
+            return read()
+
+        def write(line):
+            self.assertIs(threading.current_thread(), caller)
+            if line.startswith("4 / 5 "):
+                progress.set()
+
+        self.shared.progress_print_out = SimpleNamespace(write=write)
+        with patch.object(first, "read_hash", slow_read):
+            self.assertEqual(self.action(2), "Checkpoint hashes: 5 succeeded, 0 skipped, 0 failed.")
+
+    def test_reader_scope_failure_is_propagated(self):
+        self.models(4)
+
+        @contextmanager
+        def broken_scope():
+            yield
+            raise RuntimeError("cannot close reader")
+
+        with (
+            patch.object(self.cache, "connection_scope", broken_scope),
+            self.assertRaisesRegex(RuntimeError, "cannot close reader"),
+        ):
+            self.action(2)
+
+    def test_failed_cache_initialization_only_fails_the_current_file(self):
+        first, second = self.models(2)
+        with patch.object(self.sd.cache, "cache", side_effect=[sqlite3.OperationalError("cannot open"), self.cache]):
+            self.assertEqual(self.action(1), "Checkpoint hashes: 1 succeeded, 0 skipped, 1 failed.")
+        self.assertIsNone(first.sha256)
+        self.assertIsNotNone(second.sha256)
+        self.assertEqual(self.shared.progress_print_out.getvalue().count(" / 2 "), 2)
+        self.errors.display.assert_called_once()
 
     def test_isolated_errors_and_disabled_hashing_leave_existing_values_alone(self):
         first, stale, missing, broken, bad = infos = self.models(5)
