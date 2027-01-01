@@ -1,5 +1,6 @@
 import inspect
 import re
+import weakref
 from collections import namedtuple
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
@@ -250,7 +251,101 @@ def _activate_refiner_extra_networks(p):
     extra_networks.activate(p, data)
 
 
-ORIGINAL_CHECKPOINT: str = None
+def _unload_refiner_unet(unet):
+    from backend.memory_management import current_loaded_models
+    from backend.patcher.unet import UnetPatcher
+
+    for i, loaded in enumerate(current_loaded_models):
+        patcher = loaded.model
+        if isinstance(patcher, UnetPatcher) and patcher.is_clone(unet):
+            current_loaded_models.pop(i).model_unload()
+            break
+
+
+def _read_refiner_weights(filename):
+    import huggingface_guess
+
+    from backend.loader import preprocess_state_dict
+    from backend.state_dict import convert_quantization, try_filter_state_dict
+    from backend.utils import load_torch_file
+
+    sd, metadata = load_torch_file(filename, return_metadata=True)
+    sd, _ = convert_quantization(sd, metadata)
+    sd = preprocess_state_dict(sd)
+    return try_filter_state_dict(sd, huggingface_guess.guess(sd).unet_key_prefix)
+
+
+def _copy_refiner_weights(unet, filename, sd):
+    from backend.state_dict import load_state_dict
+
+    load_state_dict(unet.model.diffusion_model, sd, ignore_start="llm")
+    if filename.lower().endswith(".gguf"):
+        from backend.memory_management import bake_gguf_model
+
+        unet.model.gguf_baked = False
+        unet.model = bake_gguf_model(unet.model)
+
+
+class _RefinerRestore:
+    """Keep no model alive while waiting for the fast Refiner's postprocess."""
+
+    def __init__(self, owner, cfg):
+        self.owner = weakref.ref(owner)
+        self.diffusion = weakref.ref(owner.forge_objects.unet.model.diffusion_model)
+        self.cfg = weakref.ref(cfg)
+        self.filename = owner.sd_checkpoint_info.filename
+        self.version = owner.loaded_checkpoint[1]
+
+    def is_current(self):
+        owner, diffusion = self.owner(), self.diffusion()
+        return (
+            owner is not None and owner is sd_models.model_data.sd_model
+            and diffusion is not None and diffusion is owner.forge_objects.unet.model.diffusion_model
+            and self.version == owner.loaded_checkpoint[1]
+        )
+
+    def can_restore(self):
+        from modules_forge.local_assets import file_version
+
+        if ORIGINAL_CHECKPOINT is not self or not self.is_current() or self.version[2] is None:
+            return False
+        try:
+            return file_version(self.filename) == self.version
+        except FileNotFoundError:
+            return False
+
+    def finish(self, restored=False):
+        global ORIGINAL_CHECKPOINT
+        if ORIGINAL_CHECKPOINT is not self:
+            return
+        ORIGINAL_CHECKPOINT = None
+        if restored:
+            return
+
+        # Only this engine may still contain the Refiner or a partial copy.
+        owner = self.owner()
+        if owner is not None and owner is sd_models.model_data.sd_model:
+            sd_models.model_data.forge_hash = ""
+        if (cfg := self.cfg()) is not None:
+            cfg._refiner_checkpoint_changed = True
+
+    def restore(self):
+        restored = False
+        try:
+            if not self.can_restore():
+                return
+            _unload_refiner_unet(self.owner().forge_objects.unet)
+            sd = _read_refiner_weights(self.filename)
+            if not self.can_restore():
+                return
+            main_entry.logger.info("Restoring state_dict...")
+            _copy_refiner_weights(self.owner().forge_objects.unet, self.filename, sd)
+            restored = self.can_restore()
+        finally:
+            self.finish(restored)
+
+
+ORIGINAL_CHECKPOINT: _RefinerRestore | None = None
 
 
 def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Tensor) -> bool:
@@ -286,71 +381,31 @@ def apply_refiner(cfg_denoiser: "CFGDenoiser", x: torch.Tensor, sigma: torch.Ten
     if opts.refiner_fast_sd:
         sd_model: "ForgeDiffusionEngine" = shared.sd_model
 
-        import huggingface_guess
-
-        from backend.loader import preprocess_state_dict
-        from backend.memory_management import LoadedModel, current_loaded_models
-        from backend.patcher.unet import UnetPatcher
-        from backend.state_dict import (
-            convert_quantization,
-            load_state_dict,
-            try_filter_state_dict,
-        )
-        from backend.utils import load_torch_file
-
         cfg_denoiser.p.extra_generation_params["Refiner"] = selection.verify_switch(refiner_checkpoint_info)
-        for i, loaded_models in enumerate(current_loaded_models):
-            if isinstance(loaded_models.model, UnetPatcher):
-                idx = i
-                break
-
-        mdl: LoadedModel = current_loaded_models.pop(idx)
-        mdl.model_unload()
-        del mdl
-
-        model = sd_model.forge_objects.unet.model.diffusion_model
-
+        _unload_refiner_unet(sd_model.forge_objects.unet)
+        pending = _RefinerRestore(sd_model, cfg_denoiser)
         selection.verify_file(refiner_checkpoint_info)
-        sd, metadata = load_torch_file(refiner_checkpoint_info.filename, return_metadata=True)
-        sd, metadata = convert_quantization(sd, metadata)
-        sd = preprocess_state_dict(sd)
-
-        guess = huggingface_guess.guess(sd)
-
-        sd = try_filter_state_dict(sd, guess.unet_key_prefix)
-
+        sd = _read_refiner_weights(refiner_checkpoint_info.filename)
         selection.verify_file(refiner_checkpoint_info)
+
+        if not pending.is_current():
+            raise ValueError("The model changed during the Refiner switch.")
         main_entry.logger.info("Reloading state_dict...")
+        ORIGINAL_CHECKPOINT = pending
         try:
-            ORIGINAL_CHECKPOINT = shared.sd_model.sd_checkpoint_info.filename
-            load_state_dict(model, sd, ignore_start="llm")
-
-            if refiner_checkpoint_info.filename.lower().endswith(".gguf"):
-
-                from backend.memory_management import bake_gguf_model
-
-                sd_model.forge_objects.unet.model.gguf_baked = False
-                sd_model.forge_objects.unet.model = bake_gguf_model(sd_model.forge_objects.unet.model)
+            _copy_refiner_weights(sd_model.forge_objects.unet, refiner_checkpoint_info.filename, sd)
+            del sd
             selection.verify_file(refiner_checkpoint_info)
-        except Exception:
-            # A failed in-place copy can leave a mix of both sets of weights.
-            sd_models.model_data.forge_hash = ""
-            ORIGINAL_CHECKPOINT = None
+
+            # Reparse LoRAs for the Refiner and again for the next base pass.
+            sd_model.current_lora_hash = str([])
+            if not cfg_denoiser.p.disable_extra_networks:
+                _activate_refiner_extra_networks(cfg_denoiser.p)
+            sampling_prepare(sd_model.forge_objects.unet, x=x)
+            sd_model.current_lora_hash = str([])
+        except BaseException:
+            pending.finish()
             raise
-
-        # 1. reset the current_lora_hash so networks.py load_networks() parse the LoRA again
-        sd_model.current_lora_hash = str([])
-
-        # 2. parse the LoRA to update ModelPatcher patches
-        if not cfg_denoiser.p.disable_extra_networks:
-            _activate_refiner_extra_networks(cfg_denoiser.p)
-
-        # 3. reload the LoRA
-        sampling_prepare(shared.sd_model.forge_objects.unet, x=x)
-
-        # 4. reset the current_lora_hash again for the non-refiner pass
-        sd_model.current_lora_hash = str([])
-
         return True
 
     sampling_cleanup(shared.sd_model.forge_objects.unet)

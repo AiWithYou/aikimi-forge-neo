@@ -3,11 +3,15 @@
 import ast
 import sys
 import unittest
+import weakref
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+from tools.tests.test_runtime_efficiency import load_definitions
+
 ROOT = Path(__file__).resolve().parents[2]
+FAST_REFINER = {"_RefinerRestore", "_unload_refiner_unet", "_read_refiner_weights", "_copy_refiner_weights"}
 
 
 def load_refiner_method(name, **namespace):
@@ -87,17 +91,26 @@ class RefinerRestoreTests(unittest.TestCase):
     def setUpClass(cls):
         cls.postprocess = staticmethod(load_refiner_method("postprocess"))
 
-    def run_restore(self, residents, *, checkpoint="original.safetensors"):
-        original = SimpleNamespace(ORIGINAL_CHECKPOINT=checkpoint)
-        model = object()
+    def run_restore(self, residents, *, checkpoint="original.safetensors", bake_error=None):
+        original = ModuleType("sd_samplers_common")
+        model = Mock()
         unet = SimpleNamespace(model=SimpleNamespace(diffusion_model=model, gguf_baked=True))
-        shared = SimpleNamespace(sd_model=SimpleNamespace(forge_objects=SimpleNamespace(unet=unet)))
+        version = (1, 2, 3, 4)
+        owner = Mock(forge_objects=SimpleNamespace(unet=unet), loaded_checkpoint=(None, version))
+        owner.sd_checkpoint_info.filename = checkpoint
+        self.data = SimpleNamespace(sd_model=owner, forge_hash="base")
+        self.cfg = Mock()
+        original.sd_models = SimpleNamespace(model_data=self.data)
+        original.main_entry = Mock()
+        original.weakref = weakref
+        load_definitions("modules/sd_samplers_common.py", FAST_REFINER, vars(original))
+        original.ORIGINAL_CHECKPOINT = original._RefinerRestore(owner, self.cfg) if checkpoint else None
         weights, metadata = {"weight": "original"}, {"format": "fixture"}
         restore = Mock()
         load = Mock(return_value=(weights, metadata))
-        bake = Mock(side_effect=lambda value: value)
+        bake = Mock(side_effect=bake_error or (lambda value: value))
         dependencies = {
-            "modules": SimpleNamespace(sd_samplers_common=original, shared=shared),
+            "modules": SimpleNamespace(sd_samplers_common=original),
             "huggingface_guess": SimpleNamespace(guess=lambda value: SimpleNamespace(unet_key_prefix="unet.")),
             "backend.loader": SimpleNamespace(preprocess_state_dict=lambda value: value),
             "backend.memory_management": SimpleNamespace(
@@ -110,8 +123,9 @@ class RefinerRestoreTests(unittest.TestCase):
                 try_filter_state_dict=lambda state, prefix: state,
             ),
             "backend.utils": SimpleNamespace(load_torch_file=load),
-            "modules_forge.main_entry": SimpleNamespace(logger=Mock()),
+            "modules_forge.local_assets": SimpleNamespace(file_version=lambda filename: version),
         }
+        self.original = original
         with patch.dict(sys.modules, dependencies):
             self.postprocess(SimpleNamespace())
         return original, model, weights, restore, load, bake
@@ -130,7 +144,7 @@ class RefinerRestoreTests(unittest.TestCase):
         restore.assert_called_once()
 
     def test_resident_unet_is_unloaded_before_restoration(self):
-        other = SimpleNamespace(model=object(), model_unload=Mock())
+        other = SimpleNamespace(model=FixtureUnet(False), model_unload=Mock())
         unet = SimpleNamespace(model=FixtureUnet(), model_unload=Mock())
         residents = [other, unet]
         original, _, _, restore, _, _ = self.run_restore(residents)
@@ -147,6 +161,13 @@ class RefinerRestoreTests(unittest.TestCase):
         self.assertFalse(bake.call_args.args[0].gguf_baked)
         self.assertIsNone(original.ORIGINAL_CHECKPOINT)
 
+    def test_failed_gguf_rebake_discards_restore_and_invalidates_sampler(self):
+        with self.assertRaisesRegex(RuntimeError, "rebake"):
+            self.run_restore([], checkpoint="original.gguf", bake_error=RuntimeError("rebake"))
+        self.assertEqual(self.data.forge_hash, "")
+        self.assertIs(self.cfg._refiner_checkpoint_changed, True)
+        self.assertIsNone(self.original.ORIGINAL_CHECKPOINT)
+
     def test_no_refiner_switch_does_not_load_weights(self):
         _, _, _, restore, load, _ = self.run_restore([], checkpoint=None)
         restore.assert_not_called()
@@ -154,7 +175,11 @@ class RefinerRestoreTests(unittest.TestCase):
 
 
 class FixtureUnet:
-    pass
+    def __init__(self, matches=True):
+        self.matches = matches
+
+    def is_clone(self, unet):
+        return self.matches
 
 
 if __name__ == "__main__":
