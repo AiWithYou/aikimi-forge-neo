@@ -557,7 +557,16 @@ class StableDiffusionProcessing:
         return self.c, self.uc
 
     def parse_extra_network_prompts(self):
-        self.prompts, self.extra_network_data = extra_networks.parse_prompts(self.prompts, p=self)
+        # Only our own unchanged output rows have lost their tags. A new input
+        # list is authoritative even when it contains the same plain text.
+        prompts = self.prompts
+        batch = (self.iteration, self.batch_size)
+        previous, last_batch, rows = getattr(self, "_parsed_prompt_rows", (None, None, ()))
+        if prompts is previous and batch == last_batch and len(prompts) == len(rows):
+            prompts = [source if text is clean else text for text, (clean, source) in zip(prompts, rows, strict=True)]
+
+        self.prompts, self.extra_network_data = extra_networks.parse_prompts(prompts, p=self)
+        self._parsed_prompt_rows = self.prompts, batch, tuple(zip(self.prompts, prompts, strict=True))
 
     def save_samples(self, *, is_video: bool = False) -> bool:
         """Returns whether generated images need to be written to disk"""
@@ -1782,8 +1791,9 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         res = super().parse_extra_network_prompts()
 
         if self.enable_hr:
-            self.hr_prompts = self.all_hr_prompts[self.iteration * self.batch_size : (self.iteration + 1) * self.batch_size]
-            self.hr_negative_prompts = self.all_hr_negative_prompts[self.iteration * self.batch_size : (self.iteration + 1) * self.batch_size]
+            batch = slice(self.iteration * self.batch_size, (self.iteration + 1) * self.batch_size)
+            self.hr_prompts = (self.all_hr_prompts or [])[batch]
+            self.hr_negative_prompts = (self.all_hr_negative_prompts or [])[batch]
 
             self.hr_prompts, self.hr_extra_network_data = extra_networks.parse_prompts(self.hr_prompts, p=self, is_hr=True)
 

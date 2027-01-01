@@ -42,17 +42,19 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
             prompt += f"<lora:{name}:{weight}>"
 
         index += p.iteration * p.batch_size
+        stored = getattr(p, "all_hr_prompts" if is_hr else "all_prompts", None)
+        if stored is not None and index < len(stored):
+            stored[index] = prompt
         if is_hr:
-            p.all_hr_prompts[index] = prompt
             return
 
-        p.all_prompts[index] = prompt
         if index == 0:
             p.main_prompt = prompt
-        if hasattr(p, "_all_prompts_c"):
+        raw = getattr(p, "_all_prompts_c", None)
+        if raw is not None and index < len(raw):
             from modules.processing_scripts.comments import update_prompt_with_comments
 
-            p._all_prompts_c[index] = update_prompt_with_comments(p._all_prompts_c[index], prompt)
+            raw[index] = update_prompt_with_comments(raw[index], prompt)
 
     def activate(self, p: "StableDiffusionProcessing", params_list: list["extra_networks.ExtraNetworkParams"]):
         names: list[str] = []

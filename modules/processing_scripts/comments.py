@@ -20,30 +20,37 @@ def strip_comments(text: str) -> str:
 
 
 def update_prompt_with_comments(raw: str, prompt: str) -> str:
-    """Keep appended tags active even when the final line ends in a comment."""
+    """Apply only the changed text, leaving surrounding comments in place."""
     without_blocks = _block_comment.sub("", raw)
     original = _line_comment.sub("", without_blocks)
+    if original == raw:
+        return prompt
     if prompt == original:
         return raw
 
-    end = len(raw)
-    if comment := _line_comment.search(without_blocks, without_blocks.rfind("\n") + 1):
-        # Map the start of the line comment back through removed block comments.
-        end = comment.start()
-        for block in _block_comment.finditer(raw):
-            if block.start() > end:
-                break
-            end += len(block[0])
-
+    # Find the edit in the active prompt, excluding the unchanged prefix and suffix.
+    start = end = len(original)
     if prompt.startswith(original):
-        return raw[:end] + prompt[len(original):] + raw[end:]
+        replacement = prompt[start:]
+    else:
+        start = len(commonprefix((original, prompt)))
+        suffix = len(commonprefix((original[start:][::-1], prompt[start:][::-1])))
+        end -= suffix
+        replacement = prompt[start:len(prompt) - suffix]
 
-    # A batch script can replace trailing tags or entire lines. Keep the raw
-    # prefix only if the resulting prompt still parses as the new text.
-    prefix = len(commonprefix((original, prompt)))
-    start = end - (len(original) - prefix)
-    updated = raw[:start] + prompt[prefix:] + raw[end:]
-    return updated if strip_comments(updated) == prompt else prompt + raw[end:]
+    # Map back through the two comment removals in reverse order.
+    for pattern, text in ((_line_comment, without_blocks), (_block_comment, raw)):
+        for match in pattern.finditer(text):
+            if match.start() >= end:
+                break
+            if match.start() <= start:
+                start += len(match[0])
+            end += len(match[0])
+
+    # Replacing even a space between two blocks can put the first block inside the edit.
+    blocks = "".join(_block_comment.findall(raw, start, end))
+    updated = raw[:start] + replacement + blocks + raw[end:]
+    return updated if strip_comments(updated) == prompt else prompt
 
 
 class ScriptComments(scripts.Script):

@@ -132,6 +132,66 @@ class DefaultLoraTests(unittest.TestCase):
         self.parse(p, prompts=["cat"])
         self.assertEqual(self.comments.strip_comments(p._all_prompts_c[0]), "cat<lora:A:1.0>")
 
+    def test_tag_replacement_keeps_trailing_block_and_line_comments(self):
+        for suffix in ("/*keep*/", "/*first*//*second*/ # note", "/* // */ /* # */ // note", "/*1*/ /*2*/", "/*1*/\n// note"):
+            with self.subTest(suffix=suffix):
+                p = self.processing(prompt="cat/*before*/<lora:A:0>" + suffix)
+                p.setup_prompts()
+                self.comments.ScriptComments().process(p)
+                changed = p.all_prompts[0].replace("<lora:A:0>", "<lora:B:0.5><lora:A:0.6>")
+                self.parse(p, prompts=[changed])
+                raw = p._all_prompts_c[0]
+                self.assertEqual(raw, "cat/*before*/<lora:B:0.5><lora:A:0.6>" + suffix)
+                self.assertEqual(self.comments.strip_comments(raw), p.main_prompt)
+                self.assertEqual(extra_networks.parse_prompt(self.comments.strip_comments(raw))[1], p.extra_network_data)
+
+    def test_replacing_whitespace_between_blocks_preserves_both_comments_and_tag_order(self):
+        p = self.processing(prompt="cat<lora:A:0>/*one*/ /*two*/")
+        p.setup_prompts()
+        self.comments.ScriptComments().process(p)
+        self.parse(p, prompts=["cat<lora:B:0.5>"])
+        self.assertEqual(p._all_prompts_c, ["cat<lora:B:0.5><lora:A:1.0>/*one*//*two*/"])
+        self.assertEqual(self.comments.strip_comments(p._all_prompts_c[0]), p.main_prompt)
+
+    def test_direct_parsing_without_initialized_or_full_storage(self):
+        for stored in (None, [], ["cat"]):
+            with self.subTest(stored=stored):
+                p = self.scope["StableDiffusionProcessing"](batch_size=2)
+                p.all_prompts = None if stored is None else stored.copy()
+                p._all_prompts_c = []
+                p.prompts = ["cat<lora:A:0>", "dog"]
+                p.parse_extra_network_prompts()
+                self.assertEqual(p.prompts, ["cat", "dog"])
+                self.assertEqual(p.extra_network_data["lora"][0].items, ["A", "0"])
+                self.assertEqual(p.all_prompts, ["cat<lora:A:0>"] if stored else stored)
+                self.assertEqual(p._all_prompts_c, [])
+                _, data = extra_networks.parse_prompts(["hi"], p=p, is_hr=True)
+                self.assertEqual(data["lora"][0].items, ["A", "1.0"])
+
+        p = self.processing(enable_hr=True)
+        p.prompts = ["cat"]
+        p.parse_extra_network_prompts()
+        self.assertEqual(p.extra_network_data["lora"][0].items, ["A", "1.0"])
+        self.assertEqual(p.hr_prompts, [])
+
+    def test_only_reparsing_the_same_batch_output_retains_explicit_zero(self):
+        p = self.processing(prompt=["cat<lora:A:0>", "dog<lora:B:0.5>", "cat", "dog"], batch_size=2, n_iter=2)
+        p.setup_prompts()
+        self.parse(p)
+        p.parse_extra_network_prompts()
+        self.assertEqual(p.extra_network_data["lora"][0].items, ["A", "0"])
+        self.assertEqual(p.all_prompts[:2], ["cat<lora:A:0>", "dog<lora:B:0.5><lora:A:1.0>"])
+        p.prompts[1] = "fox"
+        p.parse_extra_network_prompts()
+        self.assertEqual(p.all_prompts[:2], ["cat<lora:A:0>", "fox<lora:A:1.0>"])
+        p.iteration = 1
+        p.parse_extra_network_prompts()
+        self.assertEqual(p.all_prompts[2:], ["cat<lora:A:1.0>", "fox<lora:A:1.0>"])
+        self.parse(p)
+        self.parse(p, prompts=["cat", "fox"])
+        self.assertEqual(p.extra_network_data["lora"][0].items, ["A", "1.0"])
+        self.assertEqual(p.all_prompts[0], "cat<lora:A:1.0>")
+
     def test_empty_activation_and_refiner_changes_do_not_reintroduce_default(self):
         load_definitions("modules/sd_samplers_common.py", {
             "_parse_replacements", "apply_lora_for_refiner", "_activate_refiner_extra_networks",
