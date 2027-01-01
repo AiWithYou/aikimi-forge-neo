@@ -1404,6 +1404,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
     cached_hr_c = [None, None, None]
 
     hr_checkpoint_info: dict = field(default=None, init=False)
+    hr_loading_modules: list[str] | None = field(default=None, init=False)
     hr_upscale_to_x: int = field(default=0, init=False)
     hr_upscale_to_y: int = field(default=0, init=False)
     truncate_x: int = field(default=0, init=False)
@@ -1571,10 +1572,9 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
 
         selection = self.hr_selection
         target = selection.current() if selection is not None else None
-        modules = self.hr_loading_modules
         switch = target is not None and (self.firstpass_image is not None or not selection.is_loaded(self.sd_model))
-        if switch or (modules is not None and modules != shared.opts.forge_additional_modules):
-            loaded, _ = sd_models.forge_model_reload(selection=selection, additional_modules=modules)
+        if switch or self._hr_modules_changed():
+            loaded, _ = sd_models.forge_model_reload(selection=selection, additional_modules=self.hr_loading_modules)
             if selection is not None:
                 self.hr_checkpoint_info = loaded.sd_checkpoint_info
                 self.extra_generation_params["Hires checkpoint"] = self.hr_checkpoint_info.infotext_title()
@@ -1691,12 +1691,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         # GC now before running the next img2img to prevent running out of memory
         devices.torch_gc()
 
-        if not self.disable_extra_networks:
-            with devices.autocast():
-                extra_networks.activate(self, self.hr_extra_network_data)
-
-        with devices.autocast():
-            self.calculate_hr_conds()
+        self._prepare_hr_pass_conds()
 
         if self.scripts is not None:
             self.scripts.before_hr(self)
@@ -1756,7 +1751,30 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         self.all_hr_prompts = [shared.prompt_styles.apply_styles_to_prompt(x, self.styles) for x in self.all_hr_prompts]
         self.all_hr_negative_prompts = [shared.prompt_styles.apply_negative_styles_to_prompt(x, self.styles) for x in self.all_hr_negative_prompts]
 
-    def calculate_hr_conds(self):
+    def _hr_modules_changed(self) -> bool:
+        return self.hr_loading_modules is not None and self.hr_loading_modules != shared.opts.forge_additional_modules
+
+    def _prepare_hr_pass_conds(self):
+        deferred = self.hr_checkpoint_info is None and self._hr_modules_changed()
+        use_firstpass = deferred and shared.opts.hires_fix_use_firstpass_conds
+        networks = self.extra_network_data if use_firstpass else self.hr_extra_network_data
+
+        if not self.disable_extra_networks:
+            with devices.autocast():
+                extra_networks.activate(self, networks)
+
+        with devices.autocast():
+            self.calculate_hr_conds(networks)
+
+        if deferred:
+            # process_images_inner already copied the first model's conditioning metadata.
+            self.extra_generation_params.update(self.sd_model.extra_generation_params)
+
+        if use_firstpass and not self.disable_extra_networks:
+            with devices.autocast():
+                extra_networks.activate(self, self.hr_extra_network_data)
+
+    def calculate_hr_conds(self, extra_network_data=None):
         lora_hash = getattr(shared.sd_model, "current_lora_hash", "")
         if self.hr_c is not None:
             # Reapplying the Hires LoRAs can pick up a replacement or a previously skipped file.
@@ -1775,13 +1793,16 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         steps = self.hr_second_pass_steps or self.steps
         total_steps = sampler_config.total_steps(steps) if sampler_config else steps
 
+        if extra_network_data is None:
+            extra_network_data = self.hr_extra_network_data
+
         if self.hr_cfg == 1:
             self.hr_uc = None
             logger.info("Negative Prompts are Ignored when CFG = 1.0")
         else:
-            self.hr_uc = self.get_conds_with_caching(prompt_parser.get_learned_conditioning, hr_negative_prompts, self.firstpass_steps, [self.cached_hr_uc, self.cached_uc], self.hr_extra_network_data, total_steps)
+            self.hr_uc = self.get_conds_with_caching(prompt_parser.get_learned_conditioning, hr_negative_prompts, self.firstpass_steps, [self.cached_hr_uc, self.cached_uc], extra_network_data, total_steps)
 
-        self.hr_c = self.get_conds_with_caching(prompt_parser.get_multicond_learned_conditioning, hr_prompts, self.firstpass_steps, [self.cached_hr_c, self.cached_c], self.hr_extra_network_data, total_steps)
+        self.hr_c = self.get_conds_with_caching(prompt_parser.get_multicond_learned_conditioning, hr_prompts, self.firstpass_steps, [self.cached_hr_c, self.cached_c], extra_network_data, total_steps)
         self.hr_conds_lora_hash = lora_hash
 
     def setup_conds(self):
@@ -1796,9 +1817,9 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         self.hr_uc = None
         self.hr_c = None
 
-        if self.enable_hr and self.hr_checkpoint_info is None:
+        if self.enable_hr and self.hr_checkpoint_info is None and not self._hr_modules_changed():
             if shared.opts.hires_fix_use_firstpass_conds:
-                self.calculate_hr_conds()
+                self.calculate_hr_conds(self.extra_network_data)
             else:
                 first_hash = getattr(shared.sd_model, "current_lora_hash", "")
                 with devices.autocast():
