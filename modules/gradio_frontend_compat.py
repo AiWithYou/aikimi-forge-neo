@@ -191,9 +191,32 @@ _CHANGED_COMPONENT_STATE_SYNC = (
     b"o={...t.shared_props},a={...t.props};"
 )
 
+# Svelte must see the original reads when tracking dependencies, running
+# teardowns (which can see old values), or reading another batch's snapshot.
+_SVELTE_TRACKING = b"function Rn(){return w!==null&&!W}"
+_SVELTE_RUNTIME = (
+    "index-CTFdGFMX.js",
+    "0d0d3c39149d2f9f7eea05fbea3050b81d041f4c3872402a1365c8815579ff18",
+    ((_SVELTE_TRACKING, _SVELTE_TRACKING + b"export function forgeNeedsDfs(){return Rn()||ze||D!==null}"),),
+)
+
+# A cached older runtime has no guard. In that case always use Gradio's DFS.
+# Keep the first proxy in DFS order. Visibility can replace children while
+# assigning the same root, and rerender replaces children without a root write.
+_APPTREE_RUNTIME_IMPORT = b'import{aa as R,Z as U,$ as W,G as u}from"./index-CTFdGFMX.js";'
+_INDEXED_APPTREE_ROOT = (
+    b"set root(s){this.#nodes=null,W(this.#a,s,!0)}"
+    b"#nodes;#find(s){const root=this.root;"
+    b"if(forgeRuntime.forgeNeedsDfs?.()!==false)return _(root,s);"
+    b"if(s!==s)return null;"
+    b"if(!this.#nodes){const nodes=new Map;"
+    b"function visit(node){const {id,children}=node;if(!nodes.has(id))nodes.set(id,node);"
+    b"if(children)for(const child of children)visit(child)}"
+    b"visit(root);this.#nodes=nodes}return this.#nodes.get(s)??null}"
+)
 _ORIGINAL_APPTREE_VISIBILITY_SYNC = b"async update_state(s,i,e=!0){const r=_(this.root,s);let n=!1;"
 _REACTIVE_APPTREE_VISIBILITY_SYNC = (
-    b"async update_state(s,i,e=!0){const r=_(this.root,s);"
+    b"async update_state(s,i,e=!0){const r=this.#find(s);"
     b'r&&"visible"in i&&(r.original_visibility=i.visible,i.visible===!1&&this.#n.delete(s));let n=!1;'
 )
 
@@ -300,11 +323,11 @@ def _replace_exact(source: bytes, old: bytes, new: bytes, description: str) -> b
     return source.replace(old, new, 1)
 
 
-def _build_module_input_asset(
+def _build_edited_asset(
     filename: str, digest: str, edits: tuple[tuple[bytes, bytes], ...]
 ) -> PatchedFrontendAsset:
     if gradio.__version__ != SUPPORTED_VERSION:
-        raise GradioFrontendCompatibilityError("Unsupported Gradio version for the module input compatibility patch.")
+        raise GradioFrontendCompatibilityError(f"Unsupported Gradio version for the {filename} compatibility patch.")
     path = Path(gradio.__file__).resolve().parent / "templates/frontend/assets" / filename
     content = path.read_bytes()
     if _sha256(content) != digest:
@@ -397,12 +420,14 @@ def install_gradio_tabs_compatibility_route(
 
     asset = asset or build_patched_tabs_asset()
     _validate_patched_asset(asset)
+    runtime = _build_edited_asset(*_SVELTE_RUNTIME)
     _install_asset_route(app, build_patched_apptree_asset(), APPTREE_ROUTE_NAME)
+    _install_asset_route(app, runtime, "aikimi_gradio_svelte_compat")
     return _install_asset_route(app, asset, PATCH_ROUTE_NAME)
 
 
 def build_patched_apptree_asset() -> PatchedFrontendAsset:
-    """Keep backend visibility and pending updates synchronized during lazy mounting."""
+    """Reuse state lookups and synchronize visibility and pending updates during lazy mounting."""
     if gradio.__version__ != SUPPORTED_VERSION:
         raise GradioFrontendCompatibilityError("Unsupported Gradio version for the app tree compatibility patch.")
     path = Path(gradio.__file__).resolve().parent / "templates/frontend/assets" / APPTREE_ASSET_NAME
@@ -413,6 +438,14 @@ def build_patched_apptree_asset() -> PatchedFrontendAsset:
         source, _ORIGINAL_APPTREE_VISIBILITY_SYNC, _REACTIVE_APPTREE_VISIBILITY_SYNC, "visibility sync"
     )
     for old, new, description in (
+        (
+            _APPTREE_RUNTIME_IMPORT,
+            _APPTREE_RUNTIME_IMPORT + b'import*as forgeRuntime from"./index-CTFdGFMX.js";',
+            "Svelte runtime import",
+        ),
+        (b"set root(s){W(this.#a,s,!0)}", _INDEXED_APPTREE_ROOT, "root setter"),
+        (b"o.children=n.children}", b"o.children=n.children,this.#nodes=null}", "rerender"),
+        (b"const i=this.#h.get(s),e=_(this.root,s);", b"const i=this.#h.get(s),e=this.#find(s);", "state lookup"),
         (_ORIGINAL_APPTREE_PENDING_REPLAY, _COALESCED_APPTREE_PENDING_REPLAY, "pending replay"),
         (_ORIGINAL_APPTREE_REGISTERED_UPDATE, _COALESCED_APPTREE_REGISTERED_UPDATE, "registered update"),
         (_ORIGINAL_APPTREE_CHILD_UPDATE, _COALESCED_APPTREE_CHILD_UPDATE, "child update"),
@@ -497,7 +530,7 @@ def create_gradio_compatibility_app(
     _install_asset_route(prepared_app, build_patched_dataframe_asset(), DATAFRAME_ROUTE_NAME)
     _install_asset_route(prepared_app, build_patched_component_state_asset(), COMPONENT_STATE_ROUTE_NAME)
     for name, filename, digest, edits in _MODULE_INPUT_ASSETS:
-        asset_patch = _build_module_input_asset(filename, digest, edits)
+        asset_patch = _build_edited_asset(filename, digest, edits)
         _install_asset_route(prepared_app, asset_patch, f"aikimi_gradio_{name}_compat")
     install_gradio_tabs_compatibility_route(prepared_app, asset)
     return prepared_app
