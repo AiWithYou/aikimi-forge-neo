@@ -12,11 +12,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from modules.metadata_cache import MetadataCache
 from tools.tests.test_hash_preview_efficiency import load_module
 from tools.tests.test_runtime_efficiency import ROOT, load_definitions
+
+FINISHED = "Finish calculating hash for all checkpoints\n"
 
 
 class MemoryCache(dict):
@@ -52,8 +54,9 @@ class BatchHashTests(unittest.TestCase):
         click = next(n for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
                      and ast.unparse(n.value.func) == "calculate_all_checkpoint_hash.click")
         button, self.result = Mock(), object()
+        self.clock = SimpleNamespace(monotonic=lambda: 0.0)
         scope = dict(sd_models=sd, cache=sd.cache, shared=self.shared, self=self, errors=self.errors,
-                     ThreadPoolExecutor=ThreadPoolExecutor, as_completed=as_completed,
+                     ThreadPoolExecutor=ThreadPoolExecutor, as_completed=as_completed, time=self.clock,
                      calculate_all_checkpoint_hash=button, calculate_all_checkpoint_hash_threads=1)
         exec(compile(ast.Module(body=[fn, click], type_ignores=[]), str(source), "exec"), scope)  # noqa: S102
         self.action = button.click.call_args.kwargs["fn"]
@@ -83,6 +86,72 @@ class BatchHashTests(unittest.TestCase):
                 self.assertEqual(self.action(workers), "Checkpoint hashes: 0 succeeded, 0 skipped, 0 failed.")
             cache.assert_not_called()
         self.assertEqual(self.outputs, [self.result])
+        self.assertEqual(self.shared.progress_print_out.getvalue(), FINISHED * 2)
+
+    def test_single_file_flushes_each_line_once_and_keeps_hash_output(self):
+        info, = self.models(1)
+        output = self.shared.progress_print_out = Mock()
+        with redirect_stdout(io.StringIO()) as console:
+            self.assertEqual(self.action(None), "Checkpoint hashes: 1 succeeded, 0 skipped, 0 failed.")
+        self.assertEqual(output.mock_calls, [call.write("1 / 1 \n"), call.flush(), call.write(FINISHED), call.flush()])
+        self.assertEqual(console.getvalue(), f"Calculating sha256 for {info.filename}: {info.sha256}\n")
+
+    def test_fast_batch_only_reports_first_and_last_file(self):
+        digest = "a" * 64
+
+        class CacheHit:
+            def read_hash(self):
+                return digest, None
+
+        self.sd.checkpoint_hash_requests = lambda: {CacheHit(): (1, digest) for _ in range(10_000)}
+        self.sd.apply_checkpoint_hashes = len
+        self.assertEqual(self.action(4), "Checkpoint hashes: 10000 succeeded, 0 skipped, 0 failed.")
+        self.assertEqual(self.shared.progress_print_out.getvalue(), "1 / 10000 \n10000 / 10000 \n" + FINISHED)
+
+    def test_slow_flush_does_not_make_all_completed_files_print(self):
+        self.models(4)
+        output = self.shared.progress_print_out = Mock()
+        now = 0.0
+        self.clock.monotonic = lambda: now
+
+        def slow_flush():
+            nonlocal now
+            now += 1.02
+
+        output.flush.side_effect = slow_flush
+        self.assertEqual(self.action(2), "Checkpoint hashes: 4 succeeded, 0 skipped, 0 failed.")
+        self.assertEqual(output.write.call_args_list, [call("1 / 4 \n"), call("4 / 4 \n"), call(FINISHED)])
+
+    def test_broken_progress_output_does_not_prevent_publication(self):
+        for method, error in (("write", ValueError("closed")), ("flush", BrokenPipeError())):
+            with self.subTest(method=method):
+                info, = self.models(1)
+                self.shared.progress_print_out = Mock()
+                getattr(self.shared.progress_print_out, method).side_effect = error
+                self.assertEqual(self.action(1), "Checkpoint hashes: 1 succeeded, 0 skipped, 0 failed.")
+                self.assertEqual(info.sha256, hashlib.sha256(b"model 0").hexdigest())
+
+    def test_console_disconnect_does_not_skip_an_uncached_hash(self):
+        for failure in ("start", "digest"):
+            with self.subTest(failure=failure):
+                info, = self.models(1)
+                self.cache.clear()
+                output = self.shared.progress_print_out = Mock()
+
+                def write(value, failure=failure):
+                    if failure == "start" and value.startswith("Calculating"):
+                        raise BrokenPipeError()
+                    if failure == "digest" and len(value) == 64:
+                        raise ValueError("closed")
+
+                output.write.side_effect = write
+                with redirect_stdout(output), patch.object(
+                    self.hashes, "calculate_sha256_real", wraps=self.hashes.calculate_sha256_real
+                ) as calculate:
+                    self.assertEqual(self.action(1), "Checkpoint hashes: 1 succeeded, 0 skipped, 0 failed.")
+                calculate.assert_called_once()
+                self.assertEqual(info.sha256, hashlib.sha256(b"model 0").hexdigest())
+                self.errors.display.assert_not_called()
 
     def test_reader_connections_are_reused_and_closed_before_verification(self):
         infos = self.models(12)
@@ -117,6 +186,9 @@ class BatchHashTests(unittest.TestCase):
 
     def test_slow_first_file_does_not_hold_up_other_files_or_progress(self):
         first, *_ = self.models(5)
+        # Poll between completions and restart the interval after emitting each line.
+        self.clock.monotonic = iter([10.0, 11.0, 11.0, 11.999, 12.0, 12.0, 12.1]).__next__
+        lines = []
         progress = threading.Event()
         caller = threading.current_thread()
         read = first.read_hash
@@ -127,12 +199,14 @@ class BatchHashTests(unittest.TestCase):
 
         def write(line):
             self.assertIs(threading.current_thread(), caller)
+            lines.append(line)
             if line.startswith("4 / 5 "):
                 progress.set()
 
         self.shared.progress_print_out = SimpleNamespace(write=write)
         with patch.object(first, "read_hash", slow_read):
             self.assertEqual(self.action(2), "Checkpoint hashes: 5 succeeded, 0 skipped, 0 failed.")
+        self.assertEqual(lines, ["1 / 5 \n", "2 / 5 \n", "4 / 5 \n", "5 / 5 \n", FINISHED])
 
     def test_reader_scope_failure_is_propagated(self):
         self.models(4)
@@ -171,7 +245,7 @@ class BatchHashTests(unittest.TestCase):
         self.assertEqual([i._hash_applied for i in infos], [1, 1, 0, 0, 0])
         self.assertEqual([i.sha256 for i in infos], ["a" * 64, "b" * 64, None, None, None])
         self.assertEqual(self.errors.display.call_count, 2)
-        self.assertEqual(self.shared.progress_print_out.getvalue().count(" / 5 "), 5)
+        self.assertEqual(self.shared.progress_print_out.getvalue(), "1 / 5 \n5 / 5 \n" + FINISHED)
         self.shared.cmd_opts.no_hashing = False
         Path(missing.filename).unlink()
         self.assertEqual(self.action(2), "Checkpoint hashes: 2 succeeded, 0 skipped, 3 failed.")

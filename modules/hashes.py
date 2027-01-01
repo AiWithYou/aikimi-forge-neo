@@ -1,7 +1,7 @@
 import hashlib
 import os.path
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import modules.cache
 from modules import shared
@@ -116,7 +116,8 @@ def _sha256(filename, title, use_addnet_hash, prefetched_entry=..., *, with_full
 
 def _sha256_locked(filename, title, use_addnet_hash, *, with_full=False):
     file_identity = _hash_file_identity(filename)
-    print(f"Calculating sha256 for {filename}: ", end="", flush=True)  # noqa: T201 - console progress
+    with suppress(OSError, ValueError):
+        print(f"Calculating sha256 for {filename}: ", end="", flush=True)  # noqa: T201 - console progress
     if use_addnet_hash:
         with open(filename, "rb") as file:
             if with_full:
@@ -133,7 +134,8 @@ def _sha256_locked(filename, title, use_addnet_hash, *, with_full=False):
     reliable_stamp = file_identity[-1] is not None and after[-1] is not None
     if after[:6] != file_identity[:6] or (reliable_stamp and after[-1] != file_identity[-1]):
         raise RuntimeError(f"File changed while calculating sha256: {filename}")
-    print(sha256_value)  # noqa: T201 - finish the progress line
+    with suppress(OSError, ValueError):
+        print(sha256_value)  # noqa: T201 - finish the progress line
 
     if reliable_stamp:
         cache("hashes-addnet" if use_addnet_hash else "hashes")[title] = {
