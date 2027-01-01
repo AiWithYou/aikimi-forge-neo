@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -314,6 +315,58 @@ class CheckpointEditorTests(unittest.TestCase):
                     self.submit(event, form, self.a)
                 self.assertEqual(self.files(), self.before)
                 self.page.lister.update_file_entry.assert_not_called()
+
+    def test_supplied_json_guard_always_decides_whether_to_replace(self):
+        class RefuseSave:
+            def __bool__(self):
+                return False
+
+            def __call__(self, temporary, target):
+                raise gr.Error("Model changed")
+
+        with self.assertRaises(gr.Error):
+            self.editor.write_user_metadata("same", {"notes": "stale"}, filename=str(self.a), replace=RefuseSave())
+        self.assertEqual(self.files(), self.before)
+        self.page.lister.update_file_entry.assert_not_called()
+
+    def test_replacement_while_waiting_for_publication_invalidates_the_form(self):
+        lock = self.models._checkpoint_lock
+        waiting = threading.Event()
+
+        class ObservedLock:
+            def acquire(self, blocking=True):
+                if lock.acquire(blocking=False):
+                    return True
+                waiting.set()
+                return blocking and lock.acquire(timeout=5)
+
+            def __enter__(self):
+                if not self.acquire():
+                    raise TimeoutError
+
+            def __exit__(self, *args):
+                lock.release()
+
+            release = lock.release
+
+        self.models._checkpoint_lock = ObservedLock()
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            for event in (self.save, self.preview):
+                with self.subTest(action=event["fn"].__name__):
+                    self.a.write_bytes(b"AAAA")
+                    stamp = self.a.stat()
+                    form = self.open(self.a)
+                    waiting.clear()
+                    with lock:
+                        result = worker.submit(self.submit, event, form, self.a)
+                        self.assertTrue(waiting.wait(5))
+                        self.a.write_bytes(b"BBBB")
+                        os.utime(self.a, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    with self.assertRaises(gr.Error):
+                        result.result(timeout=5)
+                    self.assertEqual(self.files(), self.before)
+                    self.page.lister.update_file_entry.assert_not_called()
+                    self.assertFalse(lock.locked())
 
     def test_image_failure_cannot_truncate_the_previous_preview(self):
         def interrupted(_image, _info, filename, *args, **kwargs):

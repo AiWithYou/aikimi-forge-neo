@@ -104,12 +104,25 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         self._target(name, path, loaded_id, preview=preview)
         return registry
 
-    def _replace(self, name, item, registry, temporary, destination):
-        # File inspection and encoding run outside the checkpoint publication lock.
-        with sd_models._checkpoint_lock:
-            if registry is not sd_models.checkpoints_list or self.page.items.get(name) is not item:
+    def _replace(self, name, item, check, temporary, destination):
+        lock = sd_models._checkpoint_lock
+        filename, preview = item.get("filename"), item.get("local_preview")
+        registry = check(destination)
+        if not lock.acquire(blocking=False):
+            # Don't trust file checks made before waiting. Retry once, outside the lock.
+            with lock:
+                pass
+            if check(destination) is not registry or not lock.acquire(blocking=False):
+                raise gr.Error("The checkpoint list is changing. Reopen the editor.")
+        try:
+            if (
+                registry is not sd_models.checkpoints_list or self.page.items.get(name) is not item
+                or item.get("filename") != filename or item.get("local_preview") != preview
+            ):
                 raise gr.Error("The checkpoint list changed. Reopen the editor.")
             os.replace(temporary, destination)
+        finally:
+            lock.release()
 
     def save_user_metadata(self, name, desc, notes, vae, sd_version, path, loaded_id):
         if not all(isinstance(value, str) for value in (name, desc, notes)) or sd_version not in ("Unknown", *presets.PresetArch.choices()):
@@ -121,9 +134,11 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             raise gr.Error("Invalid checkpoint metadata.")
         updated = dict(metadata or {}, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
 
+        def check(destination):
+            return self._check_output(name, path, loaded_id, Path(filename).with_suffix(".json"), destination)
+
         def replace(temporary, destination):
-            registry = self._check_output(name, path, loaded_id, Path(filename).with_suffix(".json"), destination)
-            self._replace(name, item, registry, temporary, destination)
+            self._replace(name, item, check, temporary, destination)
 
         self.write_user_metadata(name, updated, filename=filename, replace=replace)
         if metadata is None:
@@ -152,8 +167,7 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             with tempfile.TemporaryDirectory(dir=output.parent) as folder:
                 temporary = os.path.join(folder, "preview" + extension)
                 images.save_image_with_geninfo(image, geninfo, temporary)
-                registry = check(destination)
-                self._replace(name, item, registry, temporary, output)
+                self._replace(name, item, check, temporary, output)
 
         return super().save_preview(index, gallery, name, item=item, write_image=write_image)
 

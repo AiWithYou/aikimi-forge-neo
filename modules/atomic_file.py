@@ -24,6 +24,7 @@ def atomic_write_text(
     Resolve symlinks to preserve the behavior of open(filename, "w"). Unique
     sibling temporary files prevent simultaneous saves from mixing their bytes.
     Existing permissions are retained; new files use tempfile's private defaults.
+    A custom replacement must either commit the file or raise.
     """
     payload = text.encode("utf-8")
     with _write_lock:
@@ -44,7 +45,10 @@ def atomic_write_text(
                 os.fsync(file.fileno())
             if mode is not None:
                 os.chmod(temporary, mode)
-            (replace or os.replace)(temporary, target)
+            if replace is not None:
+                replace(temporary, target)
+                return
+            os.replace(temporary, target)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
