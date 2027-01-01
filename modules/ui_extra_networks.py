@@ -213,6 +213,14 @@ def get_single_card(page: str = "", tabname: str = "", name: str = ""):
 
     page = next(iter([x for x in extra_pages if x.name == page]), None)
 
+    if refresh := getattr(page, "_refresh_checkpoint_card", None):
+        try:
+            card = refresh(tabname, name)
+            return JSONResponse({"html": card} if card else {})
+        except Exception as e:
+            errors.display(e, "refreshing checkpoint card")
+            return JSONResponse({})
+
     try:
         item = page.create_item(name, enable_filter=False)
         page.items[name] = item
@@ -264,7 +272,9 @@ class ExtraNetworksPage:
     def read_user_metadata(self, item, use_cache=True):
         filename = item.get("filename", None)
         metadata = extra_networks.get_user_metadata(filename, lister=self.lister if use_cache else None)
+        self._apply_user_metadata(item, metadata)
 
+    def _apply_user_metadata(self, item, metadata):
         desc = metadata.get("description", None)
         if desc is not None:
             item["description"] = desc

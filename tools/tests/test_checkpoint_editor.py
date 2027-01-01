@@ -25,11 +25,13 @@ class CheckpointEditorTests(unittest.TestCase):
         for model in (self.b, self.a):
             model.parent.mkdir()
             self.register(model)
-            model.with_suffix(".json").write_text('{"notes":"original"}', encoding="utf-8")
+            metadata = {"description": model.parent.name, "extra": 1, "notes": "original"}
+            model.with_suffix(".json").write_text(json.dumps(metadata), encoding="utf-8")
             Image.new("RGB", (2, 2), "blue").save(model.with_suffix(".png"))
         self.page = SimpleNamespace(
             name="checkpoints", extra_networks_tabname="checkpoints", lister=Mock(),
             allowed_directories_for_previews=lambda: [str(self.root)], find_preview=lambda _: None,
+            find_description=lambda _: "text",
         )
         self.show(self.a)
         self.before = self.files()
@@ -112,6 +114,108 @@ class CheckpointEditorTests(unittest.TestCase):
         e.button_replace_preview.click.return_value.success.assert_called_once()
         e.button_replace_preview.click.return_value.then.assert_not_called()
         self.assert_blocked({**other, e.loaded_id: ""}, self.b)
+
+    def test_open_reads_the_current_json_once_after_a_stale_list_is_published(self):
+        e = self.editor
+        sidecar = self.a.with_suffix(".json")
+        latest = {"description": "new", "notes": "saved", "sd_arch": "xl", "extra": 2}
+        sidecar.write_text(json.dumps(latest), encoding="utf-8")
+        self.show(self.a)
+        with patch("json.load", wraps=json.load) as read:
+            form = self.open(self.a)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual((form[e.edit_description], form[e.edit_notes], form[e.sd_version]), ("new", "saved", "xl"))
+        self.submit(self.save, form, self.a)
+        self.submit(self.preview, form, self.a)
+        self.assertEqual(json.loads(sidecar.read_text(encoding="utf-8"))["extra"], 2)
+
+    def test_open_rejects_a_metadata_change_during_form_assembly(self):
+        sidecar = self.a.with_suffix(".json")
+        with patch.object(self.editor, "get_card_html", side_effect=lambda *a, **kw: sidecar.write_text("{}", encoding="utf-8")):
+            with self.assertRaises(gr.Error):
+                self.open(self.a)
+
+    def test_open_rechecks_metadata_after_waiting_for_save(self):
+        sidecar = self.a.with_suffix(".json")
+        busy = MagicMock()
+        busy.__enter__.side_effect = lambda: sidecar.write_text('{"description":"latest","tags":["keep"]}', encoding="utf-8")
+        with patch.dict(self.editor._target.__globals__, _save_lock=busy), self.assertRaises(gr.Error):
+            self.open(self.a)
+        self.submit(self.save, self.open(self.a), self.a)
+        saved = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual((saved["description"], saved["tags"], saved["notes"]), ("latest", ["keep"], "edited"))
+
+    def test_save_merges_only_editable_fields_after_an_older_list_replaces_the_row(self):
+        sidecar = self.a.with_suffix(".json")
+        sidecar.write_text('{"extra":2,"tags":["keep"]}', encoding="utf-8")
+        form = self.open(self.a)
+        self.show(self.a)
+        self.item["user_metadata"]["sd_version_str"] = self.item["sd_version_str"] = "removed"
+        with (
+            patch("json.load", wraps=json.load) as read,
+            patch.object(self.editor, "_target", wraps=self.editor._target) as target,
+            patch("os.scandir", wraps=os.scandir) as scan,
+        ):
+            self.submit(self.save, form, self.a)
+        saved = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(saved, {"extra": 2, "tags": ["keep"], "description": "", "notes": "edited", "vae_te": [], "sd_arch": "xl"})
+        self.assertEqual(self.item["user_metadata"], saved)
+        self.assertNotIn("sd_version_str", self.item)
+        self.assertEqual((read.call_count, target.call_count, scan.call_count), (1, 3, 1))
+
+    def test_save_does_not_overwrite_json_changed_during_flush(self):
+        form = self.open(self.a)
+        sidecar = self.a.with_suffix(".json")
+        for before, after in ((None, b"{}"), (b"{}", None), (b'{"n":1}', b'{"n":2}')):
+            sidecar.unlink(missing_ok=True)
+            if before is not None:
+                sidecar.write_bytes(before)
+
+            def change(_, after=after):
+                if after is None:
+                    sidecar.unlink()
+                else:
+                    stamp = sidecar.stat() if sidecar.exists() else None
+                    sidecar.write_bytes(after)
+                    if stamp:
+                        os.utime(sidecar, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+            with self.subTest(after=after), patch("os.fsync", change), self.assertRaises(gr.Error):
+                self.submit(self.save, form, self.a)
+            self.assertEqual(sidecar.read_bytes() if sidecar.exists() else None, after)
+            self.assertFalse(list(self.a.parent.glob(".aikimi-*")))
+        self.page.lister.update_file_entry.assert_not_called()
+
+    def test_overlapping_previews_invalidate_old_reads_until_the_last_cache_update(self):
+        form = self.open(self.a)
+        counts = []
+
+        def update(path):
+            counts.append(self.item.get("_checkpoint_previews", 0))
+            if len(counts) == 1:
+                self.submit(self.preview, form, self.a)
+                self.submit(self.save, form, self.a)
+                counts.append(self.item.get("_checkpoint_previews", 0))
+                raise OSError("cache unavailable")
+
+        self.page.lister.update_file_entry.side_effect = update
+        with self.assertRaises(OSError):
+            self.submit(self.preview, form, self.a)
+        self.assertEqual(counts, [1, 2, 1, 1])
+        self.assertFalse(self.item.get("_checkpoint_previews"))
+        self.page.lister.reset.assert_called_once()
+
+    def test_open_does_not_reuse_a_removed_or_unreadable_json(self):
+        sidecar = self.a.with_suffix(".json")
+        self.item["description"] = "removed"
+        self.item["user_metadata"]["notes"] = "removed"
+        sidecar.unlink()
+        form = self.open(self.a)
+        self.assertEqual((form[self.editor.edit_description], form[self.editor.edit_notes]), ("text", ""))
+        for invalid in ("{", "[]"):
+            sidecar.write_text(invalid, encoding="utf-8")
+            with self.subTest(invalid=invalid), self.assertRaises(gr.Error):
+                self.open(self.a)
 
     def test_reordered_registration_and_other_tab_rebuild_require_the_displayed_file(self):
         form = self.open(self.a)
@@ -602,7 +706,9 @@ class CheckpointEditorTests(unittest.TestCase):
             wait = patch.dict(locks, _save_lock=lock) if wait_for_save else patch.object(self.models, "_checkpoint_lock", lock)
             with self.subTest(ext=ext, wait_for_save=wait_for_save), wait:
                 self.submit(event, form, self.a)
-                lock.__enter__.assert_called_once()
+                self.assertEqual(lock.acquire.call_count, 2)
+                # One wait, plus a short registry lock when the preview cache update finishes.
+                self.assertEqual(lock.__enter__.call_count, 2 if event is self.preview and not wait_for_save else 1)
                 self.assertEqual(self.a.with_suffix(ext).read_bytes(), expected[0])
                 self.assertFalse(list(self.a.parent.glob(".aikimi-*")))
 

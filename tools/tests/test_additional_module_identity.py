@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib.util
+import json
 import os
 import sys
 import unittest
@@ -719,19 +720,29 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertFalse(self.opts.save_calls)
 
     def build_editor(self, metadata=None, tab="txt2img"):
-        model = self.root / "model.safetensors"
+        model = self.root / tab / "model.safetensors"
+        model.parent.mkdir(exist_ok=True)
         if not model.exists():
             model.touch()
-        self.ui.sd_models.checkpoints_list = {"model": SimpleNamespace(filename=str(model))}
+        self.ui.sd_models.checkpoints_list[tab] = SimpleNamespace(filename=str(model))
+        sidecar = model.with_suffix(".json")
+        metadata = metadata if metadata is not None else {"description": "old"}
+        sidecar.write_text(json.dumps(metadata), encoding="utf-8")
         page = SimpleNamespace(
             name="checkpoints",
             extra_networks_tabname="checkpoints",
-            items={"model": {"filename": str(model), "user_metadata": metadata if metadata is not None else {"description": "old"}}},
+            items={"model": {"filename": str(model), "user_metadata": metadata}},
         )
         editor = load_checkpoint_editor(self.ui)(None, tab, page)
         editor.get_metadata_table = mock.Mock(return_value=[])
         editor.get_card_html = mock.Mock(return_value="")
-        editor.write_user_metadata = mock.Mock()
+
+        def write(_, edits, **kwargs):
+            source = json.loads(sidecar.read_text(encoding="utf-8"))
+            sidecar.write_text(json.dumps(source | edits), encoding="utf-8")
+            return source
+
+        editor.write_user_metadata = mock.Mock(side_effect=write)
         editor.button_edit = mock.Mock()
         editor.button_save = mock.Mock()
         editor.create_default_buttons = mock.Mock()
@@ -1049,7 +1060,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
             {"vae_te": expected, "description": "edited", "notes": "notes", "sd_arch": "xl", "extra": "retained"},
         )
         editor.write_user_metadata.assert_called_once()
-        self.assertEqual(editor.write_user_metadata.call_args.args, ("model", metadata))
+        self.assertEqual(editor.write_user_metadata.call_args.args, ("model", {k: v for k, v in metadata.items() if k != "extra"}))
         before = metadata.copy()
         editor.write_user_metadata.side_effect = OSError("cannot write metadata")
         with self.assertRaises(OSError):

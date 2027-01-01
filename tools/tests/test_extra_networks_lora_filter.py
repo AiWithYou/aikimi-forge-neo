@@ -7,7 +7,10 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import unittest
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,7 +84,7 @@ class ExtraNetworksPageTests(unittest.TestCase):
         )
         extra_networks = load_definitions(ROOT / "modules/extra_networks.py", {"get_user_metadata"}, os=os, json=json)
         self.module = load_extra_networks(
-            [], shared=shared, util=util, extra_networks=extra_networks, allowed_preview_extensions=lambda: ("png",)
+            [], shared=shared, util=util, urllib=urllib, extra_networks=extra_networks, allowed_preview_extensions=lambda: ("png",), errors=Mock()
         )
         self.page = self.module.ExtraNetworksPage("LoRA")
         self.page.allowed_directories_for_previews = lambda: [str(self.root)]
@@ -111,10 +114,16 @@ class ExtraNetworksPageTests(unittest.TestCase):
                 shorthash=short,
                 metadata={},
             )
+        metadata = load_definitions(
+            ROOT / "modules/ui_extra_networks_checkpoints_user_metadata.py",
+            {"metadata_version", "read_checkpoint_metadata"},
+            os=os, json=json, gr=SimpleNamespace(Error=ValueError), _save_lock=threading.RLock(),
+        )
         module = load_definitions(
             ROOT / "modules/ui_extra_networks_checkpoints.py",
             {"ExtraNetworksPageCheckpoints"},
-            sd_models=SimpleNamespace(model_path=str(self.root)),
+            checkpoint_metadata=metadata,
+            sd_models=SimpleNamespace(model_path=str(self.root), _checkpoint_lock=threading.Lock()),
             ui_extra_networks=self.module,
             shared=self.module.shared,
             os=os,
@@ -293,6 +302,167 @@ class ExtraNetworksPageTests(unittest.TestCase):
         self.assertEqual(page.items[target.stem]["filename"], str(target))
         self.assertIn(html.escape(self.module.quote_js(str(target))), json.loads(response.body)["html"])
 
+    def test_single_card_keeps_the_displayed_namesake_and_sort_order_with_one_json_read(self):
+        first, second = (self.root / folder / "same.ckpt" for folder in ("a", "b"))
+        page = self.checkpoint_page(first, second)
+        self.sd_models.checkpoint_aliases["same"] = None
+        page.create_html("txt2img")
+        second.with_suffix(".json").write_text('{"description":"new"}', encoding="utf-8")
+        with patch("json.load", wraps=json.load) as read, patch.object(page, "list_items") as scan:
+            response = self.module.get_single_card(page.name, "img2img", "same")
+        scan.assert_not_called()
+        self.assertEqual(read.call_count, 1)
+        card = json.loads(response.body)["html"]
+        self.assertIn('data-sort-default="1"', card)
+        self.assertIn('<span class="description">new</span>', card)
+        self.assertEqual(page.items["same"]["filename"], str(second))
+
+    def test_failed_single_card_does_not_replace_the_listed_item(self):
+        model = self.root / "sample.ckpt"
+        page = self.checkpoint_page(model)
+        page.create_html("txt2img")
+        listed = page.items[model.stem]
+        for failure in (None, OSError("unavailable"), dict(listed, filename="another.ckpt")):
+            page.items[model.stem] = listed
+            with self.subTest(failure=failure), patch.object(page, "create_item", Mock(side_effect=[failure])):
+                response = self.module.get_single_card(page.name, "txt2img", model.stem)
+                self.assertIs(page.items[model.stem], listed)
+                self.assertFalse(json.loads(response.body).get("html"))
+        model.with_suffix(".json").write_text("{", encoding="utf-8")
+        response = self.module.get_single_card(page.name, "txt2img", model.stem)
+        self.assertFalse(json.loads(response.body).get("html"))
+        self.assertIs(page.items[model.stem], listed)
+
+    def test_single_card_does_not_publish_after_a_change_during_rendering(self):
+        model = self.root / "sample.ckpt"
+        page = self.checkpoint_page(model)
+        sidecar = model.with_suffix(".json")
+        original = self.sd_models.checkpoint_aliases[str(model)]
+
+        def rewrite():
+            stamp = model.stat()
+            model.write_bytes(b"BBBB")
+            os.utime(model, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+        for change in (
+            lambda: sidecar.write_text('{"notes":"saved"}', encoding="utf-8"),
+            lambda: page.items[model.stem].update(_checkpoint_edit=object()),
+            lambda: setattr(page, "items", page.items.copy()),
+            self.publish_checkpoints,
+            rewrite,
+            model.unlink,
+        ):
+            self.publish_checkpoints(original)
+            model.write_bytes(b"AAAA")
+            sidecar.write_text('{"notes":"old"}', encoding="utf-8")
+            page.create_html("txt2img")
+            listed = page.items[model.stem]
+
+            def update(*args, change=change, **kwargs):
+                change()
+                return "stale"
+
+            with self.subTest(change=change), patch.object(page, "create_item_html", side_effect=update) as render:
+                response = self.module.get_single_card(page.name, "txt2img", model.stem)
+                render.assert_called_once()
+                self.assertIs(page.items[model.stem], listed)
+                self.assertFalse(json.loads(response.body).get("html"))
+
+    def test_single_card_reloads_metadata_after_an_extension_returns_a_cached_card(self):
+        model = self.root / "sample.ckpt"
+        page = self.checkpoint_page(model)
+        sidecar = model.with_suffix(".json")
+        sidecar.write_text('{"description":"old","vae":"old.vae","sd_version_str":"old"}', encoding="utf-8")
+        page.create_html("txt2img")
+        cached = page.items[model.stem]
+
+        def extension(*args, **kwargs):
+            sidecar.write_text('{"description":"latest"}', encoding="utf-8")
+            return cached
+
+        with patch.object(page, "create_item", extension):
+            response = self.module.get_single_card(page.name, "txt2img", model.stem)
+        self.assertIn('<span class="description">latest</span>', json.loads(response.body)["html"])
+        self.assertNotIn("vae", page.items[model.stem])
+        self.assertNotIn("sd_version_str", page.items[model.stem])
+        self.assertEqual(cached["description"], "old")
+        sidecar.unlink()
+        with patch.object(page, "create_item", return_value=cached):
+            response = self.module.get_single_card(page.name, "txt2img", model.stem)
+        self.assertNotIn('<span class="description">old</span>', json.loads(response.body)["html"])
+
+    def test_single_card_rechecks_files_after_waiting_for_either_publication_lock(self):
+        model = self.root / "sample.ckpt"
+        page = self.checkpoint_page(model)
+        metadata = page._refresh_checkpoint_card.__globals__["checkpoint_metadata"]
+        sidecar = model.with_suffix(".json")
+        for owner, key in ((metadata, "_save_lock"), (self.sd_models, "_checkpoint_lock")):
+            sidecar.write_text('{"description":"old"}', encoding="utf-8")
+            page.create_html("txt2img")
+            row = page.items[model.stem]
+            busy = MagicMock()
+            busy.acquire.side_effect = [False, True]
+
+            def rewrite():
+                stamp = sidecar.stat()
+                sidecar.write_text('{"description":"new"}', encoding="utf-8")
+                os.utime(sidecar, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+            def render(*args, busy=busy, **kwargs):
+                busy.__enter__.side_effect = rewrite
+                return "old"
+
+            with self.subTest(key=key), patch.object(owner, key, busy), patch.object(page, "create_item_html", render):
+                response = self.module.get_single_card(page.name, "txt2img", model.stem)
+                self.assertFalse(json.loads(response.body).get("html"))
+                self.assertIs(page.items[model.stem], row)
+            self.assertIn("new", self.module.get_single_card(page.name, "txt2img", model.stem).body.decode())
+
+    def test_discarded_single_card_cannot_hide_a_new_preview_in_the_directory_cache(self):
+        model = self.root / "sample.ckpt"
+        preview = model.with_suffix(".png")
+        page = self.checkpoint_page(model)
+        page.create_html("txt2img")
+        page.lister.reset()
+        directory = self.module.util.MassFileListerCachedDir
+        scan = directory.__init__
+
+        def save_after_scan(cache, path):
+            scan(cache, path)
+            if not preview.exists():
+                preview.touch()
+                page.items[model.stem]["_checkpoint_edit"] = object()
+                page.lister.update_file_entry(str(preview))
+                page.find_preview(str(model.with_suffix("")))
+
+        with patch.object(directory, "__init__", save_after_scan):
+            stale = self.module.get_single_card(page.name, "txt2img", model.stem)
+        self.assertFalse(json.loads(stale.body).get("html"))
+        fresh = self.module.get_single_card(page.name, "img2img", model.stem)
+        self.assertIn("sample.png", json.loads(fresh.body)["html"])
+
+    def test_later_single_card_can_publish_even_if_the_older_render_finishes_first(self):
+        model = self.root / "sample.ckpt"
+        page = self.checkpoint_page(model)
+        page.create_html("txt2img")
+        first_ready, second_ready = threading.Event(), threading.Event()
+
+        def render(tab, *args, **kwargs):
+            if tab == "txt2img":
+                first_ready.set()
+                self.assertTrue(second_ready.wait(10))
+            else:
+                second_ready.set()
+                first.result(10)
+            return tab
+
+        with patch.object(page, "create_item_html", render), ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(self.module.get_single_card, page.name, "txt2img", model.stem)
+            self.assertTrue(first_ready.wait(10))
+            second = self.module.get_single_card(page.name, "img2img", model.stem)
+            self.assertFalse(json.loads(first.result(10).body).get("html"))
+            self.assertEqual(json.loads(second.body), {"html": "img2img"})
+
     def test_single_checkpoint_card_refreshes_modules_and_description_using_lookup_name(self):
         model = self.root / "sample.safetensors"
         page = self.checkpoint_page(model)
@@ -301,11 +471,9 @@ class ExtraNetworksPageTests(unittest.TestCase):
         sidecar.write_text('{"vae_te": ["old.vae"], "description": "old"}', encoding="utf-8")
         page.create_html("txt2img")
         sidecar.write_text('{"vae_te": ["new.vae"], "description": "new"}', encoding="utf-8")
-        extra = self.module.extra_networks
-        with patch.object(extra, "get_user_metadata", wraps=extra.get_user_metadata) as read:
+        with patch("json.load", wraps=json.load) as read:
             response = self.module.get_single_card(page.name, "txt2img", name)
-        for request in read.call_args_list:
-            self.assertIsNone(request.kwargs.get("lister"))
+        read.assert_called_once()
         card = json.loads(response.body)["html"]
         path_arg = self.module.quote_js(str(model))
         self.assertIn(html.escape(f'return selectCheckpoint({path_arg}, ["new.vae"])'), card)
@@ -313,7 +481,8 @@ class ExtraNetworksPageTests(unittest.TestCase):
 
         # The uncached re-read must also update a previously created item.
         sidecar.write_text('{"vae_te": [], "description": "cleared"}', encoding="utf-8")
-        item = page.items[name]
+        self.assertEqual(list(page.items), [model.stem])
+        item = page.items[model.stem]
         page.read_user_metadata(item, use_cache=False)
         self.assertEqual(item["onclick"], html.escape(f"return selectCheckpoint({path_arg}, null)"))
         self.assertEqual(item["description"], "cleared")
