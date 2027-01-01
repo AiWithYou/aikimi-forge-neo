@@ -893,7 +893,8 @@ def manage_model_and_prompt_cache(p: StableDiffusionProcessing):
 
     try:
         # An API request may already have reloaded a different version.
-        if unload or prompt_hash != sd_models.model_data.forge_hash:
+        unload = unload or prompt_hash != sd_models.model_data.forge_hash
+        if unload:
             memory_management.unload_all_models()
         # Even a page refresh can follow a LoRA replacement under the same name.
         p.clear_prompt_cache()

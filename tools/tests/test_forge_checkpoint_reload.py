@@ -210,6 +210,25 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
                 self.unload.assert_called_once_with()
                 self.unload.reset_mock()
 
+    def test_failed_unload_after_version_change_survives_concurrent_page_load(self):
+        self.prepare_loaded_model()
+        self.page_load()
+        self.rewrite_outside_legacy_hash(self.source)
+        self.assertTrue(self.reload()[1])
+
+        def reopen_and_fail():
+            self.page_load()
+            raise RuntimeError("unload failed")
+
+        self.unload.side_effect = reopen_and_fail
+        with self.assertRaisesRegex(RuntimeError, "unload failed"):
+            self.generate()
+        self.unload.side_effect = None
+        self.generate()
+        self.generate()
+        self.assertEqual(self.unload.call_count, 2)
+        self.request.clear_prompt_cache.assert_called_once_with()
+
     def test_page_load_requires_matching_effective_settings_and_a_healthy_load_key(self):
         self.prepare_loaded_model()
         loaded = self.data.forge_loading_parameters
