@@ -249,6 +249,51 @@ class LoraMetadataReplacementTests(unittest.TestCase):
             [db.filename for db in self.caches.values()],
         )
 
+    def test_new_embedded_hashes_skip_addnet_even_alongside_registered_embedded_files(self):
+        for name in ("first", "second"):
+            digest = hashlib.sha256(name.encode()).hexdigest()
+            self.write(f"loras/{name}.safetensors", name, digest)
+            with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                self.scan()
+            self.assertEqual([call.args[0] for call in connect.call_args_list], [self.metadata.filename] * 2)
+            self.assertIs(self.registry["available_network_hash_lookup"][digest[:12]], self.entries[name])
+
+    def test_first_missing_hash_triggers_one_addnet_batch_even_on_failure(self):
+        self.write("loras/first.safetensors", embedded="a" * 64)
+        second = self.write("loras/second.safetensors")
+        self.cache_hash("second", second, "b" * 64)
+        self.write("loras/third.safetensors")
+        attempts = []
+
+        def fail_batch(keys):
+            attempts.append((self.reads.call_count, keys))
+            raise sqlite3.OperationalError("unavailable")
+
+        with patch.object(self.caches["hashes-addnet"], "get_many", side_effect=fail_batch):
+            self.scan()
+        self.assertEqual(attempts, [(2, ["lora/first", "lora/second", "lora/third"])])
+        self.assertEqual([entry.hash for entry in self.entries.values()], ["a" * 64, "b" * 64, ""])
+        self.assertIs(self.registry["available_network_hash_lookup"]["b" * 12], self.entries["second"])
+
+    def test_registered_or_unreadable_metadata_keeps_addnet_prefetch(self):
+        self.write("loras/first.safetensors", embedded="a" * 64)
+        second = self.write("loras/second.safetensors")
+        self.network("second", str(second))
+        batches = []
+
+        def record_batch(keys):
+            batches.append((self.reads.call_count, keys))
+            return {}
+
+        with patch.object(self.caches["hashes-addnet"], "get_many", side_effect=record_batch):
+            self.reads.reset_mock()
+            self.scan()
+            self.metadata.clear()
+            self.reads.reset_mock()
+            with patch.object(self.metadata, "get_many", side_effect=sqlite3.OperationalError):
+                self.scan()
+        self.assertEqual(batches, [(0, ["lora/first", "lora/second"])] * 2)
+
     def test_listing_batches_misses_and_reuses_them_after_reopen(self):
         for count in (64, 501):
             with self.subTest(count=count):

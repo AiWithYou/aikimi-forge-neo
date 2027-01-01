@@ -97,9 +97,12 @@ class NetworkOnDisk:
         try:
             digest = self.metadata.get("sshs_model_hash")
             if not digest and check_cache:
+                key = "lora/" + self.name
+                if callable(prefetched_entry):
+                    prefetched_entry = prefetched_entry(key)
                 digest = hashes.sha256_from_cache(
                     self.filename,
-                    "lora/" + self.name,
+                    key,
                     use_addnet_hash=self.is_safetensors,
                     prefetched_entry=prefetched_entry,
                 )
