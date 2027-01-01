@@ -19,16 +19,9 @@ _save_lock = RLock()
 
 
 def metadata_version(filename):
-    try:
-        stat = os.stat(os.path.splitext(filename)[0] + ".json")
-    except FileNotFoundError:
-        return None
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-
-def _save_version(path):
     from modules.file_identity import cache_file_identity
 
+    path = os.path.splitext(filename)[0] + ".json"
     try:
         stamp = cache_file_identity(path, require_regular=True)
     except FileNotFoundError:
@@ -279,7 +272,7 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         def check_json(destination, *, final=True):
             nonlocal source, version
             registry = check(destination, final=final)
-            current = _save_version(destination)
+            current = metadata_version(destination)
             if source is None:
                 # Read once after the output check. A retry must still describe this same file.
                 version = current
@@ -351,6 +344,8 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
 
             self._write_output(name, item, check, output, write)
             replaced = True
+            # Ensure the following update_file_entry also patches a racing first scan.
+            self.page.lister.find(preview)
 
         try:
             return super().save_preview(index, gallery, name, item=item, write_image=write_image)
@@ -385,9 +380,9 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
 
         version = user_metadata.get("sd_arch", "Unknown")
         self._target(name, path, identity)
-        if metadata_version(filename) != stamp:
-            raise gr.Error("The checkpoint metadata changed. Reopen the editor.")
         with _save_lock:
+            if metadata_version(filename) != stamp:
+                raise gr.Error("The checkpoint metadata changed. Reopen the editor.")
             if self.page.items.get(name) is not item or item.get("_checkpoint_edit") is not edit:
                 raise gr.Error("The checkpoint changed. Reopen the editor.")
 

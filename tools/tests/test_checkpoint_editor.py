@@ -135,6 +135,16 @@ class CheckpointEditorTests(unittest.TestCase):
             with self.assertRaises(gr.Error):
                 self.open(self.a)
 
+    def test_open_rechecks_metadata_after_waiting_for_save(self):
+        sidecar = self.a.with_suffix(".json")
+        busy = MagicMock()
+        busy.__enter__.side_effect = lambda: sidecar.write_text('{"description":"latest","tags":["keep"]}', encoding="utf-8")
+        with patch.dict(self.editor._target.__globals__, _save_lock=busy), self.assertRaises(gr.Error):
+            self.open(self.a)
+        self.submit(self.save, self.open(self.a), self.a)
+        saved = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual((saved["description"], saved["tags"], saved["notes"]), ("latest", ["keep"], "edited"))
+
     def test_save_merges_only_editable_fields_after_an_older_list_replaces_the_row(self):
         sidecar = self.a.with_suffix(".json")
         sidecar.write_text('{"extra":2,"tags":["keep"]}', encoding="utf-8")

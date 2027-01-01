@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import unittest
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -83,7 +84,7 @@ class ExtraNetworksPageTests(unittest.TestCase):
         )
         extra_networks = load_definitions(ROOT / "modules/extra_networks.py", {"get_user_metadata"}, os=os, json=json)
         self.module = load_extra_networks(
-            [], shared=shared, util=util, extra_networks=extra_networks, allowed_preview_extensions=lambda: ("png",), errors=Mock()
+            [], shared=shared, util=util, urllib=urllib, extra_networks=extra_networks, allowed_preview_extensions=lambda: ("png",), errors=Mock()
         )
         self.page = self.module.ExtraNetworksPage("LoRA")
         self.page.allowed_directories_for_previews = lambda: [str(self.root)]
@@ -402,15 +403,43 @@ class ExtraNetworksPageTests(unittest.TestCase):
             busy = MagicMock()
             busy.acquire.side_effect = [False, True]
 
+            def rewrite():
+                stamp = sidecar.stat()
+                sidecar.write_text('{"description":"new"}', encoding="utf-8")
+                os.utime(sidecar, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
             def render(*args, busy=busy, **kwargs):
-                busy.__enter__.side_effect = lambda: sidecar.write_text('{"description":"new value"}', encoding="utf-8")
+                busy.__enter__.side_effect = rewrite
                 return "old"
 
             with self.subTest(key=key), patch.object(owner, key, busy), patch.object(page, "create_item_html", render):
                 response = self.module.get_single_card(page.name, "txt2img", model.stem)
                 self.assertFalse(json.loads(response.body).get("html"))
                 self.assertIs(page.items[model.stem], row)
-            self.assertIn("new value", self.module.get_single_card(page.name, "txt2img", model.stem).body.decode())
+            self.assertIn("new", self.module.get_single_card(page.name, "txt2img", model.stem).body.decode())
+
+    def test_discarded_single_card_cannot_hide_a_new_preview_in_the_directory_cache(self):
+        model = self.root / "sample.ckpt"
+        preview = model.with_suffix(".png")
+        page = self.checkpoint_page(model)
+        page.create_html("txt2img")
+        page.lister.reset()
+        directory = self.module.util.MassFileListerCachedDir
+        scan = directory.__init__
+
+        def save_after_scan(cache, path):
+            scan(cache, path)
+            if not preview.exists():
+                preview.touch()
+                page.items[model.stem]["_checkpoint_edit"] = object()
+                page.lister.update_file_entry(str(preview))
+                page.find_preview(str(model.with_suffix("")))
+
+        with patch.object(directory, "__init__", save_after_scan):
+            stale = self.module.get_single_card(page.name, "txt2img", model.stem)
+        self.assertFalse(json.loads(stale.body).get("html"))
+        fresh = self.module.get_single_card(page.name, "img2img", model.stem)
+        self.assertIn("sample.png", json.loads(fresh.body)["html"])
 
     def test_later_single_card_can_publish_even_if_the_older_render_finishes_first(self):
         model = self.root / "sample.ckpt"

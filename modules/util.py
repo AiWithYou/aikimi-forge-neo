@@ -125,10 +125,11 @@ class MassFileLister:
 
         dirname, filename = os.path.split(path)
 
-        cached_dir = self.cached_dirs.get(dirname)
+        directories = self.cached_dirs
+        cached_dir = directories.get(dirname)
         if cached_dir is None:
-            cached_dir = MassFileListerCachedDir(dirname)
-            self.cached_dirs[dirname] = cached_dir
+            # A concurrent preview save may already have populated and updated this directory.
+            cached_dir = directories.setdefault(dirname, MassFileListerCachedDir(dirname))
 
         stats = cached_dir.files_cased.get(filename)
         if stats is not None:
@@ -162,7 +163,7 @@ class MassFileLister:
 
     def reset(self):
         """Clear the cache of all directories."""
-        self.cached_dirs.clear()
+        self.cached_dirs = {}
 
     def update_file_entry(self, path):
         """Update the cache for a specific directory."""
