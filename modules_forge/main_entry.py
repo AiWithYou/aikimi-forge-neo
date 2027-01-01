@@ -660,9 +660,9 @@ def make_checkpoint_manager_ui():
             elem_id="setting_sd_modules", elem_classes=["model_selection"],
         )
 
-    def refresh_model_list():
+    def refresh_model_list(**loading_options):
         refresh_models()
-        refresh_model_loading_parameters()
+        refresh_model_loading_parameters(**loading_options)
         current_preset = shared.opts.forge_preset
         module_selection = header_module_selection(
             getattr(
@@ -677,7 +677,9 @@ def make_checkpoint_manager_ui():
         ]
 
     _event_refresh = refresh_button.click(fn=refresh_model_list, outputs=[ui_checkpoint, ui_vae], **MODULE_SELECTION_QUEUE)
-    Context.root_block.load(fn=refresh_model_list, outputs=[ui_checkpoint, ui_vae], queue=False, show_progress="hidden")
+    Context.root_block.load(
+        fn=lambda: refresh_model_list(page_load=True), outputs=[ui_checkpoint, ui_vae], queue=False, show_progress="hidden"
+    )
 
     value = checkpoint_selection["value"]
     if value is not None:
@@ -720,7 +722,29 @@ def model_loading_parameters(checkpoint_info, additional_modules=None):
     )
 
 
-def refresh_model_loading_parameters(*, refresh: bool = True):
+def _reusable_model_hash(model_data, parameters) -> str | None:
+    loaded = model_data.forge_hash
+    if processing.need_global_unload or not loaded or model_data.forge_loading or model_data.last_load_error:
+        return None
+    if processing.pending_prompt_hash not in (None, loaded):
+        return None
+
+    previous = model_data.forge_loading_parameters.copy()
+    if "file_identity" in previous:
+        if not previous["file_identity"] or loaded != str(previous):
+            return None
+        del previous["file_identity"]
+    elif not processing.pending_prompt_hash:
+        # Only a preceding page load can establish a match without file versions.
+        return None
+
+    if getattr(previous.get("checkpoint_info"), "filename", None) != parameters["checkpoint_info"].filename:
+        return None
+    previous["checkpoint_info"] = parameters["checkpoint_info"]
+    return loaded if previous == parameters else None
+
+
+def refresh_model_loading_parameters(*, refresh: bool = True, page_load: bool = False):
     if not refresh:
         return
 
@@ -741,23 +765,29 @@ def refresh_model_loading_parameters(*, refresh: bool = True):
         return
 
     parameters = model_loading_parameters(checkpoint_info)
-    model_data.forge_loading_parameters = parameters
-    ckpt: str = checkpoint_info.filename
-    modules: list[str] = [os.path.basename(x) for x in parameters["additional_modules"]]
-    dtype = str(parameters["unet_storage_dtype"] or [torch.float16, torch.bfloat16])
+    with processing.model_cache_lock:
+        reuse_hash = _reusable_model_hash(model_data, parameters) if page_load else None
+        # Always publish the new selection. forge_model_reload will check the files again.
+        model_data.forge_loading_parameters = parameters
+        processing.pending_prompt_hash = reuse_hash
+        if not reuse_hash:
+            processing.need_global_unload = True
 
-    logger.info("Model Selected:")
-    print_json(data=dict(checkpoint=os.path.basename(ckpt), modules=modules, dtype=dtype))
+    ckpt: str = checkpoint_info.filename
+    if not reuse_hash:
+        modules: list[str] = [os.path.basename(x) for x in parameters["additional_modules"]]
+        dtype = str(parameters["unet_storage_dtype"] or [torch.float16, torch.bfloat16])
+        logger.info("Model Selected:")
+        print_json(data=dict(checkpoint=os.path.basename(ckpt), modules=modules, dtype=dtype))
 
     lora_fp16 = parameters["online_lora"]
     if ckpt.lower().endswith(".gguf") and not forge_unet_storage_dtype_options.get(shared.opts.forge_unet_storage_dtype, (None, False))[1]:
         logger.warning("GGUF requires fp16 LoRA ; overriding option")
 
-    logger.info(f"Patch LoRAs on-the-fly: {lora_fp16}")
+    if not reuse_hash:
+        logger.info(f"Patch LoRAs on-the-fly: {lora_fp16}")
     if not ckpt.lower().endswith(".gguf") and lora_fp16:
         logger.warning("on-the-fly WILL be slower ; enable only if you know what you are doing")
-
-    processing.need_global_unload = True
 
 
 def checkpoint_from_input(ckpt_name: str, preset: str):
