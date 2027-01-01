@@ -2,7 +2,7 @@
 
 English · [日本語](README.md)
 
-**[v7.0.0](https://github.com/AiWithYou/aikimi-forge-neo/tree/v7.0.0)** · [Latest release v7.0.0](https://github.com/AiWithYou/aikimi-forge-neo/releases/tag/v7.0.0) · [Changelog (Japanese)](CHANGELOG.md)
+**v7.1.0 (in development)** · [Latest release v7.0.0](https://github.com/AiWithYou/aikimi-forge-neo/releases/tag/v7.0.0) · [Changelog (Japanese)](CHANGELOG.md)
 
 <img src="assets/aikimi/pet.png" alt="Chibi Aikimi" width="112" align="right">
 
