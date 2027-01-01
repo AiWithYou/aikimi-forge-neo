@@ -72,6 +72,90 @@ class ChromiumPageLifecycleTests(unittest.TestCase):
         self.cleanup = self.enterContext(patch.object(chromium_helpers, "close_chromium"))
         return process, websocket, page
 
+    def profile_page(self, *, platform="nt", owned=True):
+        close = chromium_helpers.close_chromium
+        process, _, _ = self.start_page()
+        self.cleanup.side_effect = close
+        process.returncode = 0
+        if owned:
+            process.close_tree = Mock()
+        self.enterContext(patch.object(chromium_helpers, "os", SimpleNamespace(name=platform)))
+        self.enterContext(patch.object(subprocess, "CREATE_NO_WINDOW", 0, create=True))
+        self.port = self.enterContext(patch.object(chromium_helpers, "_wait_for_port_release", return_value=True))
+        profile = chromium_helpers.tempfile.TemporaryDirectory()
+        self.addCleanup(profile.cleanup)
+        self.enterContext(patch.object(chromium_helpers.tempfile, "TemporaryDirectory", return_value=profile))
+        self.remove = self.enterContext(patch.object(profile, "cleanup"))
+        self.locked = PermissionError("profile locked")
+        self.locked.winerror = 32
+        self.clock = self.enterContext(patch.object(chromium_helpers, "time"))
+        self.clock.monotonic.return_value = 0
+
+        def advance(delay):
+            self.clock.monotonic.return_value += delay
+            self.assertLessEqual(self.clock.monotonic.return_value, 0.25)
+
+        self.clock.sleep.side_effect = advance
+        return chromium_helpers.cdp_page("chrome", "about:blank")
+
+    def test_owned_windows_profile_is_removed_without_waiting_after_port_release(self):
+        with self.profile_page() as page:
+            self.remove.side_effect = lambda: self.port.assert_called_once_with(9222)
+        page.process.close_tree.assert_called_once_with(timeout=5)
+        self.remove.assert_called_once_with()
+        self.clock.sleep.assert_not_called()
+
+    def test_profile_sharing_retry_preserves_job_timeout(self):
+        with self.assertRaisesRegex(TimeoutError, "job timeout"), self.profile_page() as page:
+            page.process.close_tree.side_effect = TimeoutError("job timeout")
+            self.remove.side_effect = [self.locked, None]
+        self.assertEqual(self.remove.call_count, 2)
+        self.spawn.assert_called_once()
+
+    def test_profile_retry_can_succeed_after_transient_sharing_violation(self):
+        with self.profile_page():
+            self.remove.side_effect = [self.locked, self.locked, None]
+        self.assertEqual(self.remove.call_count, 3)
+        self.assertGreater(self.clock.monotonic.return_value, 0)
+
+    def test_profile_sharing_retry_expires_without_ignoring_the_lock(self):
+        with self.assertRaisesRegex(PermissionError, "profile locked"), self.profile_page():
+            self.remove.side_effect = self.locked
+        self.assertGreater(self.remove.call_count, 1)
+
+    def test_profile_cleanup_does_not_retry_after_a_late_wakeup(self):
+        attempts_before_sleep = []
+
+        def oversleep(_delay):
+            attempts_before_sleep.append(self.remove.call_count)
+            self.clock.monotonic.return_value += 0.251
+
+        with self.assertRaisesRegex(PermissionError, "profile locked"), self.profile_page():
+            self.clock.sleep.side_effect = oversleep
+            self.remove.side_effect = [self.locked, None]
+        self.assertEqual(attempts_before_sleep, [1])
+        self.remove.assert_called_once_with()
+
+    def test_profile_cleanup_does_not_retry_access_denied(self):
+        with self.assertRaisesRegex(PermissionError, "denied"), self.profile_page():
+            error = PermissionError("denied")
+            error.winerror = 5
+            self.remove.side_effect = error
+        self.remove.assert_called_once_with()
+        self.clock.sleep.assert_not_called()
+
+    def test_posix_profile_keeps_the_default_delay_without_retry(self):
+        with self.assertRaises(PermissionError), self.profile_page(platform="posix"):
+            self.remove.side_effect = self.locked
+        self.remove.assert_called_once_with()
+        self.clock.sleep.assert_called_once_with(0.25)
+
+    def test_windows_profile_without_job_keeps_the_default_delay_without_retry(self):
+        with self.assertRaises(PermissionError), self.profile_page(owned=False):
+            self.remove.side_effect = self.locked
+        self.remove.assert_called_once_with()
+        self.clock.sleep.assert_called_once_with(0.25)
+
     def test_uses_initial_foreground_page_without_creating_background_target(self):
         _, _, page = self.start_page()
         self.endpoint.return_value = BytesIO(
