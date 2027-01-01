@@ -903,6 +903,8 @@ def _capture_override_settings(overrides: dict[str, Any]) -> dict[str, Any]:
 
 def process_images(p: StableDiffusionProcessing) -> Processed:
     """applies settings overrides (if any) before processing images, then restores settings as applicable."""
+    # A nested generation can inherit a fast Refiner switch from its caller.
+    inherited_refiner = sd_samplers_common.ORIGINAL_CHECKPOINT is not None
     if p.scripts is not None:
         p.scripts.before_process(p)
 
@@ -958,6 +960,8 @@ def process_images(p: StableDiffusionProcessing) -> Processed:
             res = process_images_inner(p)
 
     finally:
+        if not inherited_refiner and sd_samplers_common.ORIGINAL_CHECKPOINT is not None:
+            sd_samplers_common.ORIGINAL_CHECKPOINT.finish()
         if p.scripts is not None:
             p.scripts.on_process_cleanup(p)
         # restore original options

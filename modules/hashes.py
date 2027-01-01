@@ -72,32 +72,49 @@ def sha256_from_cache(filename: os.PathLike, title: str, use_addnet_hash=False, 
 
 
 def sha256(filename: os.PathLike, title: str, use_addnet_hash=False, prefetched_entry=...):
-    sha256_value = sha256_from_cache(filename, title, use_addnet_hash, prefetched_entry=prefetched_entry)
-    if sha256_value is not None or shared.cmd_opts.no_hashing:
-        return sha256_value
+    return _sha256(filename, title, use_addnet_hash, prefetched_entry)[0]
 
-    with _hash_request_lock(filename, title, use_addnet_hash):
-        return _sha256_locked(filename, title, use_addnet_hash)
+
+def sha256_with_identity(filename: os.PathLike, title: str):
+    """Return the digest and the seven fields verified by the same read or cache hit."""
+    digest, identity, _ = _sha256(filename, title, False)
+    return digest, identity
 
 
 def sha256_with_full(filename: os.PathLike, title: str, use_addnet_hash=False):
     """Return the requested hash plus a file version and full digest only on a fresh read."""
-    sha256_value = sha256_from_cache(filename, title, use_addnet_hash)
-    if sha256_value is not None or shared.cmd_opts.no_hashing:
-        return sha256_value, None, None
+    digest, identity, full = _sha256(filename, title, use_addnet_hash, with_full=True)
+    # modules_forge.local_assets.file_version: size, mtime_ns, ChangeTime, inode.
+    if full is None or identity[-1] is None:
+        return digest, None, full
+    return digest, (identity[2], identity[1], identity[6], identity[4]), full
 
+
+def _cached_sha256(filename, title, use_addnet_hash, entry=...):
+    """Only return None when the caller should try reading the file."""
+    if entry is ...:
+        entry = cache("hashes-addnet" if use_addnet_hash else "hashes").get(title)
+    digest = sha256_from_cache(filename, title, use_addnet_hash, entry)
+    if digest is not None:
+        return digest, entry and entry.get("file_identity"), None
+    if shared.cmd_opts.no_hashing:
+        return None, None, None
+    return None
+
+
+def _sha256(filename, title, use_addnet_hash, prefetched_entry=..., *, with_full=False):
+    result = _cached_sha256(filename, title, use_addnet_hash, prefetched_entry)
+    if result is not None:
+        return result
     with _hash_request_lock(filename, title, use_addnet_hash):
-        return _sha256_locked(filename, title, use_addnet_hash, with_full=True)
+        # 待機中に完了した計算を再利用する。ファイルの差し替えも再確認する。
+        result = _cached_sha256(filename, title, use_addnet_hash)
+        if result is not None:
+            return result
+        return _sha256_locked(filename, title, use_addnet_hash, with_full=with_full)
 
 
 def _sha256_locked(filename, title, use_addnet_hash, *, with_full=False):
-    hashes = cache("hashes-addnet") if use_addnet_hash else cache("hashes")
-
-    # 待機中に完了した計算を再利用する。ファイルの差し替えも再確認する。
-    sha256_value = sha256_from_cache(filename, title, use_addnet_hash)
-    if sha256_value is not None or shared.cmd_opts.no_hashing:
-        return (sha256_value, None, None) if with_full else sha256_value
-
     file_identity = _hash_file_identity(filename)
     print(f"Calculating sha256 for {filename}: ", end="", flush=True)  # noqa: T201 - console progress
     if use_addnet_hash:
@@ -108,6 +125,7 @@ def _sha256_locked(filename, title, use_addnet_hash, *, with_full=False):
                 full_digest = full_hasher.hexdigest()
             else:
                 sha256_value = addnet_hash_safetensors(file)
+                full_digest = None
     else:
         sha256_value = calculate_sha256_real(filename)
         full_digest = sha256_value
@@ -118,18 +136,15 @@ def _sha256_locked(filename, title, use_addnet_hash, *, with_full=False):
     print(sha256_value)  # noqa: T201 - finish the progress line
 
     if reliable_stamp:
-        hashes[title] = {
+        cache("hashes-addnet" if use_addnet_hash else "hashes")[title] = {
             "mtime": file_identity[1] / 1_000_000_000,
             "file_identity": file_identity,
             "sha256": sha256_value,
         }
         dump_cache()
-
-    if with_full:
-        # modules_forge.local_assets.file_version: size, mtime_ns, ChangeTime, inode.
-        version = (file_identity[2], file_identity[1], file_identity[6], file_identity[4]) if reliable_stamp else None
-        return sha256_value, version, full_digest
-    return sha256_value
+    else:
+        file_identity = (*file_identity[:6], None)
+    return sha256_value, file_identity, full_digest
 
 
 def addnet_hash_safetensors(b, *, full_hasher=None):

@@ -3,6 +3,7 @@
 import re
 import sys
 import unittest
+import weakref
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -11,7 +12,12 @@ from unittest.mock import Mock, patch
 
 from modules.extra_networks import ExtraNetworkParams, parse_prompts
 from modules_forge.krea2_highres import uses_prompt_only_conditioning_cache
+from tools.tests.test_refiner_restore import FAST_REFINER
 from tools.tests.test_runtime_efficiency import load_definitions
+
+
+class FixtureModel(SimpleNamespace):
+    """A weak-referenceable model for the in-place switch."""
 
 
 class RefinerLoraCacheTests(unittest.TestCase):
@@ -20,9 +26,9 @@ class RefinerLoraCacheTests(unittest.TestCase):
             CLIP_stop_at_last_layers=1, persistent_cond_cache=True,
             refiner_use_steps=False, refiner_lora_replacement="high_noise=low_noise",
         )
-        model = SimpleNamespace(
+        model = FixtureModel(
             sd_checkpoint_info=SimpleNamespace(filename="base"), forge_objects=Mock(),
-            extra_generation_params={}, set_clip_skip=Mock(), current_lora_hash=str([]),
+            extra_generation_params={}, set_clip_skip=Mock(), current_lora_hash=str([]), loaded_checkpoint=(None, (1, 2, 3, 4)),
         )
         self.data = SimpleNamespace(opts=self.opts, sd_model=model, forge_loading_parameters={})
         self.activate = Mock(side_effect=lambda p, data: self.assertIs(p.extra_network_data, data))
@@ -45,11 +51,11 @@ class RefinerLoraCacheTests(unittest.TestCase):
             uses_prompt_only_conditioning_cache=uses_prompt_only_conditioning_cache,
             StableDiffusionProcessingImg2Img=type(None),
             sd_samplers=SimpleNamespace(find_sampler_config=lambda _: None),
-            main_entry=Mock(), sampling_prepare=Mock(), sampling_cleanup=Mock(),
+            main_entry=Mock(), sampling_prepare=Mock(), sampling_cleanup=Mock(), weakref=weakref,
         )
         load_definitions("modules/processing.py", {"StableDiffusionProcessing"}, self.scope)
         load_definitions("modules/sd_samplers_common.py", {
-            "_parse_replacements", "apply_lora_for_refiner", "_activate_refiner_extra_networks", "apply_refiner",
+            *FAST_REFINER, "_parse_replacements", "apply_lora_for_refiner", "_activate_refiner_extra_networks", "apply_refiner",
         }, self.scope)
 
     def load_refiner(self, *, selection):
@@ -106,6 +112,18 @@ class RefinerLoraCacheTests(unittest.TestCase):
             self.switch(fast=True)
         self.assertIsNone(self.scope["ORIGINAL_CHECKPOINT"])
         self.assertEqual(self.data.forge_hash, "")
+        self.activate.assert_not_called()
+
+    def test_fast_switch_rejects_a_replaced_diffusion_model_before_copy(self):
+        self.start()
+
+        def replace_target(info):
+            self.data.sd_model.forge_objects.unet.model.diffusion_model = Mock()
+
+        self.p.refiner_selection.verify_file = replace_target
+        with self.assertRaisesRegex(ValueError, "model changed"):
+            self.switch(fast=True)
+        self.assertIsNone(self.scope["ORIGINAL_CHECKPOINT"])
         self.activate.assert_not_called()
 
     def test_repeated_fast_switches_reuse_both_base_conditions(self):
