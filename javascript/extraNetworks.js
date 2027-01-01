@@ -836,6 +836,7 @@ function checkpointModuleChoices(snapshot, generation, selected) {
 }
 
 function extraNetworksEditUserMetadata(event, tabname, extraPage) {
+    event.stopPropagation();
     let id = tabname + "_" + extraPage + "_edit_user_metadata";
 
     let editor = extraPageUserMetadataEditors[id];
@@ -843,6 +844,9 @@ function extraNetworksEditUserMetadata(event, tabname, extraPage) {
         editor = {};
         editor.page = gradioApp().getElementById(id);
         editor.nameTextarea = gradioApp().querySelector("#" + id + "_name" + " textarea");
+        if (extraPage === "checkpoints") {
+            editor.pathTextarea = gradioApp().querySelector("#" + id + "_path textarea");
+        }
         editor.button = gradioApp().querySelector("#" + id + "_button");
         extraPageUserMetadataEditors[id] = editor;
     }
@@ -852,14 +856,19 @@ function extraNetworksEditUserMetadata(event, tabname, extraPage) {
         // from tree
         cardName = event.target.parentElement.parentElement.parentElement.getAttribute("data-name");
     }
+    if (extraPage === "checkpoints") {
+        const path = event.target.parentElement.querySelector(".copy-path-button")?.dataset.clipboardText || "";
+        if (!editor.pathTextarea) return;
+        editor.pathTextarea.value = path;
+        updateInput(editor.pathTextarea);
+        if (!path) return;
+    }
     editor.nameTextarea.value = cardName;
     updateInput(editor.nameTextarea);
 
     editor.button.click();
 
     popup(editor.page);
-
-    event.stopPropagation();
 }
 
 function extraNetworksRefreshSingleCard(page, tabname, name) {

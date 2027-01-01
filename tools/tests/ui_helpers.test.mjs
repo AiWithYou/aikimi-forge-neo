@@ -94,6 +94,37 @@ test('checkpoint refresh retains additions made during a scan, including missing
     assert.deepEqual(selected, ['a', 'z', 'g', 'z']);
 });
 
+test('checkpoint edits submit the clicked row path for cards and Tree, without reusing a previous path', () => {
+    const forms = [];
+    const name = {}, path = {};
+    const fields = {
+        '#txt2img_checkpoints_edit_user_metadata_name textarea': name,
+        '#txt2img_checkpoints_edit_user_metadata_path textarea': path,
+        '#txt2img_checkpoints_edit_user_metadata_button': {click: () => forms.push([name.value, path.value])},
+        '#txt2img_lora_edit_user_metadata_name textarea': name,
+        '#txt2img_lora_edit_user_metadata_button': {click: () => forms.push([name.value])},
+    };
+    const context = load('extraNetworks.js', {
+        window: {addEventListener() {}}, onUiUpdate() {}, updateInput() {},
+        gradioApp: () => ({getElementById() {}, querySelector: key => fields[key]}),
+    });
+    context.popup = () => {};
+    function click(page, file, tree) {
+        const entry = {getAttribute: key => key === 'data-name' ? 'same' : null};
+        const row = {
+            parentElement: tree ? {getAttribute: () => null, parentElement: entry} : entry,
+            querySelector: selector => selector === '.copy-path-button' && file ? {dataset: {clipboardText: file}} : null,
+        };
+        context.extraNetworksEditUserMetadata({target: {parentElement: row}, stopPropagation() {}}, 'txt2img', page);
+    }
+    click('checkpoints', '/a & b/same.safetensors', false);
+    click('checkpoints', '/別/same.safetensors', true);
+    click('checkpoints', null, false);
+    click('lora', null, true);
+    assert.deepEqual(forms, [['same', '/a & b/same.safetensors'], ['same', '/別/same.safetensors'], ['same']]);
+    assert.equal(path.value, '');
+});
+
 test('metadata hierarchy preserves false-like values and prototype-named keys', () => {
     const context = load('extraNetworks.js', {
         window: {addEventListener() {}}, onUiLoaded() {}, onUiUpdate() {},

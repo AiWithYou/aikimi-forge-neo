@@ -186,7 +186,7 @@ def load_infotext_module_helper(main_entry, opts):
     return namespace["_resolve_additional_module_parameters"]
 
 
-def load_checkpoint_editor(main_entry):
+def load_checkpoint_editor(main_entry, **dependencies):
     def load(path):
         spec = importlib.util.spec_from_file_location(f"_test_{path.stem}", path)
         module = importlib.util.module_from_spec(spec)
@@ -194,7 +194,10 @@ def load_checkpoint_editor(main_entry):
         spec.loader.exec_module(module)
         return module
 
-    modules = SimpleNamespace(errors=None, images=None, infotext_utils=None, sysinfo=None, ui_extra_networks=None)
+    modules = SimpleNamespace(
+        sd_models=main_entry.sd_models, errors=None, images=None, infotext_utils=None, sysinfo=None, ui_extra_networks=None
+    )
+    vars(modules).update(dependencies)
     stubs = {
         "modules": modules,
         "modules.ui_components": SimpleNamespace(ToolButton=lambda *_: mock.Mock()),
@@ -716,10 +719,14 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertFalse(self.opts.save_calls)
 
     def build_editor(self, metadata=None, tab="txt2img"):
+        model = self.root / "model.safetensors"
+        if not model.exists():
+            model.touch()
+        self.ui.sd_models.checkpoints_list = {"model": SimpleNamespace(filename=str(model))}
         page = SimpleNamespace(
             name="checkpoints",
             extra_networks_tabname="checkpoints",
-            items={"model": {"user_metadata": metadata if metadata is not None else {"description": "old"}}},
+            items={"model": {"filename": str(model), "user_metadata": metadata if metadata is not None else {"description": "old"}}},
         )
         editor = load_checkpoint_editor(self.ui)(None, tab, page)
         editor.get_metadata_table = mock.Mock(return_value=[])
@@ -730,11 +737,19 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         editor.create_default_buttons = mock.Mock()
         with self.ui.gr.Blocks() as block:
             editor.create_editor()
+        editor.edit_path.value = str(model)
         self.addCleanup(block.close)
         return editor
 
     def open_editor(self, editor):
-        return editor.button_edit.click.call_args.kwargs["fn"]("model")[5]
+        event = editor.button_edit.click.call_args.kwargs
+        values = event["fn"]("model", editor.edit_path.value)
+        editor.loaded_id.value = values[event["outputs"].index(editor.loaded_id)]
+        return values[5]
+
+    def save_editor(self, editor, desc, notes, selected, arch):
+        save = editor.button_save.click.call_args.kwargs["fn"]
+        save("model", desc, notes, selected, arch, editor.edit_path.value, editor.loaded_id.value)
 
     def refresh_editor(self, editor):
         click = editor.refresh.click.call_args.kwargs
@@ -787,7 +802,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         event = editor.button_edit.click.call_args.kwargs
         scan = editor.refresh.click
         self.assertIs(event["outputs"][-1], editor.edit_generation)
-        first, second = (event["fn"]("model")[-1] for _ in range(2))
+        first, second = (event["fn"]("model", editor.edit_path.value)[-1] for _ in range(2))
         self.assertTrue(first)
         self.assertNotEqual(first, second)
         self.assertFalse(editor.edit_generation.visible)
@@ -804,11 +819,12 @@ class CheckpointManagerStartupTests(unittest.TestCase):
 
     def test_checkpoint_save_validates_dynamic_choices_and_radio_without_stale_preprocessing(self):
         editor = self.build_editor()
+        self.open_editor(editor)
         save = editor.button_save.click.call_args.kwargs
         self.assertIs(save["preprocess"], False)
         for selected, arch in (([{}], "xl"), ({"unknown": True}, "xl"), (42, "xl"), ([], "unregistered"), ([], ["xl"])):
             with self.subTest(selected=selected, arch=arch), self.assertRaises(self.ui.gr.Error):
-                save["fn"]("model", "edited", "", selected, arch)
+                self.save_editor(editor, "edited", "", selected, arch)
         editor.write_user_metadata.assert_not_called()
 
     def test_editor_refresh_rescans_only_modules_and_keeps_missing_preset_choices(self):
@@ -838,7 +854,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertEqual(list(options)[:3], ["Built in", added.name, external.name])
         self.assertNotIn(selected[0], options.values())
         with self.assertRaises(self.ui.gr.Error):
-            editor.save_user_metadata("model", "edited", "", selected, "xl")
+            self.save_editor(editor, "edited", "", selected, "xl")
         self.assertIn(f"{removed.name} (missing; reselect)", repr(self.ui.module_dropdown_choices()))
         self.assertNotIn(str(self.root), repr(result))
 
@@ -865,7 +881,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
             mock.patch.object(self.ui, "resolve_module_value", side_effect=AssertionError("selector lookup")),
             mock.patch.object(self.ui, "_canonical_module_path", side_effect=AssertionError("repeated realpath")),
         ):
-            editor.save_user_metadata("model", "edited", "notes", selected, "xl")
+            self.save_editor(editor, "edited", "notes", selected, "xl")
         self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(vae.resolve())])
 
         encoder.unlink()
@@ -882,7 +898,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         selected = self.open_editor(editor)["value"]
         old.unlink()
         with self.assertRaises(self.ui.gr.Error):
-            editor.save_user_metadata("model", "edited", "", selected, "xl")
+            self.save_editor(editor, "edited", "", selected, "xl")
         editor.write_user_metadata.assert_not_called()
 
     def test_late_scan_cannot_replace_the_newer_editors_module_registry(self):
@@ -929,9 +945,9 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         current = self.ui.checkpoint_module_snapshot()[0]
         self.assertEqual({path for _, path in current.values()}, {str(second)})
         with self.assertRaises(self.ui.gr.Error):
-            editor.save_user_metadata("model", "edited", "", selected, "xl")
+            self.save_editor(editor, "edited", "", selected, "xl")
         editor.write_user_metadata.assert_not_called()
-        editor.save_user_metadata("model", "edited", "", list(current), "xl")
+        self.save_editor(editor, "edited", "", list(current), "xl")
         self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(second)])
 
     def test_same_name_replacement_cannot_be_saved_after_another_tab_refreshes(self):
@@ -951,7 +967,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
 
         def reject_stale_selection():
             with self.assertRaises(self.ui.gr.Error):
-                editor.save_user_metadata("model", "edited", "edited", selected, "xl")
+                self.save_editor(editor, "edited", "edited", selected, "xl")
             editor.write_user_metadata.assert_not_called()
             self.assertEqual(metadata, before)
 
@@ -961,7 +977,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertNotIn(selected[0], options.values())
         self.assertNotEqual(options[original.name], selected[0])
         reject_stale_selection()
-        editor.save_user_metadata("model", "edited", "edited", [options[original.name]], "xl")
+        self.save_editor(editor, "edited", "edited", [options[original.name]], "xl")
         self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(replacement.resolve())])
 
     def test_external_root_order_can_swap_labels_but_not_the_saved_path(self):
@@ -978,7 +994,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.ui.shared.cmd_opts.vae_dirs.reverse()
         self.ui.refresh_module_choices()
         self.assertEqual(self.ui.resolve_module_value(old_label), str(second.resolve()))
-        editor.save_user_metadata("model", "edited", "notes", selected, "xl")
+        self.save_editor(editor, "edited", "notes", selected, "xl")
         self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], [str(first.resolve())])
         refreshed = self.refresh_editor(editor)
         self.assertIn(selected[0], self.dropdown(refreshed).values())
@@ -1003,13 +1019,13 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         valid = next(value for label, value in options.items() if "[VAE:" in label)
         for selected in (view["value"], ["Built in", valid], ["Built in", "Built in"], [str(vae)], [vae.name]):
             with self.subTest(selected=selected), self.assertRaises(self.ui.gr.Error):
-                editor.save_user_metadata("model", "edited", "edited", selected, "xl")
+                self.save_editor(editor, "edited", "edited", selected, "xl")
         self.assertEqual(metadata["notes"], "original")
         self.assertNotIn("description", metadata)
         editor.write_user_metadata.assert_not_called()
         for selected in (["Built in"], []):
             self.assertIn("Built in", self.dropdown(self.refresh_editor(editor)))
-            editor.save_user_metadata("model", "edited", "edited", selected, "xl")
+            self.save_editor(editor, "edited", "edited", selected, "xl")
             self.assertEqual(editor.write_user_metadata.call_args.args[1]["vae_te"], selected)
             self.assertEqual(self.open_editor(editor)["value"], selected)
 
@@ -1026,17 +1042,18 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         save = editor.button_save.click
         save.return_value.success.assert_called_once()
         save.return_value.then.assert_not_called()
-        save.call_args.kwargs["fn"]("model", "edited", "notes", selected + selected, "xl")
+        self.save_editor(editor, "edited", "notes", selected + selected, "xl")
         expected = sorted([str(vae.resolve()), str(encoder.resolve())], key=os.path.normcase)
         self.assertEqual(
             metadata,
             {"vae_te": expected, "description": "edited", "notes": "notes", "sd_arch": "xl", "extra": "retained"},
         )
-        editor.write_user_metadata.assert_called_once_with("model", metadata)
+        editor.write_user_metadata.assert_called_once()
+        self.assertEqual(editor.write_user_metadata.call_args.args, ("model", metadata))
         before = metadata.copy()
         editor.write_user_metadata.side_effect = OSError("cannot write metadata")
         with self.assertRaises(OSError):
-            editor.save_user_metadata("model", "lost", "lost", [], "Unknown")
+            self.save_editor(editor, "lost", "lost", [], "Unknown")
         self.assertEqual(metadata, before)
 
         button = mock.Mock()
