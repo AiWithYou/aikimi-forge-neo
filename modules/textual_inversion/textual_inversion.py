@@ -135,6 +135,9 @@ class EmbeddingDatabase:
         return vec.shape[1]
 
     def load_from_file(self, path, filename, *, prefetched_sha256_entry=...):
+        self.__load_embedding_file(path, filename, prefetched_sha256_entry, lookup=None)
+
+    def __load_embedding_file(self, path, filename, prefetched_sha256_entry, lookup):
         name, ext = os.path.splitext(filename)
         if ext.lower() not in self._extensions:
             return
@@ -143,7 +146,13 @@ class EmbeddingDatabase:
             embedding = create_embedding_from_data(
                 data, name, filename=filename, filepath=path, prefetched_sha256_entry=prefetched_sha256_entry
             )
-            self.register_embedding(embedding, None)
+            if lookup is None:
+                self.register_embedding(embedding, None)
+            else:
+                # Display ties keep first insertion order. Lookup ties keep last registration order.
+                self.word_embeddings[embedding.name] = embedding
+                lookup.pop(embedding.name, None)
+                lookup[embedding.name] = embedding
         else:
             self._load_failed = True
             print(f'Failed to load Textual Inversion "{name}"')  # noqa: T201 - console diagnostic
@@ -186,7 +195,7 @@ class EmbeddingDatabase:
                     on_error(error)
                     errors.report(f"Error loading embedding {fn}", exc_info=True)
 
-    def _load_from_dirs(self, embdirs):
+    def _load_from_dirs(self, embdirs, *, lookup=None):
         prefetch = type(self).load_from_file is EmbeddingDatabase.load_from_file
 
         def collect_files(**scan_options):
@@ -212,7 +221,9 @@ class EmbeddingDatabase:
             entries = self._prefetch_hashes([key for _, _, key in files]) if prefetch else None
             for path, filename, key in files:
                 try:
-                    if entries is None:
+                    if lookup is not None:
+                        self.__load_embedding_file(path, filename, ... if entries is None else entries[key], lookup)
+                    elif entries is None:
                         self.load_from_file(path, filename)
                     else:
                         self.load_from_file(path, filename, prefetched_sha256_entry=entries[key])
@@ -286,7 +297,26 @@ class EmbeddingDatabase:
         )
         snapshot_path = next(iter(self.embedding_dirs.values())).path if track_snapshot else None
         before_snapshot = self.directory_snapshot(snapshot_path) if track_snapshot else None
-        if not custom_dir_loader:
+        build_lookup = (
+            not sync_with_sd_model
+            and type(self) is EmbeddingDatabase
+            and type(self.word_embeddings) is type(self.ids_lookup) is dict
+            and not self.word_embeddings
+            and not self.ids_lookup
+            and all(
+                method.__name__ not in vars(self) and vars(EmbeddingDatabase).get(method.__name__) is method
+                for method in EmbeddingDatabase._standard_load_methods
+            )
+        )
+        if build_lookup:
+            lookup = {}
+            try:
+                self._load_from_dirs(self.embedding_dirs.values(), lookup=lookup)
+            finally:
+                # Standard UI/API registrations all have equal length, including partial loads.
+                if lookup:
+                    self.ids_lookup[0] = [([0, 0, 0], embedding) for embedding in lookup.values()]
+        elif not custom_dir_loader:
             self._load_from_dirs(self.embedding_dirs.values())
         for embdir in self.embedding_dirs.values():
             if custom_dir_loader:
@@ -300,6 +330,12 @@ class EmbeddingDatabase:
         self.word_embeddings.update(sorted_word_embeddings)
         if track_snapshot and not self._load_failed and before_snapshot is not None and self.directory_snapshot(snapshot_path) == before_snapshot:
             self.loaded_snapshot = before_snapshot
+
+    # Keep the original methods so class patches and instance hooks both retain incremental registration.
+    _standard_load_methods = (
+        load_textual_inversion_embeddings, directory_snapshot, load_from_dir, _load_from_dirs, _embedding_files,
+        _prefetch_hashes, load_from_file, register_embedding, register_embedding_by_name,
+    )
 
     def find_embedding_at_position(self, tokens, offset):
         token = tokens[offset]
