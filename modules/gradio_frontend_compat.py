@@ -28,9 +28,20 @@ COMPONENT_STATE_ASSET_NAME = "i18n-Cp0K4Pzb.js"
 COMPONENT_STATE_ORIGINAL_SHA256 = "99437b42b17ce80dbfbeefd72eca67ab4bf971a8e3e6ef350be6eab9e69997a6"
 COMPONENT_STATE_ROUTE_NAME = "aikimi_gradio_component_state_compat"
 
-# In the compiled multiselect, L adds an item, z removes one and already
-# dispatches input, and n holds the draft. Keep programmatic updates silent.
-_MULTISELECT_EDITS = (
+_DROPDOWN_EDITS = (
+    # Single-select calls on_input both on selection and on blur. Only the
+    # binding setter sees a user edit; server updates write s.props directly.
+    (
+        b'on_input:()=>s.dispatch("input")',
+        b'on_input:()=>s.shared.elem_id!=="forge_ui_preset"&&s.dispatch("input")',
+    ),
+    (
+        b"set value(v){s.props.value=v}",
+        b'set value(v){const changed=s.shared.elem_id==="forge_ui_preset"&&s.props.value!==v;'
+        b's.props.value=v;if(changed)s.dispatch("input")}',
+    ),
+    # In the compiled multiselect, L adds an item, z removes one and already
+    # dispatches input, and n holds the draft. Keep programmatic updates silent.
     (
         b"let i=_(pe);",
         b'let i=_(pe);const isModules=r.shared.elem_id==="setting_sd_modules";'
@@ -63,20 +74,25 @@ _BLOCKS_EDITS = (
     (
         b"this.dependencies_by_fn=o,this.client=n,",
         b"this.dependencies_by_fn=o,this.client=n,"
-        b'this.forgeModules=n.config?.components?.find(c=>c.props?.elem_id==="setting_sd_modules")?.id,',
+        b'this.forgeModules=n.config?.components?.find(c=>c.props?.elem_id==="setting_sd_modules")?.id,'
+        b'this.forgePreset=n.config?.components?.find(c=>c.props?.elem_id==="forge_ui_preset")?.id,'
+        b'this.forgeRefresh=n.config?.components?.find(c=>c.props?.elem_id==="forge_refresh_checkpoint")?.id,',
     ),
     (
         b"await this.handle_data(t.outputs,_.data)",
         b"await this.handle_data(t.outputs,isModuleInput&&this.queue.has(t.id)||"
         b'this.forgeModulesEdited&&e.type==="fn"&&t.targets.some(([,event])=>event==="load")'
-        b"?_.data.map((v,i)=>t.outputs[i]===this.forgeModules?void 0:v):_.data)",
+        b"?_.data.map((v,i)=>t.outputs[i]===this.forgeModules?void 0:v):"
+        b"presetRecovery&&edit!==this.forgePresetEdit?"
+        b"_.data.map((v,i)=>t.outputs[i]===this.forgePreset?void 0:v):_.data)",
     ),
     # An unknown name can fail after the user has already removed it.
     # Gradio drains the pending edit on success but leaves it queued on error.
     (
-        b"this.submissions.delete(t.id),h.forEach(",
+        b'this.submissions.delete(t.id),h.forEach(u=>{this.dispatch({type:"fn",fn_index:u,event_data:null})})',
         b"this.submissions.delete(t.id),isModuleInput&&this.queue.delete(t.id)&&"
-        b'this.dispatch({...e,type:"fn",fn_index:t.id}),h.forEach(',
+        b'this.dispatch({...e,type:"fn",fn_index:t.id}),h.forEach(u=>{'
+        b'this.dispatch({type:"fn",fn_index:u,event_data:null,stalePreset:presetInput&&edit!==this.forgePresetEdit})})',
     ),
     # Only explicit restores and preset recovery supersede a deferred save.
     # Other dependencies may return gr.skip(). A shared gr.on queue can
@@ -86,13 +102,14 @@ _BLOCKS_EDITS = (
         b"this.cancel(t.cancels);"
         b'const isModuleInput=this.forgeModules!=null&&t.targets.length===1&&'
         b'e.event_name==="input"&&e.target_id===this.forgeModules;'
-        b"const restoresModules=this.forgeModules!=null&&t.outputs.includes(this.forgeModules)&&!isModuleInput&&"
-        b"this.client.config.components.some(c=>"
-        b'c.id===e.target_id&&e.event_name==="click"&&c.props.elem_id==="forge_refresh_checkpoint"||'
-        b'c.props.elem_id==="forge_ui_preset"&&('
-        b'c.id===e.target_id&&(e.event_name==="change"||e.event_name==="input")||'
-        b'e.type==="fn"&&t.outputs.includes(c.id)&&'
-        b"this.client.config.dependencies.some(d=>d.id===t.id&&d.trigger_only_on_failure)));"
+        b"const hasModules=this.forgeModules!=null&&t.outputs.includes(this.forgeModules);"
+        b"const presetInput=hasModules&&this.forgePreset!=null&&t.targets.length===1&&"
+        b'e.event_name==="input"&&e.target_id===this.forgePreset;'
+        b'const presetRecovery=hasModules&&this.forgePreset!=null&&e.type==="fn"&&'
+        b't.outputs.includes(this.forgePreset)&&t.targets.some(([,event])=>event==="failure");'
+        b"if(presetRecovery&&e.stalePreset)continue;"
+        b"const restoresModules=presetInput||presetRecovery||hasModules&&this.forgeRefresh!=null&&"
+        b'e.event_name==="click"&&e.target_id===this.forgeRefresh;'
         b"if(restoresModules&&this.queue.size)"
         b'for(const dep of this.dependencies_by_event.get("input-"+this.forgeModules)||[])'
         b"if(dep.targets.length===1)this.queue.delete(dep.id);"
@@ -104,23 +121,25 @@ _BLOCKS_EDITS = (
         b"this.queue.add(t.id);continue}t.functions.backend",
         b"this.queue.add(t.id);continue}"
         b"if(isModuleInput||restoresModules)this.forgeModulesEdited=true;"
-        # The displayed preset is still tentative during its chained validation.
-        # Only that success callback has a failure handler restoring both fields.
-        b'const validating=this.forgeModules!=null&&e.type==="fn"&&!t.outputs.length&&'
-        b"t.inputs.includes(this.forgeModules)&&t.inputs.includes(e.target_id)&&"
-        b'this.client.config.components.some(c=>c.id===e.target_id&&c.props.elem_id==="forge_ui_preset")&&'
-        b'this.dependencies_by_event.get("change-"+e.target_id)?.some(d=>d.get_triggers().success.includes(t.id))&&'
-        b"t.get_triggers().failure.some(id=>{const out=this.dependencies_by_fn.get(id)?.outputs;"
-        b"return out?.includes(this.forgeModules)&&out.includes(e.target_id)});"
-        b'const field=(restoresModules||validating)&&(document.getElementById("forge_model_details")||'
+        b'const field=restoresModules&&(document.getElementById("forge_model_details")||'
         b'document.getElementById("setting_sd_modules"));'
         b"const hold=field&&(!field.inert||field.forgeRestores);"
         b"if(hold){field.forgeRestores=(field.forgeRestores||0)+1;field.inert=true}"
+        # Reserve a place before gathering inputs, then wait before submitting.
+        # The promise also identifies the latest preset edit across a recovery.
+        b"const previous=restoresModules&&this.forgeRestore;let release;"
+        b"if(restoresModules)this.forgeRestore=new Promise(done=>release=done);"
+        b"if(presetInput)this.forgePresetEdit=this.forgeRestore;"
+        b"const edit=this.forgePresetEdit;"
         b"try{t.functions.backend",
     ),
     (
+        b"}=t.get_triggers();try{let E=null;",
+        b"}=t.get_triggers();if(previous)await previous;try{let E=null;",
+    ),
+    (
         b"}}}}create(e){const i=new Map",
-        b"}}finally{if(hold&&--field.forgeRestores===0){field.inert=false;delete field.forgeRestores}}"
+        b"}}finally{release?.(previous);if(hold&&--field.forgeRestores===0){field.inert=false;delete field.forgeRestores}}"
         b"}}}create(e){const i=new Map",
     ),
 )
@@ -130,7 +149,7 @@ _MODULE_INPUT_ASSETS = (
         "multiselect",
         "Index-B9iPztGM.js",
         "7a9deb0317c28bc1cd17fae79af0d222d3186cda410802ba840c142f2a0a24df",
-        _MULTISELECT_EDITS,
+        _DROPDOWN_EDITS,
     ),
     ("blocks", "Blocks-IWJfIfJH.js", "1f09b368cfae845a73452e3514724e89b07eb9769d20201b9a5db69f4f636b09", _BLOCKS_EDITS),
 )

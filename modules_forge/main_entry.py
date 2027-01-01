@@ -971,26 +971,33 @@ def forge_main_entry():
         ui_img2img_batch_size,
     ]
 
-    preset_change = ui_forge_preset.change(
-        on_preset_change,
+    def apply_preset(preset: str):
+        # The browser may already show the next preset when these updates arrive.
+        updates = on_preset_change(preset)
+        if len(updates) != len(output_targets):
+            raise ValueError("Incomplete UI preset")
+        checkpoint, modules, dtype = (update.get("value") for update in updates[:3])
+        if not isinstance(checkpoint, str) or not isinstance(modules, list) or dtype not in forge_unet_storage_dtype_options:
+            raise ValueError("Invalid checkpoint, additional modules or diffusion dtype in UI preset")
+        _load_presets(checkpoint, ui_vae.preprocess(modules), dtype, preset)
+        return updates
+
+    preset_load = ui_forge_preset.input(
+        apply_preset,
         inputs=[ui_forge_preset],
         outputs=output_targets,
+        trigger_mode="multiple",
         show_progress=False,
         **MODULE_SELECTION_QUEUE,
     )
-    preset_load = preset_change.success(
-        fn=_load_presets,
-        inputs=[ui_checkpoint, ui_vae, ui_forge_unet_dtype, ui_forge_preset],
-        show_progress=False,
-        **MODULE_SELECTION_QUEUE,
-    )
-    preset_load.success(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
-    preset_load.failure(
+    recovery = preset_load.failure(
         fn=recover_preset_ui,
         outputs=[ui_forge_preset, *output_targets],
         show_progress=False,
         **MODULE_SELECTION_QUEUE,
     )
+    for event in (preset_load, recovery):
+        event.success(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
     Context.root_block.load(on_preset_change, inputs=[ui_forge_preset], outputs=output_targets, queue=False, show_progress=False)
 
     refresh_model_loading_parameters()
@@ -1005,11 +1012,27 @@ def _load_presets(ui_checkpoint: str, ui_vae: list[str], ui_forge_unet_dtype: st
             raise ValueError("The selected checkpoint is not available; refresh the model list and reselect it")
 
         _module_setting_changes(resolved_modules, ui_forge_preset)
-        shared.opts.set("forge_preset", ui_forge_preset)
-        dtype_change(ui_forge_unet_dtype, ui_forge_preset, save=False, refresh=False)
-        _apply_loading_modules(resolved_modules, ui_forge_preset, save=False, refresh=False)
-        checkpoint_change(ui_checkpoint, ui_forge_preset, save=False, refresh=False)
-        shared.opts.save(shared.config_filename)
+        # Recovery reads these options. A failed write must not leave a tentative preset active.
+        keys = (
+            "forge_preset", "sd_model_checkpoint", f"forge_checkpoint_{ui_forge_preset}",
+            "forge_unet_storage_dtype", f"forge_unet_storage_dtype_{ui_forge_preset}",
+            "forge_additional_modules", f"forge_additional_modules_{ui_forge_preset}",
+        )
+        missing = object()
+        previous = {key: shared.opts.data.get(key, missing) for key in keys}
+        try:
+            shared.opts.set("forge_preset", ui_forge_preset)
+            dtype_change(ui_forge_unet_dtype, ui_forge_preset, save=False, refresh=False)
+            _apply_loading_modules(resolved_modules, ui_forge_preset, save=False, refresh=False)
+            checkpoint_change(ui_checkpoint, ui_forge_preset, save=False, refresh=False)
+            shared.opts.save(shared.config_filename)
+        except Exception:
+            for key, value in previous.items():
+                if value is missing:
+                    shared.opts.data.pop(key, None)
+                else:
+                    shared.opts.data[key] = value
+            raise
     refresh_model_loading_parameters()
 
 
@@ -1020,7 +1043,8 @@ def recover_preset_ui():
 
 
 def on_preset_change(preset: str):
-    assert preset is not None
+    if not preset:
+        raise ValueError("Select a UI preset")
 
     if use_shift(preset):
         d_args = {"visible": getattr(shared.opts, f"{preset}_show_shift", True), "label": "Shift"}
