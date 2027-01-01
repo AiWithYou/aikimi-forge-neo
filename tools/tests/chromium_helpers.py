@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
@@ -326,6 +326,24 @@ class CdpPage:
         return False
 
 
+def _cleanup_profile(profile: tempfile.TemporaryDirectory, owned_windows_job: bool) -> None:
+    deadline = None
+    while True:
+        try:
+            return profile.cleanup()
+        except OSError as error:
+            if not owned_windows_job or getattr(error, "winerror", None) != 32:
+                raise
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + 0.25
+            if now >= deadline:
+                raise
+            time.sleep(min(0.01, deadline - now))
+            if time.monotonic() >= deadline:
+                raise
+
+
 @contextmanager
 def cdp_page(
     chromium: str,
@@ -336,10 +354,12 @@ def cdp_page(
     deadline: float | None = None,
 ):
     debugging_port = reserve_local_port()
-    with (
-        tempfile.TemporaryDirectory(prefix="forge-test-chrome-") as profile,
-        tempfile.TemporaryFile() as stderr,
-    ):
+    with ExitStack() as stack:
+        profile = tempfile.TemporaryDirectory(prefix="forge-test-chrome-")
+        owned_windows_job = False
+        # Retry only profile removal so a successful retry cannot suppress a Job or port failure.
+        stack.callback(lambda: _cleanup_profile(profile, owned_windows_job))
+        stderr = stack.enter_context(tempfile.TemporaryFile())
         command = [
             chromium,
             "--headless=new",
@@ -352,7 +372,7 @@ def cdp_page(
             "--no-first-run",
             "--no-default-browser-check",
             f"--window-size={window_size}",
-            f"--user-data-dir={profile}",
+            f"--user-data-dir={profile.name}",
             f"--remote-debugging-port={debugging_port}",
             "--remote-allow-origins=*",
             "about:blank",
@@ -422,11 +442,13 @@ def cdp_page(
             # Browser.close must remain available after the fixture deadline.
             if page is not None:
                 page.deadline = None
+            owned_windows_job = os.name == "nt" and callable(getattr(process, "close_tree", None))
             close_chromium(
                 process,
                 websocket=websocket,
                 close_browser=(lambda: page.send("Browser.close", timeout=2)) if page is not None else None,
                 owned_port=debugging_port,
+                **({"profile_flush_delay": 0} if owned_windows_job else {}),
             )
 
 
