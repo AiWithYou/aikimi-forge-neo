@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass
 
-from PIL import Image, ImageChops, ImageOps
+from PIL import ExifTags, Image, ImageChops, ImageOps, PngImagePlugin
 
 SOURCE = "https://huggingface.co/ausboss/Qwen-Image-2.1-Outpaint-LoRA"
 CHECKED_ON = "2026-09-26"
@@ -54,7 +54,18 @@ def normalize_image(image: Image.Image) -> Image.Image:
     try:
         result = ImageOps.exif_transpose(image)
         alpha = "A" in result.getbands() or "transparency" in result.info
-        return result.convert("RGBA" if alpha else "RGB")
+        mode = "RGBA" if alpha else "RGB"
+        # Upright images already have an independent copy. Plugins may reuse pixels,
+        # and a rotation can leave cached EXIF out of sync with the rewritten metadata.
+        if (
+            type(image) in (Image.Image, PngImagePlugin.PngImageFile)
+            and type(result) is Image.Image
+            and result is not image
+            and result.mode == mode
+            and image.getexif().get(ExifTags.Base.Orientation, 1) == 1
+        ):
+            return result
+        return result.convert(mode)
     except (OSError, SyntaxError) as exc:
         raise ValueError("画像を読み込めません。アップロードし直してください。") from exc
 
