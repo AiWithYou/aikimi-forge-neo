@@ -77,6 +77,8 @@ def BlockContext_init(self, *args, **kwargs):
 
 def Blocks_get_config_file(self, *args, **kwargs):
     config = original_Blocks_get_config_file(self, *args, **kwargs)
+    if hasattr(self, "forge_restore_ids"):
+        config["forge_restore_ids"] = self.forge_restore_ids
 
     for comp_config in config["components"]:
         if "example_inputs" in comp_config:

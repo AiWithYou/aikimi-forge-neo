@@ -353,25 +353,182 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertEqual(self.opts.forge_additional_modules, [str(path.resolve())])
         self.assertEqual(result["value"], [dict(result["choices"])[path.name]])
 
-    def test_latest_module_input_and_explicit_restores_use_one_serial_queue(self):
+    def preset_events(self):
+        self.enterContext(mock.patch.object(self.ui, "refresh_model_loading_parameters"))
         with (
             self.ui.gr.Blocks() as block,
-            mock.patch.object(self.ui, "refresh_model_loading_parameters"),
             mock.patch.object(self.ui, "get_a1111_ui_component", side_effect=lambda *_: self.ui.gr.Textbox()),
         ):
             self.addCleanup(block.close)
             self.ui.make_checkpoint_manager_ui()
             self.ui.forge_main_entry()
-        events = [event for event in block.fns.values() if event.fn]
+        return block, next(e for e in block.fns.values() if e.queue and e.inputs == [self.ui.ui_forge_preset])
+
+    def test_latest_module_input_and_explicit_restores_use_one_serial_queue(self):
+        block, preset = self.preset_events()
+        events = list(block.fns.values())
         save = next(event for event in events if event.fn is self.ui.modules_from_input)
         self.assertEqual(save.trigger_mode, "always_last")
         button = next(component for component in block.blocks.values() if component.elem_id == "forge_refresh_checkpoint")
         refresh = next(event for event in events if (button._id, "click") in event.targets)
-        preset = next(event for event in events if (self.ui.ui_forge_preset._id, "change") in event.targets)
-        for event in (save, refresh, preset, next(event for event in events if event.fn is self.ui._load_presets)):
+        self.assertEqual(preset.targets, [(self.ui.ui_forge_preset._id, "input")])
+        self.assertEqual(preset.trigger_mode, "multiple")
+        self.assertFalse(any((self.ui.ui_forge_preset._id, "change") in e.targets for e in events))
+        (failure,) = (e for e in events if e.trigger_after == preset._id and e.trigger_only_on_failure)
+        self.assertIs(failure.fn, self.ui.recover_preset_ui)
+        self.assertEqual(block.forge_restore_ids, [refresh._id, preset._id, failure._id])
+        initial = next(e for e in events if e.fn is self.ui.on_preset_change and (block._id, "load") in e.targets)
+        self.assertEqual(preset.outputs, initial.outputs)
+        self.assertNotIn(self.ui.ui_forge_preset, preset.outputs)
+        self.assertEqual(failure.outputs, [self.ui.ui_forge_preset, *initial.outputs])
+        for parent in (preset, failure):
+            (success,) = (e for e in events if e.trigger_after == parent._id and e.trigger_only_on_success)
+            self.assertIsNone(success.fn)
+            self.assertEqual(success.js, "clickLoraRefresh")
+        initial.fn("xl")
+        failure.fn()
+        self.assertEqual(self.opts.save_calls, [])
+        for event in (save, refresh, preset, failure):
             self.assertTrue(event.queue)
             self.assertEqual(event.concurrency_id, save.concurrency_id)
             self.assertEqual(event.concurrency_limit, 1)
+
+    def test_manual_preset_saves_the_displayed_values_in_the_input_callback(self):
+        installed = self.root / "models/VAE/chosen.safetensors"
+        installed.parent.mkdir(parents=True)
+        installed.touch()
+        self.opts.data.update(
+            forge_checkpoint_krea="other.safetensors",
+            forge_additional_modules_krea=[str(installed.resolve())],
+            forge_unet_storage_dtype_krea="float8-e4m3fn",
+            krea_t2i_step=0,
+            krea_i2i_batch_size=3,
+        )
+        _, preset = self.preset_events()
+        expected = self.ui.on_preset_change("krea")
+        with mock.patch.object(self.ui, "on_preset_change", wraps=self.ui.on_preset_change) as read:
+            result = preset.fn("krea")
+        self.assertEqual(self.opts.save_calls, ["config.json"])
+        read.assert_called_once_with("krea")
+        self.assertEqual(result, expected)
+        self.assertEqual(self.opts.data["forge_preset"], "krea")
+        self.assertEqual(self.opts.data["sd_model_checkpoint"], os.path.abspath(expected[0]["value"]))
+        self.assertEqual(self.opts.forge_additional_modules, self.ui.resolve_loading_modules(expected[1]["value"]))
+        self.assertEqual(self.opts.forge_unet_storage_dtype, expected[2]["value"])
+
+    def test_manual_preset_rejects_incomplete_or_invalid_updates_before_any_setting_changes(self):
+        _, preset = self.preset_events()
+        self.opts.set_calls.clear()
+        updates = self.ui.on_preset_change("krea")
+        with mock.patch.object(self.ui, "on_preset_change", return_value=updates[:-1]), self.assertRaises(ValueError):
+            preset.fn("krea")
+        for index, bad_values in enumerate(((None, "missing"), (None, ["module:stale"]), (None, "invalid"))):
+            for update in (self.ui.gr.skip(), *(self.ui.gr.update(value=v) for v in bad_values)):
+                invalid = updates.copy()
+                invalid[index] = update
+                with (
+                    self.subTest(index=index, update=update),
+                    mock.patch.object(self.ui, "on_preset_change", return_value=invalid),
+                    self.assertRaises(ValueError),
+                ):
+                    preset.fn("krea")
+        with self.assertRaises(ValueError):
+            preset.fn(None)
+        self.assertEqual(self.opts.set_calls, [])
+        self.assertEqual(self.opts.save_calls, [])
+
+    def test_remote_preset_requires_registered_module_ids_even_for_installed_names(self):
+        path = self.root / "models/VAE/chosen.sft"
+        path.parent.mkdir(parents=True)
+        path.touch()
+        self.opts.data["forge_additional_modules_krea"] = [str(path.resolve())]
+        self.ui.shared.cmd_opts.webui_is_non_local = True
+        _, preset = self.preset_events()
+        updates = self.ui.on_preset_change("krea")
+        updates[1]["value"] = [path.name]
+        with mock.patch.object(self.ui, "on_preset_change", return_value=updates), self.assertRaises(self.ui.gr.Error):
+            preset.fn("krea")
+        self.assertEqual(self.opts.save_calls, [])
+        preset.fn("krea")
+        self.assertEqual(self.opts.forge_additional_modules, [str(path.resolve())])
+
+    def test_failed_preset_save_recovers_previous_settings_but_a_late_refresh_error_keeps_the_save(self):
+        del self.opts.forge_preset, self.opts.sd_model_checkpoint
+        self.opts.data.update(
+            forge_preset="xl", sd_model_checkpoint="model.safetensors", forge_checkpoint_krea="other.safetensors",
+        )
+        _, preset = self.preset_events()
+        before = self.opts.data.copy()
+        with mock.patch.object(self.opts, "save", side_effect=OSError("read-only")), self.assertRaises(OSError):
+            preset.fn("krea")
+        self.assertEqual(self.opts.data, before)
+        self.assertEqual(self.ui.recover_preset_ui()[0]["value"], "xl")
+
+        def fail_refresh(*, refresh=True):
+            if refresh:
+                raise RuntimeError("reload")
+
+        self.ui.refresh_model_loading_parameters.side_effect = fail_refresh
+        with self.assertRaisesRegex(RuntimeError, "reload"):
+            preset.fn("krea")
+        self.assertEqual(self.opts.save_calls, ["config.json"])
+        self.assertEqual(self.ui.recover_preset_ui()[0]["value"], "krea")
+
+    def test_preset_checks_effective_values_when_an_option_callback_rejects_a_change(self):
+        from tools.tests.test_api_public_state import load_isolated_options_module
+
+        options = load_isolated_options_module()
+        defaults = {
+            "forge_preset": "xl",
+            "sd_model_checkpoint": "model.safetensors",
+            "forge_checkpoint_krea": "model.safetensors",
+            "forge_unet_storage_dtype": "Automatic",
+            "forge_unet_storage_dtype_krea": "Automatic",
+            "forge_additional_modules": ["old.sft"],
+            "forge_additional_modules_krea": ["old.sft"],
+        }
+        for key in defaults:
+            for explicit in (True, False):
+                labels = {k: options.OptionInfo(v) for k, v in defaults.items()}
+                labels[key].onchange = mock.Mock(side_effect=ValueError("rejected"))
+                opts = options.Options(labels, restricted_opts=set())
+                if not explicit:
+                    opts.data.clear()
+                before = opts.data.copy()
+                with (
+                    self.subTest(key=key, explicit=explicit),
+                    mock.patch.object(self.ui.shared, "opts", opts),
+                    mock.patch.object(options.errors, "display"),
+                    mock.patch.object(opts, "save") as save,
+                    mock.patch.object(self.ui, "refresh_model_loading_parameters"),
+                ):
+                    with self.assertRaises(ValueError):
+                        self.ui._load_presets("other.safetensors", [], "float8-e4m3fn", "krea")
+                    labels[key].onchange.assert_called_once()
+                    save.assert_not_called()
+                    self.assertEqual(opts.data, before)
+
+    def test_preset_callback_cannot_mutate_the_expected_or_previous_module_list(self):
+        previous = ["old.sft"]
+        self.opts.data["forge_additional_modules"] = previous
+        self.opts.data["forge_additional_modules_krea"] = ["other.sft"]
+        original_set = self.opts.set
+
+        def mutate(key, value):
+            result = original_set(key, value)
+            if key == "forge_additional_modules":
+                previous.clear()
+                value.append("unexpected.sft")
+            return result
+
+        with (
+            mock.patch.object(self.opts, "set", side_effect=mutate),
+            mock.patch.object(self.ui, "refresh_model_loading_parameters"),
+            self.assertRaises(ValueError),
+        ):
+            self.ui._load_presets("other.safetensors", [], "Automatic", "krea")
+        self.assertEqual(self.opts.forge_additional_modules, ["old.sft"])
+        self.assertEqual(self.opts.save_calls, [])
 
     def test_frozen_module_change_cannot_partially_apply_a_preset(self):
         installed = self.root / "models" / "VAE" / "chosen.safetensors"
@@ -1498,9 +1655,6 @@ class AdditionalModuleIdentityTests(unittest.TestCase):
 
         self.assertEqual(updates[0]["value"], "anima")
         self.assertEqual(updates[1]["value"], "model.safetensors")
-        source = MAIN_ENTRY.read_text(encoding="utf-8")
-        self.assertIn("preset_load.failure(", source)
-        self.assertIn("outputs=[ui_forge_preset, *output_targets]", source)
 
     def test_unique_legacy_values_migrate_once_but_ambiguous_values_do_not(self):
         with TemporaryDirectory() as directory:
