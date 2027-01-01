@@ -302,7 +302,19 @@ def process_network_files(names: list[str] | None = None):
         metadata = prefetch("safetensors-metadata", list(safetensors)) or {}
         addnet = [key for key, path in safetensors.items() if not has_current_embedded_hash(metadata.get(key), path)]
         regular = [key for key in filenames if key not in safetensors]
-        sha256_entries = prefetch("hashes-addnet", addnet) or {}
+        if addnet and all(metadata.get(key, ...) is None for key in addnet):
+            # Newly read headers may supply every hash. Share one batch if any do not.
+            addnet_entries = None
+
+            def deferred_addnet(key):
+                nonlocal addnet_entries
+                if addnet_entries is None:
+                    addnet_entries = prefetch("hashes-addnet", addnet) or {}
+                return addnet_entries.get(key, ...)
+
+            sha256_entries = dict.fromkeys(addnet, deferred_addnet)
+        else:
+            sha256_entries = prefetch("hashes-addnet", addnet) or {}
         sha256_entries.update(prefetch("hashes", regular) or {})
 
     flush_metadata = getattr(network.NetworkOnDisk, "flush_metadata", None)
