@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import gradio as gr
 from PIL import Image
@@ -198,13 +198,13 @@ class CheckpointEditorTests(unittest.TestCase):
         moved = self.root / "moved"
         unrelated = []
 
-        def change_folder(name, item, check, temporary, output, stamp):
+        def change_folder(name, item, check, temporary, output, stamp, registry):
             self.a.parent.rename(moved)
             other = Path(temporary)
             other.parent.mkdir(parents=True)
             other.write_bytes(b"unrelated")
             unrelated.append(other)
-            replace(name, item, check, temporary, output, stamp)
+            replace(name, item, check, temporary, output, stamp, registry)
 
         for event in (self.preview, self.save):
             with self.subTest(action=event["fn"].__name__), patch.object(self.editor, "_replace", change_folder):
@@ -549,6 +549,40 @@ class CheckpointEditorTests(unittest.TestCase):
                         self.assertEqual(self.files(), self.before)
                         self.page.lister.update_file_entry.assert_not_called()
                         self.assertFalse(lock.locked())
+
+    def test_publication_wait_cannot_commit_overwritten_temporary_bytes(self):
+        form = self.open(self.a)
+        locks = self.editor._write_output.__globals__
+        for event, ext, wait_for_save in ((self.save, ".json", False), (self.preview, ".png", False), (self.preview, ".png", True)):
+            expected = []
+
+            def overwrite(*_, expected=expected):
+                (pending,) = self.a.parent.glob(".aikimi-*")
+                stamp = pending.stat()
+                expected.append(pending.read_bytes())
+                pending.write_bytes(b"?" * stamp.st_size)
+                os.utime(pending, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+            lock = MagicMock()
+            lock.acquire.side_effect = [False, True]
+            lock.__enter__.side_effect = overwrite
+            wait = patch.dict(locks, _save_lock=lock) if wait_for_save else patch.object(self.models, "_checkpoint_lock", lock)
+            with self.subTest(ext=ext, wait_for_save=wait_for_save), wait:
+                self.submit(event, form, self.a)
+                self.assertEqual(self.a.with_suffix(ext).read_bytes(), expected[0])
+                self.assertFalse(list(self.a.parent.glob(".aikimi-*")))
+
+    def test_two_different_busy_locks_cannot_prolong_the_retry(self):
+        form = self.open(self.a)
+        save, publish = MagicMock(), MagicMock()
+        save.acquire.side_effect = [False, True]
+        publish.acquire.return_value = False
+        with patch.dict(self.editor._write_output.__globals__, _save_lock=save), patch.object(self.models, "_checkpoint_lock", publish):
+            with self.assertRaises(gr.Error):
+                self.submit(self.preview, form, self.a)
+        save.__enter__.assert_called_once()
+        publish.__enter__.assert_not_called()
+        self.assertEqual(self.files(), self.before)
 
     def test_stale_sidecar_does_not_even_stage_the_notes(self):
         import tempfile

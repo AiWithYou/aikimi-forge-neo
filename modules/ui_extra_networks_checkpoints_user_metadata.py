@@ -172,42 +172,50 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         return registry
 
     def _write_output(self, name, item, check, destination, write):
-        check(destination, final=False)
-        original = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="wb", prefix=".aikimi-", suffix=destination.suffix, dir=destination.parent, delete=False) as file:
-                temporary = Path(file.name)
-                original = os.fstat(file.fileno())
-                write(file)
-                file.flush()
-                stamp = os.fstat(file.fileno())
-            with _save_lock:
-                self._replace(name, item, check, temporary, destination, stamp)
-        except BaseException:
-            # A moved directory can leave an unrelated file at the old path.
-            if original is not None and original.st_ino:
-                with suppress(FileNotFoundError):
-                    if os.path.samestat(original, temporary.lstat()):
-                        temporary.unlink()
-            raise
-
-    def _replace(self, name, item, check, temporary, destination, stamp):
-        lock = sd_models._checkpoint_lock
-        filename, preview = item.get("filename"), item.get("local_preview")
         registry = sd_models.checkpoints_list
         for attempt in range(2):
-            if check(destination) is not registry:
+            if check(destination, final=False) is not registry:
                 raise gr.Error("The checkpoint list changed. Reopen the editor.")
-            _check_temporary(temporary, stamp)
-            replace = _prepare_replacement(temporary, destination)
-            _check_temporary(temporary, stamp)
-            if lock.acquire(blocking=False):
-                break
-            if attempt:
-                raise gr.Error("The checkpoint list is changing. Reopen the editor.")
-            # Retry both the file checks and permission copy outside the lock.
-            with lock:
-                pass
+            original = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="wb", prefix=".aikimi-", suffix=destination.suffix, dir=destination.parent, delete=False) as file:
+                    temporary = Path(file.name)
+                    original = os.fstat(file.fileno())
+                    write(file)
+                    file.flush()
+                    stamp = os.fstat(file.fileno())
+                busy = _save_lock
+                if _save_lock.acquire(blocking=False):
+                    try:
+                        if self._replace(name, item, check, temporary, destination, stamp, registry):
+                            original = None
+                            return
+                    finally:
+                        _save_lock.release()
+                    busy = sd_models._checkpoint_lock
+                if attempt:
+                    raise gr.Error("The checkpoint is busy. Reopen the editor.")
+                # A wait can leave the same file with different bytes. Stage fresh output once.
+                with busy:
+                    pass
+                _check_temporary(temporary, stamp)
+            finally:
+                # A moved directory can leave an unrelated file at the old path.
+                if original is not None and original.st_ino:
+                    with suppress(FileNotFoundError):
+                        if os.path.samestat(original, temporary.lstat()):
+                            temporary.unlink()
+
+    def _replace(self, name, item, check, temporary, destination, stamp, registry):
+        lock = sd_models._checkpoint_lock
+        filename, preview = item.get("filename"), item.get("local_preview")
+        if check(destination) is not registry:
+            raise gr.Error("The checkpoint list changed. Reopen the editor.")
+        _check_temporary(temporary, stamp)
+        replace = _prepare_replacement(temporary, destination)
+        _check_temporary(temporary, stamp)
+        if not lock.acquire(blocking=False):
+            return False
         try:
             if (
                 registry is not sd_models.checkpoints_list or self.page.items.get(name) is not item
@@ -215,6 +223,7 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             ):
                 raise gr.Error("The checkpoint list changed. Reopen the editor.")
             replace(temporary, destination)
+            return True
         finally:
             lock.release()
 
