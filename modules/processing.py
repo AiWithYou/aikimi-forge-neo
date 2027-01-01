@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import random
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -860,7 +861,9 @@ def create_infotext(p: "StableDiffusionProcessing", all_prompts, all_seeds, all_
     return f"{prompt_text}{negative_prompt_text}\n{generation_params_text}".strip()
 
 
+model_cache_lock = threading.Lock()
 need_global_unload = False
+pending_prompt_hash: str | None = None
 
 
 def _release_refiner_sampler(p: StableDiffusionProcessing) -> bool:
@@ -874,16 +877,31 @@ def _release_refiner_sampler(p: StableDiffusionProcessing) -> bool:
 
 
 def manage_model_and_prompt_cache(p: StableDiffusionProcessing):
-    global need_global_unload
+    global need_global_unload, pending_prompt_hash
 
     _release_refiner_sampler(p)
     p.sd_model, just_reloaded = forge_model_reload()
 
-    if need_global_unload and not just_reloaded:
-        memory_management.unload_all_models()
-        p.clear_prompt_cache()
+    # Take only the requests already pending. UI changes during cleanup belong to the next run.
+    with model_cache_lock:
+        unload, prompt_hash = need_global_unload, pending_prompt_hash
+        need_global_unload = False
+        pending_prompt_hash = None
 
-    need_global_unload = False
+    if just_reloaded or not (unload or prompt_hash):
+        return
+
+    try:
+        # An API request may already have reloaded a different version.
+        if unload or prompt_hash != sd_models.model_data.forge_hash:
+            memory_management.unload_all_models()
+        # Even a page refresh can follow a LoRA replacement under the same name.
+        p.clear_prompt_cache()
+    except BaseException:
+        with model_cache_lock:
+            need_global_unload = need_global_unload or unload
+            pending_prompt_hash = pending_prompt_hash or prompt_hash
+        raise
 
 
 _overridden_modules: Optional[list[str]] = None

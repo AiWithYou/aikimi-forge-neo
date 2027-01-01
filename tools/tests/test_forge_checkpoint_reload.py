@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from modules.file_identity import cache_file_identity
 from modules_forge import local_assets
 from tools.tests.test_additional_module_identity import load_main_entry, stub_modules
+from tools.tests.test_runtime_efficiency import load_definitions
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -26,7 +27,11 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         self.root = Path(self.folder.name)
         self.enterContext(patch.object(local_assets, "LIBRARY", self.root / "library.json"))
         self.enterContext(patch.object(local_assets, "HASH_CACHE", self.root / "hashes.json"))
-        self.ui, self.opts, self.shared = load_main_entry()
+        self.ui, self.opts, self.shared = load_main_entry(case=self)
+        self.processing = self.ui.processing
+        self.processing.model_cache_lock = threading.Lock()
+        self.processing.need_global_unload = False
+        self.processing.pending_prompt_hash = None
         self.source = self.root / "checkpoint.ckpt"
         self.source.write_bytes(bytes(3 * 1024 * 1024))
         self.opts.sd_model_checkpoint = str(self.source)
@@ -127,37 +132,156 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         self.data.forge_loading_parameters.update(additional_modules=[str(component)], unet_storage_dtype=dtype)
         return component, dtype
 
-    def refresh(self):
-        tree = ast.parse((ROOT / "modules_forge/main_entry.py").read_text(encoding="utf-8"))
-        manager = next(node for node in tree.body if getattr(node, "name", None) == "make_checkpoint_manager_ui")
-        callback = next(node for node in manager.body if getattr(node, "name", None) == "refresh_model_list")
+    def build_header(self):
+        self.enterContext(stub_modules({"modules.sd_models": self.sd_models}))
+        self.enterContext(patch.object(self.ui.model_catalog, "ROOT", self.root))
+        self.ui.paths.models_path = str(self.root / "models")
+        self.sd_models.checkpoints_list = self.namespace["checkpoints_list"]
+        self.sd_models.checkpoint_choices = lambda current: [current]
 
         def rebuild():
             self.namespace["checkpoint_aliases"].clear()
             self.namespace["checkpoints_list"].clear()
             if self.source.is_file():
                 self.namespace["CheckpointInfo"](str(self.source)).register()
-            return [], []
 
-        scope = {
-            "refresh_models": rebuild,
-            "shared": self.shared,
-            "gr": self.ui.gr,
-            "header_module_selection": self.ui.header_module_selection,
-            "preset_checkpoint_selection": lambda _preset: {"choices": [], "value": str(self.source)},
-            "refresh_model_loading_parameters": self.ui.refresh_model_loading_parameters,
-        }
-        exec(  # noqa: S102 - invoke the real refresh callback without constructing GPU components
-            compile(ast.Module(body=[callback], type_ignores=[]), str(ROOT / "modules_forge/main_entry.py"), "exec"),
-            scope,
+        self.scan = self.ui.shared_items.refresh_checkpoints = Mock(side_effect=rebuild)
+        self.json = self.enterContext(patch.object(self.ui, "print_json"))
+        self.log = self.enterContext(patch.object(self.ui, "logger"))
+        with self.ui.gr.Blocks() as block:
+            self.ui.make_checkpoint_manager_ui()
+        self.addCleanup(block.close)
+        self.page_load = next(event.fn for event in block.fns.values() if (block._id, "load") in event.targets)
+        self.refresh = self.ui._event_refresh.fn
+
+    def prepare_loaded_model(self):
+        self.build_header()
+        load_definitions(
+            "modules/processing.py", {"_release_refiner_sampler", "manage_model_and_prompt_cache"}, vars(self.processing)
         )
-        modules = ModuleType("modules")
-        modules.sd_models = self.sd_models
-        with (
-            stub_modules({"modules": modules, "modules.sd_models": self.sd_models}),
-            patch.object(self.ui, "print_json"),
+        self.processing.forge_model_reload = self.reload
+        self.processing.memory_management = Mock()
+        self.processing.sd_models = self.sd_models
+        self.unload = self.processing.memory_management.unload_all_models
+        self.request = SimpleNamespace(clear_prompt_cache=Mock())
+        self.data.forge_loading_parameters = self.ui.model_loading_parameters(self.info)
+        self.reload()
+
+    def generate(self):
+        self.processing.manage_model_and_prompt_cache(self.request)
+
+    def test_reopening_page_rescans_and_only_clears_conditioning_on_next_generation(self):
+        self.prepare_loaded_model()
+        previous = self.info
+        for _ in range(4):
+            self.page_load()
+            params = self.data.forge_loading_parameters
+            self.assertIsNot(params["checkpoint_info"], previous)
+            previous = params["checkpoint_info"]
+            self.assertNotIn("file_identity", params)
+        self.generate()
+        self.generate()
+        self.assertEqual(self.scan.call_count, 4)
+        self.assertEqual(len(self.calls), 1)
+        self.unload.assert_not_called()
+        self.request.clear_prompt_cache.assert_called_once_with()
+        self.log.info.assert_not_called()
+        self.json.assert_not_called()
+
+    def test_page_load_never_carries_file_identity_into_the_next_generation(self):
+        self.prepare_loaded_model()
+        self.page_load()
+        self.rewrite_outside_legacy_hash(self.source)
+        self.generate()
+        self.assertEqual(len(self.calls), 2)
+        self.unload.assert_not_called()
+        self.request.clear_prompt_cache.assert_not_called()
+
+    def test_direct_reload_cannot_transfer_a_pending_page_refresh_to_different_weights(self):
+        self.prepare_loaded_model()
+        for reopen in (False, True):
+            with self.subTest(reopen=reopen):
+                self.page_load()
+                self.source.write_bytes(b"replacement" if reopen else b"new")
+                self.assertTrue(self.reload()[1])  # API model check before the next generation
+                if reopen:
+                    self.page_load()
+                self.generate()
+                self.unload.assert_called_once_with()
+                self.unload.reset_mock()
+
+    def test_page_load_requires_matching_effective_settings_and_a_healthy_load_key(self):
+        self.prepare_loaded_model()
+        loaded = self.data.forge_loading_parameters
+        other = SimpleNamespace(filename=str(self.root / "other" / self.source.name))
+        for change in (
+            dict(checkpoint_info=other), dict(additional_modules=["other.ckpt"]),
+            dict(unet_storage_dtype="nf4"), dict(online_lora=True), dict(file_identity=None),
         ):
-            return scope["refresh_model_list"]()
+            with self.subTest(change=change):
+                previous = dict(loaded, **change)
+                self.data.forge_loading_parameters = previous
+                self.data.forge_hash = str(previous)
+                self.processing.need_global_unload = False
+                self.page_load()
+                self.assertTrue(self.processing.need_global_unload)
+        self.data.forge_hash = str(loaded)
+        for state in (
+            dict(forge_loading=True), dict(last_load_error="failed"), dict(forge_hash=""), dict(forge_hash="other"),
+        ):
+            with self.subTest(state=state), patch.multiple(self.data, **state):
+                self.data.forge_loading_parameters = loaded
+                self.processing.need_global_unload = False
+                self.page_load()
+                self.assertTrue(self.processing.need_global_unload)
+
+    def test_second_page_load_rechecks_the_pending_model_and_keeps_lora_warning(self):
+        self.opts.forge_unet_storage_dtype = "Automatic (fp16 LoRA)"
+        self.prepare_loaded_model()
+        self.page_load()
+        self.log.warning.assert_called_once()
+        self.assertFalse(self.processing.need_global_unload)
+        self.data.forge_hash = "different model"
+        self.page_load()
+        self.assertTrue(self.processing.need_global_unload)
+
+    def test_explicit_refresh_survives_page_load_and_requests_during_prompt_cleanup(self):
+        self.prepare_loaded_model()
+        self.page_load()
+        self.refresh()
+        self.page_load()
+
+        def refresh_during_clear():
+            self.assertFalse(self.processing.model_cache_lock.locked())
+            self.refresh()
+
+        self.request.clear_prompt_cache.side_effect = refresh_during_clear
+        self.generate()
+        self.request.clear_prompt_cache.side_effect = None
+        self.generate()
+        self.assertEqual(self.unload.call_count, 2)
+        self.assertEqual(self.request.clear_prompt_cache.call_count, 2)
+
+    def test_failed_prompt_cleanup_retries_without_losing_a_new_full_request(self):
+        self.prepare_loaded_model()
+        self.page_load()
+        self.request.clear_prompt_cache.side_effect = RuntimeError("retry")
+        with self.assertRaisesRegex(RuntimeError, "retry"):
+            self.generate()
+        self.unload.assert_not_called()
+        self.assertEqual(self.processing.pending_prompt_hash, self.data.forge_hash)
+
+        def request_refresh_and_fail():
+            self.refresh()
+            raise RuntimeError("retry")
+
+        self.request.clear_prompt_cache.side_effect = request_refresh_and_fail
+        with self.assertRaisesRegex(RuntimeError, "retry"):
+            self.generate()
+        self.request.clear_prompt_cache.side_effect = None
+        self.generate()
+        self.unload.assert_called_once_with()
+        self.assertEqual(self.request.clear_prompt_cache.call_count, 3)
 
     def install_loader(self, release):
         loader = ModuleType("backend.loader")
@@ -370,6 +494,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     def test_deleted_selected_file_refresh_clears_state_and_load_is_explicit_error(self):
+        self.build_header()
         self.reload()
         self.source.unlink()
         self.refresh()
@@ -380,6 +505,7 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     def test_refresh_replaces_stale_checkpoint_record(self):
+        self.build_header()
         self.refresh()
         refreshed = self.data.forge_loading_parameters["checkpoint_info"]
         self.assertIsNot(refreshed, self.info)
