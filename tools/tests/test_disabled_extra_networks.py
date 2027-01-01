@@ -101,15 +101,74 @@ class DisabledExtraNetworkTests(unittest.TestCase):
         self.assertEqual(self.samples, [(False, 0, 0), (True, 1, 1), (False, 0, 0)])
 
     def test_script_can_disable_further_activation_during_hires_precomputation(self):
-        p = self.request(disabled=False)
+        p = self.request(disabled=False, hr_prompt="dog<lora:Y:1>")
+        second = self.saved.shallow_copy()
+        second.unet, second.clip = copy(self.saved.unet), 2
+
+        def activate(p, items):
+            name = items[0].positional[0]
+            state = second if name == "Y" else self.saved
+            self.model.forge_objects.unet, self.model.forge_objects.clip = state.unet, state.clip
+            self.model.forge_objects_after_applying_lora = state
+            self.model.current_lora_hash = name
+            self.model._applied_lora_targets = [name]
 
         def after_activation(p, **kw):
             if self.network.activate.call_count == 2:
                 p.disable_extra_networks = True
 
+        self.network.activate.side_effect = activate
         p.scripts.after_extra_networks_activate = after_activation
         self.generate(p)
         self.assertEqual(self.network.activate.call_count, 2)
+        self.assertEqual(self.samples, [(True, 1, 1)] * 2)
+        self.assertIs(self.model.forge_objects_after_applying_lora, self.saved)
+        self.assertEqual(self.model.current_lora_hash, "X")
+        self.assertEqual(self.model._applied_lora_targets, ["X"])
+
+    def test_hires_activation_switch_preserves_the_script_patch(self):
+        p = self.request(disabled=False)
+        patch = self.saved.shallow_copy()
+        patch.unet, patch.clip = copy(self.saved.unet), 3
+
+        def after_activation(p, **kw):
+            if self.network.activate.call_count == 2:
+                self.model.forge_objects_after_applying_lora = patch
+                p.disable_extra_networks = True
+
+        p.scripts.after_extra_networks_activate = after_activation
+        self.generate(p)
+        self.assertEqual(self.samples, [(False, 3, 3)] * 2)
+        self.assertIs(self.model.forge_objects_after_applying_lora, patch)
+
+    def test_api_reenabled_then_disabled_by_hires_activation(self):
+        for activation in (2, 4):
+            with self.subTest(activation=activation):
+                self.samples.clear()
+                self.network.activate.reset_mock()
+                p = self.request()
+                p.scripts.setup_scripts = lambda p, **kw: setattr(p, "disable_extra_networks", False)
+
+                def after_activation(p, activation=activation, **kw):
+                    if self.network.activate.call_count == activation:
+                        p.disable_extra_networks = True
+
+                p.scripts.after_extra_networks_activate = after_activation
+                p.scripts.before_hr = lambda p: setattr(p, "disable_extra_networks", False)
+                self.generate(p)
+                self.assertEqual(self.network.activate.call_count, activation)
+                first = (False, 0, 0) if activation == 2 else (True, 1, 1)
+                self.assertEqual(self.samples, [first, (False, 0, 0)])
+
+    def test_before_hr_switch_does_not_mix_a_previous_lora_with_prepared_conditions(self):
+        for initial in (True, False):
+            with self.subTest(disabled=initial):
+                self.samples.clear()
+                p = self.request(disabled=initial, prompt="cat")
+                p.scripts.before_hr = lambda p, initial=initial: setattr(p, "disable_extra_networks", not initial)
+                self.generate(p)
+                value = int(not initial)
+                self.assertEqual(self.samples, [(not initial, value, value)] * 2)
 
     def test_reenabled_hires_does_not_use_disabled_precomputed_conditions(self):
         p = self.request()

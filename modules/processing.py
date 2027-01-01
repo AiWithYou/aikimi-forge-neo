@@ -288,10 +288,12 @@ class StableDiffusionProcessing:
     latents_after_sampling = []
     pixels_after_sampling = []
 
-    def _reset_forge_objects(self):
+    def _reset_forge_objects(self, disabled=None):
         model = self.sd_model
+        if disabled is None:
+            disabled = self.disable_extra_networks
         # A script disabling activation may have supplied its own patches.
-        if self._api_disable_extra_networks and self.disable_extra_networks:
+        if self._api_disable_extra_networks and disabled:
             model.forge_objects = model.forge_objects_original.shallow_copy()
         else:
             model.forge_objects = model.forge_objects_after_applying_lora.shallow_copy()
@@ -1746,12 +1748,13 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         # GC now before running the next img2img to prevent running out of memory
         devices.torch_gc()
 
-        self._prepare_hr_pass_conds()
+        disabled = self._prepare_hr_pass_conds()
 
         if self.scripts is not None:
             self.scripts.before_hr(self)
 
-        self._reset_forge_objects()
+        # A before_hr toggle must not change weights under prepared conditions.
+        self._reset_forge_objects(disabled)
         apply_token_merging(self.sd_model, self.get_token_merging_ratio(for_hr=True))
 
         if self.scripts is not None:
@@ -1822,7 +1825,11 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         if not self.disable_extra_networks:
             with devices.autocast():
                 extra_networks.activate(self, networks)
+            if self._api_disable_extra_networks and self.disable_extra_networks:
+                self.hr_c = self.hr_uc = None
+                self._reset_forge_objects()
 
+        disabled = self.disable_extra_networks
         with devices.autocast():
             self.calculate_hr_conds(networks)
 
@@ -1833,6 +1840,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         if use_firstpass and not self.disable_extra_networks:
             with devices.autocast():
                 extra_networks.activate(self, self.hr_extra_network_data)
+        return disabled
 
     def calculate_hr_conds(self, extra_network_data=None):
         lora_hash = getattr(shared.sd_model, "current_lora_hash", "")
@@ -1865,6 +1873,53 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
         self.hr_c = self.get_conds_with_caching(prompt_parser.get_multicond_learned_conditioning, hr_prompts, self.firstpass_steps, [self.cached_hr_c, self.cached_c], extra_network_data, total_steps)
         self.hr_conds_lora_hash = lora_hash
 
+    def _activate_for_hr_precomputation(self):
+        if self.scripts is None or self.firstpass_image is not None:
+            extra_networks.activate(self, self.hr_extra_network_data)
+            return
+
+        # The Hires activation mutates active UNet/CLIP and replaces the saved
+        # weights. A hook can stop further activation, including the switch back.
+        import sys
+
+        model = self.sd_model
+        original = model.forge_objects_original
+        saved = model.forge_objects_after_applying_lora
+        active = model.forge_objects.shallow_copy()
+        lora_hash = model.current_lora_hash
+        targets = getattr(model, "_applied_lora_targets", None)
+        loaded = getattr(sys.modules.get("networks"), "loaded_networks", None)
+        first_networks = list(loaded) if loaded is not None else None
+        hashes = getattr(self, "lora_hashes", {}).copy()
+        info = self.extra_generation_params.get("Lora hashes")
+
+        def weights():
+            patched = model.forge_objects_after_applying_lora
+            return patched, *vars(patched).values(), model.current_lora_hash, getattr(model, "_applied_lora_targets", None)
+
+        applied = extra_networks.activate(self, self.hr_extra_network_data, before_scripts=weights)
+        if not self.disable_extra_networks:
+            return
+
+        # If the hook changed the model or supplied patches, keep its changes.
+        current = weights() if model is self.sd_model and model.forge_objects_original is original else ()
+        if applied and len(applied) == len(current) and all(a is b for a, b in zip(applied, current, strict=True)):
+            model.forge_objects = active
+            model.forge_objects_after_applying_lora = saved
+            model.current_lora_hash = lora_hash
+            model._applied_lora_targets = targets
+            if loaded is not None:
+                loaded[:] = first_networks
+            self.lora_hashes = hashes
+            if info is None:
+                self.extra_generation_params.pop("Lora hashes", None)
+            else:
+                self.extra_generation_params["Lora hashes"] = info
+            if not self._api_disable_extra_networks:
+                return
+        self._reset_forge_objects()
+        super().setup_conds()
+
     def setup_conds(self):
         if self.is_hr_pass:
             # if we are in hr pass right now, the call is being made from the refiner, and we don't need to setup firstpass cons or switch model
@@ -1884,12 +1939,16 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
             else:
                 first_hash = getattr(shared.sd_model, "current_lora_hash", "")
                 with devices.autocast():
-                    extra_networks.activate(self, self.hr_extra_network_data)
-
-                self.calculate_hr_conds()
+                    self._activate_for_hr_precomputation()
 
                 if self.disable_extra_networks:
+                    self._hr_conds_disabled = True
+                    if self._api_disable_extra_networks:
+                        self._reset_forge_objects()
+                    self.calculate_hr_conds(self.extra_network_data)
                     return
+
+                self.calculate_hr_conds()
                 with devices.autocast():
                     extra_networks.activate(self, self.extra_network_data)
 
