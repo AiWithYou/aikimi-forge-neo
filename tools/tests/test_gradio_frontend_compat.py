@@ -21,10 +21,11 @@ from modules.aikimi_security.gradio_file_guard import install_gradio_file_url_gu
 
 
 class GradioFrontendCompatibilityTests(unittest.TestCase):
-    def test_module_input_routes_serve_verified_assets_without_changing_the_wheel(self):
+    def test_edited_routes_serve_verified_assets_without_changing_the_wheel(self):
         module = gradio_frontend_compat
         directory = Path(gradio.__file__).resolve().parent / "templates/frontend/assets"
-        originals = {name: (directory / name).read_bytes() for name in ("Index-B9iPztGM.js", "Blocks-IWJfIfJH.js")}
+        names = ("Index-B9iPztGM.js", "Blocks-IWJfIfJH.js", "index-CTFdGFMX.js")
+        originals = {name: (directory / name).read_bytes() for name in names}
         client = TestClient(module.create_gradio_compatibility_app(module.build_patched_tabs_asset()))
         for filename, source in originals.items():
             with self.subTest(filename=filename):
@@ -41,21 +42,21 @@ class GradioFrontendCompatibilityTests(unittest.TestCase):
                 self.assertEqual(head.headers["content-length"], str(len(response.content)))
                 self.assertEqual(client.get(url, headers={"If-None-Match": etag}).status_code, 304)
 
-    def test_module_input_assets_reject_version_hash_and_snippet_drift(self):
+    def test_edited_assets_reject_version_hash_and_snippet_drift(self):
         module = gradio_frontend_compat
         directory = Path(gradio.__file__).resolve().parent / "templates/frontend/assets"
-        for _, filename, digest, edits in module._MODULE_INPUT_ASSETS:
+        for _, filename, digest, edits in (*module._MODULE_INPUT_ASSETS, ("svelte", *module._SVELTE_RUNTIME)):
             source = (directory / filename).read_bytes()
             with (
                 patch.object(gradio, "__version__", "6.18.0"),
                 self.assertRaises(module.GradioFrontendCompatibilityError),
             ):
-                module._build_module_input_asset(filename, digest, edits)
+                module._build_edited_asset(filename, digest, edits)
             with (
                 patch.object(Path, "read_bytes", return_value=source + b" "),
                 self.assertRaisesRegex(module.GradioFrontendCompatibilityError, "audited SHA-256"),
             ):
-                module._build_module_input_asset(filename, digest, edits)
+                module._build_edited_asset(filename, digest, edits)
             for snippet, _ in edits:
                 self.assertEqual(source.count(snippet), 1)
                 for copies in (0, 2):
@@ -67,12 +68,122 @@ class GradioFrontendCompatibilityTests(unittest.TestCase):
                             module.GradioFrontendCompatibilityError, "snippet was not found exactly once"
                         ),
                     ):
-                        module._build_module_input_asset(filename, hashlib.sha256(changed).hexdigest(), edits)
+                        module._build_edited_asset(filename, hashlib.sha256(changed).hexdigest(), edits)
 
     def test_prepared_app_can_render_startup_responses_without_orjson(self):
         app = gradio_frontend_compat.create_gradio_compatibility_app(gradio_frontend_compat.build_patched_tabs_asset())
         response = app.router.default_response_class({"ready": True, "text": "起動"})
         self.assertEqual(json.loads(response.body), {"ready": True, "text": "起動"})
+
+    def test_apptree_lookup_observes_svelte_effects_teardown_and_overlapping_batches(self):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node.js is required to execute the compiled Svelte runtime")
+        module = gradio_frontend_compat
+        directory = Path(gradio.__file__).resolve().parent / "templates/frontend/assets"
+        client = TestClient(module.create_gradio_compatibility_app(module.build_patched_tabs_asset()))
+        runtime = "index-CTFdGFMX.js"
+        sources = {}
+        for name in (module.APPTREE_ASSET_NAME, module.COMPONENT_STATE_ASSET_NAME, runtime):
+            response = client.get("/assets/" + name)
+            self.assertEqual(response.status_code, 200)
+            sources["./" + name] = response.content.decode()
+        sources["./index-tFQomdd2.js"] = (directory / "index-tFQomdd2.js").read_text(encoding="utf-8")
+        script = r"""
+            import assert from 'node:assert/strict';
+            import {SourceTextModule} from 'node:vm';
+            // Execute the served ES modules together. Only DOM and lazy component renders are stubbed.
+            Object.assign(globalThis, {
+                document:{createElement:()=>({relList:{supports:()=>true},addEventListener:(name,fn)=>{
+                    if(name==='load')queueMicrotask(fn)
+                }}),querySelector:()=>null,getElementsByTagName:()=>[],head:{appendChild(){}}},
+                customElements:{get:()=>true},HTMLElement:class {},requestAnimationFrame:queueMicrotask
+            });
+            const stub=new SourceTextModule('export default class {}');
+            await stub.link(()=>{}); await stub.evaluate();
+            const modules=Object.fromEntries(Object.entries(sources).map(([name,code])=>[name,
+                new SourceTextModule(code,{identifier:name,initializeImportMeta:m=>{m.url='file:///fixture/'+name},
+                    importModuleDynamically:()=>stub})]));
+            const app=modules['./index-DT-PGBOg.js'];
+            await app.link(name=>modules[name]); await app.evaluate();
+            const {AppTree}=app.namespace;
+            const {bQ:legacy,bR:asyncMode,b8:branch,w:render,P:flush,b6:destroy,aA:Batch}
+                =modules['./index-CTFdGFMX.js'].namespace;
+            legacy(); asyncMode();
+            const item=(id,value)=>({id,type:'dropdown',props:{value,visible:false}});
+            const layout=(id,...children)=>({id,children});
+            const config=value=>[[item(1,'parent'),item(2,value),item(3,'tail')],
+                layout(0,layout(1,layout(2)),layout(3)),[],{root:'http://test.invalid',api_prefix:'/gradio_api'}];
+            const tree=new AppTree(...config('old'),{},v=>v,()=>{});
+            const change=value=>tree.rerender([item(1,'parent'),item(2,value)],layout(1,layout(2)));
+            const read=()=>tree.get_state(2).then(state=>state.value);
+            assert.equal(await read(),'old'); flush();
+            const trace=[], cleanup=[];
+            const effect=branch(()=>{render(()=>{
+                trace.push(read());
+                if(trace.length>1)return ()=>cleanup.push(read());
+            })});
+            change('middle'); flush(); change('new'); flush();
+            assert.deepEqual(await Promise.all(trace),['old','middle','new']);
+            assert.deepEqual(await Promise.all(cleanup),['middle']);
+            assert.equal(await read(),'new');
+            destroy(effect); flush();
+            const a=Batch.ensure(); a.increment(true); a.deactivate();
+            const b=Batch.ensure(); b.increment(true); change('batch'); b.deactivate();
+            a.activate(); const past=read(); a.deactivate();
+            b.activate(); const latest=read(); b.deactivate();
+            a.decrement(true); b.decrement(true); flush();
+            assert.deepEqual(await Promise.all([past,latest,read()]),['new','batch','batch']);
+            const root=tree.root, old=root.children[0].children[0];
+            await tree.update_state(2,{visible:true});
+            const current=root.children[0].children[0];
+            assert.equal(root,tree.root);
+            assert.notEqual(old,current);
+            await tree.update_state(2,{visible:false},false);
+            assert.equal(current.original_visibility,false);
+            assert.equal(old.original_visibility,true);
+            tree.reload(...config('loaded')); flush();
+            assert.equal(await read(),'loaded');
+
+            // A synchronous callback replaces the children, including a duplicate of the later sibling.
+            const ids=[3,'3',null,undefined,NaN];
+            tree.register_component(1,()=>tree.rerender([item(1,'parent'),...ids.map((id,i)=>item(id,i))],
+                layout(1,...ids.map(id=>layout(id)))),()=>({}));
+            const pending=tree.update_state(1,{loading_status:{}},false);
+            assert.equal(tree.root.children[0].children.length,ids.length);
+            await pending;
+            assert.equal(await tree.get_state(2),null);
+            for(const [i,id] of ids.entries())assert.deepEqual(await tree.get_state(id),id!==id?null:{value:i});
+            await assert.rejects(tree.update_state(NaN,{value:'bad'},false),TypeError);
+
+            // Count visits on a separate tree before and after registration, independent of wall time.
+            const probe=new AppTree(...config('second'),{},v=>v,()=>{}), calls=[];
+            let visits=0;
+            probe.root=new Proxy(probe.root,{get(node,key){if(key==='id')visits++;return node[key]}});
+            assert.equal(await probe.get_state(null),null);
+            assert.ok(visits>0);
+            visits=0;
+            await probe.update_state(2,{loading_status:{status:'pending'}},false);
+            assert.equal((await probe.get_state(2)).value,'second');
+            probe.register_component(3,p=>calls.push(p),()=>({value:'mounted'}));
+            await probe.update_state(3,{loading_status:{status:'complete'}},false);
+            assert.equal((await probe.get_state(3)).value,'mounted');
+            assert.deepEqual(calls,[{loading_status:{status:'complete'}}]);
+            assert.equal(visits,cachedRuntime?4:0);
+        """
+        for cached_runtime in (False, True):
+            with self.subTest(cached_runtime=cached_runtime):
+                if cached_runtime:
+                    sources["./" + runtime] = (directory / runtime).read_text(encoding="utf-8")
+                result = subprocess.run(  # noqa: S603 - execute the audited frontend modules
+                    [node, "--experimental-vm-modules", "--input-type=module", "-"],
+                    input="const [sources,cachedRuntime]=" + json.dumps([sources, cached_runtime]) + ";\n" + script,
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_apptree_pending_updates_keep_newer_values_and_partial_fields(self):
         node = shutil.which("node")
@@ -99,6 +210,7 @@ class GradioFrontendCompatibilityTests(unittest.TestCase):
                 const pendingTicks = [];
                 const factory = new Function('u', `
                     const R=()=>({value:undefined}),U=x=>x.value,W=(x,v)=>{x.value=v};
+                    const forgeRuntime={forgeNeedsDfs:()=>false};
                     const I=()=>[new Set(),new Set()],A=null;
                     const k=['visible','interactive','label','loading_status','register_component','dispatcher'];
                     const L=(id,interactive)=>interactive??true,f=()=>({component:{},runtime:false});
@@ -317,6 +429,7 @@ class GradioFrontendCompatibilityTests(unittest.TestCase):
                 const write = (slot, value) => {slot.value = value};
                 const treeStart = source.indexOf('const q='), treeEnd = source.lastIndexOf('export{');
                 const AppTree = new Function('R','U','W','u','k', `
+                    const forgeRuntime={forgeNeedsDfs:()=>false};
                     const I=()=>[new Set(),new Set()],A=null;
                     const L=(id,interactive)=>interactive??true,f=()=>({component:{},runtime:false});
                     const j=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
@@ -591,11 +704,15 @@ class GradioFrontendCompatibilityTests(unittest.TestCase):
             with self.assertRaises(module.GradioFrontendCompatibilityError):
                 module.build_patched_component_state_asset()
 
-    def test_apptree_pending_update_snippets_fail_closed_when_missing_or_duplicated(self):
+    def test_apptree_snippets_fail_closed_when_missing_or_duplicated(self):
         module = gradio_frontend_compat
         path = Path(gradio.__file__).resolve().parent / "templates/frontend/assets" / module.APPTREE_ASSET_NAME
         source = path.read_bytes()
         snippets = (
+            b'import{aa as R,Z as U,$ as W,G as u}from"./index-CTFdGFMX.js";',
+            b"set root(s){W(this.#a,s,!0)}",
+            b"o.children=n.children}",
+            b"const i=this.#h.get(s),e=_(this.root,s);",
             b"r&&(this.#r.delete(s),u().then(()=>{const n=this.#s.get(s);n&&n(r)}))",
             b"const o=this.#s.get(s);if(o)o&&o(i);else{",
             b"s.children.forEach(e=>{const r=this.#s.get(e.id);r&&r(i),this.update_visibility(e,i)})",
