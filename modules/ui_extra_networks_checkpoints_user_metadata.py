@@ -181,6 +181,9 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
                 with tempfile.NamedTemporaryFile(mode="wb", prefix=".aikimi-", suffix=destination.suffix, dir=destination.parent, delete=False) as file:
                     temporary = Path(file.name)
                     original = os.fstat(file.fileno())
+                    if os.name == "nt":
+                        # Copy the existing DACL before writing any bytes. Refresh it at publication.
+                        _prepare_replacement(temporary, destination)
                     write(file)
                     file.flush()
                     stamp = os.fstat(file.fileno())
@@ -195,9 +198,6 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
                     busy = sd_models._checkpoint_lock
                 if attempt:
                     raise gr.Error("The checkpoint is busy. Reopen the editor.")
-                # A wait can leave the same file with different bytes. Stage fresh output once.
-                with busy:
-                    pass
                 _check_temporary(temporary, stamp)
             finally:
                 # A moved directory can leave an unrelated file at the old path.
@@ -205,6 +205,9 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
                     with suppress(FileNotFoundError):
                         if os.path.samestat(original, temporary.lstat()):
                             temporary.unlink()
+            # Discard the staged edit before waiting, then write the submitted data again.
+            with busy:
+                pass
 
     def _replace(self, name, item, check, temporary, destination, stamp, registry):
         lock = sd_models._checkpoint_lock

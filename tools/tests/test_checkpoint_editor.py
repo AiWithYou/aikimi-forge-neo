@@ -234,6 +234,16 @@ class CheckpointEditorTests(unittest.TestCase):
             self.assertTrue(api.GetFileSecurityW(str(output), 4, descriptor, len(descriptor), ctypes.byref(size)))
             return descriptor.raw[:size.value]
 
+        stage = self.editor._write_output
+
+        def stage_with_check(name, item, check, destination, write):
+            def checked_write(file):
+                self.assertEqual(file.tell(), 0)
+                self.assertEqual(permissions(file.name), permissions(destination))
+                write(file)
+
+            stage(name, item, check, destination, checked_write)
+
         for event, suffix in ((self.preview, ".png"), (self.save, ".json")):
             with self.subTest(suffix=suffix):
                 output = self.a.with_suffix(suffix)
@@ -241,7 +251,8 @@ class CheckpointEditorTests(unittest.TestCase):
                 self.assertTrue(api.SetFileSecurityW(str(output), 4, sd))
                 before = permissions(output)
                 self.assertFalse(before == inherited)
-                self.submit(event, self.open(self.a), self.a)
+                with patch.object(self.editor, "_write_output", stage_with_check):
+                    self.submit(event, self.open(self.a), self.a)
                 self.assertNotEqual(output.read_bytes(), self.before[output])
                 self.assertTrue(permissions(output) == before, "The replacement lost its protected DACL")
 
@@ -509,8 +520,10 @@ class CheckpointEditorTests(unittest.TestCase):
             def acquire(self, blocking=True):
                 if lock.acquire(blocking=False):
                     return True
+                if not blocking:
+                    return False
                 waiting.set()
-                return blocking and lock.acquire(timeout=5)
+                return lock.acquire(timeout=5)
 
             def __enter__(self):
                 if not self.acquire():
@@ -523,32 +536,48 @@ class CheckpointEditorTests(unittest.TestCase):
 
         self.models._checkpoint_lock = ObservedLock()
         with ThreadPoolExecutor(max_workers=1) as worker:
-            for change in ("model", "staged_file"):
-                for event in (self.save, self.preview):
-                    with self.subTest(action=event["fn"].__name__, change=change):
-                        self.a.write_bytes(b"AAAA")
-                        stamp = self.a.stat()
-                        form = self.open(self.a)
-                        waiting.clear()
-                        with lock:
-                            result = worker.submit(self.submit, event, form, self.a)
-                            self.assertTrue(waiting.wait(5))
-                            if change == "model":
-                                self.a.write_bytes(b"BBBB")
-                                os.utime(self.a, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-                            else:
-                                (staged,) = self.a.parent.glob(".aikimi-*")
-                                parked = staged.rename(self.root / ("parked" + staged.suffix))
-                                staged.write_bytes(b"unrelated")
-                        with self.assertRaises(gr.Error):
-                            result.result(timeout=5)
-                        if change == "staged_file":
-                            self.assertEqual(staged.read_bytes(), b"unrelated")
-                            staged.unlink()
-                            parked.unlink()
-                        self.assertEqual(self.files(), self.before)
-                        self.page.lister.update_file_entry.assert_not_called()
-                        self.assertFalse(lock.locked())
+            for event in (self.save, self.preview):
+                with self.subTest(action=event["fn"].__name__):
+                    self.a.write_bytes(b"AAAA")
+                    stamp = self.a.stat()
+                    form = self.open(self.a)
+                    waiting.clear()
+                    with lock:
+                        result = worker.submit(self.submit, event, form, self.a)
+                        self.assertTrue(waiting.wait(5))
+                        self.assertFalse(list(self.a.parent.glob(".aikimi-*")))
+                        self.a.write_bytes(b"BBBB")
+                        os.utime(self.a, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                    with self.assertRaises(gr.Error):
+                        result.result(timeout=5)
+                    self.assertEqual(self.files(), self.before)
+                    self.page.lister.update_file_entry.assert_not_called()
+                    self.assertFalse(lock.locked())
+
+    def test_a_different_file_cannot_be_removed_before_waiting(self):
+        form = self.open(self.a)
+        lock = self.models._checkpoint_lock = MagicMock()
+
+        def replace(*, blocking):
+            self.assertFalse(blocking)
+            (staged,) = self.a.parent.glob(".aikimi-*")
+            staged.rename(self.root / ("parked" + staged.suffix))
+            staged.write_bytes(b"unrelated")
+            return False
+
+        lock.acquire.side_effect = replace
+        for event in (self.save, self.preview):
+            lock.reset_mock()
+            with self.subTest(action=event["fn"].__name__):
+                with self.assertRaises(gr.Error):
+                    self.submit(event, form, self.a)
+                (staged,) = self.a.parent.glob(".aikimi-*")
+                self.assertEqual(staged.read_bytes(), b"unrelated")
+                staged.unlink()
+                (self.root / ("parked" + staged.suffix)).unlink()
+                lock.__enter__.assert_not_called()
+                self.assertEqual(self.files(), self.before)
+                self.page.lister.update_file_entry.assert_not_called()
 
     def test_publication_wait_cannot_commit_overwritten_temporary_bytes(self):
         form = self.open(self.a)
@@ -556,19 +585,24 @@ class CheckpointEditorTests(unittest.TestCase):
         for event, ext, wait_for_save in ((self.save, ".json", False), (self.preview, ".png", False), (self.preview, ".png", True)):
             expected = []
 
-            def overwrite(*_, expected=expected):
+            def acquire(*, blocking, expected=expected):
+                self.assertFalse(blocking)
+                if expected:
+                    return True
                 (pending,) = self.a.parent.glob(".aikimi-*")
                 stamp = pending.stat()
                 expected.append(pending.read_bytes())
                 pending.write_bytes(b"?" * stamp.st_size)
                 os.utime(pending, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                return False
 
             lock = MagicMock()
-            lock.acquire.side_effect = [False, True]
-            lock.__enter__.side_effect = overwrite
+            lock.acquire.side_effect = acquire
+            lock.__enter__.side_effect = lambda: self.assertFalse(list(self.a.parent.glob(".aikimi-*")))
             wait = patch.dict(locks, _save_lock=lock) if wait_for_save else patch.object(self.models, "_checkpoint_lock", lock)
             with self.subTest(ext=ext, wait_for_save=wait_for_save), wait:
                 self.submit(event, form, self.a)
+                lock.__enter__.assert_called_once()
                 self.assertEqual(self.a.with_suffix(ext).read_bytes(), expected[0])
                 self.assertFalse(list(self.a.parent.glob(".aikimi-*")))
 
