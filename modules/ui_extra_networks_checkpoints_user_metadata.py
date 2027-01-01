@@ -2,7 +2,9 @@ import json
 import os.path
 import tempfile
 import uuid
+from contextlib import suppress
 from pathlib import Path
+from threading import RLock
 
 import gradio as gr
 
@@ -11,6 +13,15 @@ from modules.ui_components import ToolButton
 from modules_forge import main_entry, presets
 
 refresh_symbol = '\U0001f504'  # 🔄
+
+
+_save_lock = RLock()
+
+
+def _check_temporary(temporary, stamp):
+    current = temporary.lstat()
+    if not stamp.st_ino or not os.path.samestat(stamp, current) or (current.st_size, current.st_mtime_ns) != (stamp.st_size, stamp.st_mtime_ns):
+        raise gr.Error("The pending checkpoint file changed. Please save again.")
 
 
 def _prepare_replacement(temporary, destination):
@@ -160,14 +171,36 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         self._target(name, path, loaded_id, preview=preview, check_folder=final)
         return registry
 
-    def _replace(self, name, item, check, temporary, destination):
+    def _write_output(self, name, item, check, destination, write):
+        check(destination, final=False)
+        original = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="wb", prefix=".aikimi-", suffix=destination.suffix, dir=destination.parent, delete=False) as file:
+                temporary = Path(file.name)
+                original = os.fstat(file.fileno())
+                write(file)
+                file.flush()
+                stamp = os.fstat(file.fileno())
+            with _save_lock:
+                self._replace(name, item, check, temporary, destination, stamp)
+        except BaseException:
+            # A moved directory can leave an unrelated file at the old path.
+            if original is not None and original.st_ino:
+                with suppress(FileNotFoundError):
+                    if os.path.samestat(original, temporary.lstat()):
+                        temporary.unlink()
+            raise
+
+    def _replace(self, name, item, check, temporary, destination, stamp):
         lock = sd_models._checkpoint_lock
         filename, preview = item.get("filename"), item.get("local_preview")
         registry = sd_models.checkpoints_list
         for attempt in range(2):
             if check(destination) is not registry:
                 raise gr.Error("The checkpoint list changed. Reopen the editor.")
+            _check_temporary(temporary, stamp)
             replace = _prepare_replacement(temporary, destination)
+            _check_temporary(temporary, stamp)
             if lock.acquire(blocking=False):
                 break
             if attempt:
@@ -185,27 +218,43 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         finally:
             lock.release()
 
+    def write_user_metadata(self, name, metadata, *, filename, item, check):
+        expected = Path(filename).with_suffix(".json")
+        output = expected.parent.resolve() / expected.name
+        if not ui_extra_networks.path_is_parent(expected.parent, output):
+            raise gr.Error("The checkpoint folder changed. Reopen the editor.")
+
+        def write(file):
+            file.write(json.dumps(metadata, indent=4, ensure_ascii=False).encode("utf-8"))
+            file.flush()
+            os.fsync(file.fileno())
+
+        self._write_output(name, item, check, output, write)
+        try:
+            self.page.lister.update_file_entry(str(expected))
+        except OSError:
+            self.page.lister.reset()
+            gr.Warning("The notes were saved, but the checkpoint list needs refreshing.")
+
     def save_user_metadata(self, name, desc, notes, vae, sd_version, path, loaded_id):
         if not all(isinstance(value, str) for value in (name, desc, notes)) or sd_version not in ("Unknown", *presets.PresetArch.choices()):
             raise gr.Error("Invalid checkpoint metadata.")
-        item, _, filename = self._target(name, path, loaded_id)
         paths = _selected_paths(vae)
-        metadata = item.get("user_metadata")
-        if metadata is not None and not isinstance(metadata, dict):
-            raise gr.Error("Invalid checkpoint metadata.")
-        updated = dict(metadata or {}, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
+        with _save_lock:
+            item, _, filename = self._target(name, path, loaded_id)
+            metadata = item.get("user_metadata")
+            if metadata is not None and not isinstance(metadata, dict):
+                raise gr.Error("Invalid checkpoint metadata.")
+            updated = dict(metadata or {}, description=desc, notes=notes, vae_te=paths, sd_arch=sd_version)
 
-        def check(destination):
-            return self._check_output(name, path, loaded_id, Path(filename).with_suffix(".json"), destination)
+            def check(destination, *, final=True):
+                return self._check_output(name, path, loaded_id, Path(filename).with_suffix(".json"), destination, final=final)
 
-        def replace(temporary, destination):
-            self._replace(name, item, check, temporary, destination)
-
-        self.write_user_metadata(name, updated, filename=filename, replace=replace)
-        if metadata is None:
-            item["user_metadata"] = updated
-        else:
-            metadata.update(updated)
+            self.write_user_metadata(name, updated, filename=filename, item=item, check=check)
+            if metadata is None:
+                item["user_metadata"] = updated
+            else:
+                metadata.update(updated)
 
     def save_preview(self, index, gallery, name, path, loaded_id):
         item, _, filename = self._target(name, path, loaded_id, preview=True)
@@ -224,17 +273,13 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             return self._check_output(name, path, loaded_id, Path(preview), output, preview=True, final=final)
 
         def write_image(image, geninfo, destination):
-            from modules.atomic_file import discard_temporary
+            if Path(destination) != output:
+                raise gr.Error("The checkpoint preview changed. Reopen the editor.")
 
-            check(destination, final=False)
-            with tempfile.NamedTemporaryFile(prefix=".aikimi-", suffix=extension, dir=output.parent, delete=False) as file:
-                temporary = Path(file.name)
-                original = os.fstat(file.fileno())
-            try:
-                images.save_image_with_geninfo(image, geninfo, str(temporary))
-                self._replace(name, item, check, temporary, output)
-            finally:
-                discard_temporary(temporary, original)
+            def write(file):
+                images.save_image_with_geninfo(image, geninfo, file, extension)
+
+            self._write_output(name, item, check, output, write)
 
         return super().save_preview(index, gallery, name, item=item, write_image=write_image)
 

@@ -198,13 +198,13 @@ class CheckpointEditorTests(unittest.TestCase):
         moved = self.root / "moved"
         unrelated = []
 
-        def change_folder(name, item, check, temporary, output):
+        def change_folder(name, item, check, temporary, output, stamp):
             self.a.parent.rename(moved)
             other = Path(temporary)
             other.parent.mkdir(parents=True)
             other.write_bytes(b"unrelated")
             unrelated.append(other)
-            replace(name, item, check, temporary, output)
+            replace(name, item, check, temporary, output, stamp)
 
         for event in (self.preview, self.save):
             with self.subTest(action=event["fn"].__name__), patch.object(self.editor, "_replace", change_folder):
@@ -479,16 +479,25 @@ class CheckpointEditorTests(unittest.TestCase):
                 self.assertEqual(self.files(), self.before)
                 self.page.lister.update_file_entry.assert_not_called()
 
+    def test_lister_failure_does_not_undo_a_successful_save(self):
+        self.page.lister.update_file_entry.side_effect = PermissionError
+        with patch.object(gr, "Warning") as warn:
+            self.submit(self.save, self.open(self.a), self.a)
+        warn.assert_called_once()
+        self.page.lister.reset.assert_called_once()
+        self.assertEqual(self.item["user_metadata"]["notes"], "edited")
+        self.assertEqual(json.loads(self.a.with_suffix(".json").read_text(encoding="utf-8")), self.item["user_metadata"])
+
     def test_supplied_json_guard_always_decides_whether_to_replace(self):
         class RefuseSave:
             def __bool__(self):
                 return False
 
-            def __call__(self, temporary, target):
+            def __call__(self, destination, *, final=True):
                 raise gr.Error("Model changed")
 
         with self.assertRaises(gr.Error):
-            self.editor.write_user_metadata("same", {"notes": "stale"}, filename=str(self.a), replace=RefuseSave())
+            self.editor.write_user_metadata("same", {"notes": "stale"}, filename=str(self.a), item=self.item, check=RefuseSave())
         self.assertEqual(self.files(), self.before)
         self.page.lister.update_file_entry.assert_not_called()
 
@@ -514,26 +523,78 @@ class CheckpointEditorTests(unittest.TestCase):
 
         self.models._checkpoint_lock = ObservedLock()
         with ThreadPoolExecutor(max_workers=1) as worker:
-            for event in (self.save, self.preview):
-                with self.subTest(action=event["fn"].__name__):
-                    self.a.write_bytes(b"AAAA")
-                    stamp = self.a.stat()
-                    form = self.open(self.a)
-                    waiting.clear()
-                    with lock:
-                        result = worker.submit(self.submit, event, form, self.a)
-                        self.assertTrue(waiting.wait(5))
-                        self.a.write_bytes(b"BBBB")
-                        os.utime(self.a, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-                    with self.assertRaises(gr.Error):
-                        result.result(timeout=5)
-                    self.assertEqual(self.files(), self.before)
-                    self.page.lister.update_file_entry.assert_not_called()
-                    self.assertFalse(lock.locked())
+            for change in ("model", "staged_file"):
+                for event in (self.save, self.preview):
+                    with self.subTest(action=event["fn"].__name__, change=change):
+                        self.a.write_bytes(b"AAAA")
+                        stamp = self.a.stat()
+                        form = self.open(self.a)
+                        waiting.clear()
+                        with lock:
+                            result = worker.submit(self.submit, event, form, self.a)
+                            self.assertTrue(waiting.wait(5))
+                            if change == "model":
+                                self.a.write_bytes(b"BBBB")
+                                os.utime(self.a, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                            else:
+                                (staged,) = self.a.parent.glob(".aikimi-*")
+                                parked = staged.rename(self.root / ("parked" + staged.suffix))
+                                staged.write_bytes(b"unrelated")
+                        with self.assertRaises(gr.Error):
+                            result.result(timeout=5)
+                        if change == "staged_file":
+                            self.assertEqual(staged.read_bytes(), b"unrelated")
+                            staged.unlink()
+                            parked.unlink()
+                        self.assertEqual(self.files(), self.before)
+                        self.page.lister.update_file_entry.assert_not_called()
+                        self.assertFalse(lock.locked())
+
+    def test_stale_sidecar_does_not_even_stage_the_notes(self):
+        import tempfile
+
+        form = self.open(self.a)
+        path = self.a.with_suffix(".json")
+        other = path.rename(path.with_stem("old"))
+        try:
+            path.symlink_to(other)
+        except OSError:
+            self.skipTest("File symlinks are unavailable")
+        with patch.object(tempfile, "NamedTemporaryFile", wraps=tempfile.NamedTemporaryFile) as stage:
+            with self.assertRaises(gr.Error):
+                self.submit(self.save, form, self.a)
+            stage.assert_not_called()
+        self.assertEqual(other.read_bytes(), self.before[path])
+
+    def test_preview_encoder_writes_to_the_original_open_file(self):
+        import piexif.helper
+
+        save = self.images.save_image_with_geninfo
+        save.__globals__["piexif"] = piexif
+        save.__globals__["opts"].webp_lossless = True
+        ui = self.ui
+        ui.allowed_preview_extensions = lambda: {"jpg", "webp", "png"}
+        image = Image.new("RGB", (4, 3), "red")
+        image.info["parameters"] = "prompt 日本語"
+        for ext in (".png", ".jpg", ".webp"):
+            preview = self.a.with_suffix(ext)
+            self.item["local_preview"] = str(preview)
+            form = self.open(self.a)
+            with self.subTest(ext=ext), patch.object(self.images, "save_image_with_geninfo", wraps=save) as encode:
+                self.editor.save_preview(0, [image], "same", str(self.a), form[self.editor.loaded_id])
+                with Image.open(preview) as saved:
+                    self.assertEqual(saved.size, image.size)
+                    if ext == ".png":
+                        info = saved.info["parameters"]
+                    else:
+                        comment = piexif.load(saved.info["exif"])["Exif"][piexif.ExifIFD.UserComment]
+                        info = piexif.helper.UserComment.load(comment)
+                    self.assertEqual(info, image.info["parameters"])
+                self.assertTrue(hasattr(encode.call_args.args[2], "write"))
 
     def test_image_failure_cannot_truncate_the_previous_preview(self):
         def interrupted(_image, _info, filename, *args, **kwargs):
-            Path(filename).write_bytes(b"partial")
+            filename.write(b"partial")
             raise OSError("encoding failed")
 
         form = self.open(self.a)

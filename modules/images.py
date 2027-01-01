@@ -605,15 +605,17 @@ def save_image_with_geninfo(image, geninfo, filename, extension=None, existing_p
         elif image.mode == "I;16":
             image = image.point(lambda p: p * 0.0038910505836576).convert("RGB" if extension.lower() == ".webp" else "L")
 
-        image.save(filename, format=image_format, quality=opts.jpeg_quality, lossless=opts.webp_lossless)
-
+        exif_bytes = None
         if opts.enable_pnginfo and geninfo is not None:
             exif_bytes = piexif.dump(
                 {
                     "Exif": {piexif.ExifIFD.UserComment: piexif.helper.UserComment.dump(geninfo or "", encoding="unicode")},
                 }
             )
-
+        stream = hasattr(filename, "write")
+        extra = {"exif": exif_bytes} if stream and exif_bytes is not None else {}
+        image.save(filename, format=image_format, quality=opts.jpeg_quality, lossless=opts.webp_lossless, **extra)
+        if not stream and exif_bytes is not None:
             piexif.insert(exif_bytes, os.fspath(filename))
     elif extension.lower() in (".avif", ".jxl"):
         if opts.enable_pnginfo and geninfo is not None:
