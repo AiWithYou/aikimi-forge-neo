@@ -341,10 +341,16 @@ class UiSettings:
 
                 def write_progress(line):
                     stream = shared.progress_print_out
-                    stream.write(line)
-                    flush = getattr(stream, "flush", None)
-                    if callable(flush):
-                        flush()
+                    if stream is None:
+                        return
+                    try:
+                        stream.write(line)
+                        flush = getattr(stream, "flush", None)
+                        if callable(flush):
+                            flush()
+                    except (OSError, ValueError):
+                        # A closed console must not prevent publishing the computed hashes.
+                        pass
 
                 def read_hashes():
                     with ExitStack() as stack:
@@ -385,10 +391,9 @@ class UiSettings:
                             future.result()
                             continue
                         completed += 1
-                        now = time.monotonic()
-                        if last_progress is None or completed == len(requests) or now - last_progress >= 1:
+                        if last_progress is None or completed == len(requests) or time.monotonic() - last_progress >= 1:
                             write_progress(f"{completed} / {len(requests)} \n")
-                            last_progress = now
+                            last_progress = time.monotonic()
 
                     # Earlier reads can go stale while the remaining checkpoints are being hashed.
                     for info, (digest, version) in collect(futures):

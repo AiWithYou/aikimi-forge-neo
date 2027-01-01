@@ -108,6 +108,29 @@ class BatchHashTests(unittest.TestCase):
         self.assertEqual(self.action(4), "Checkpoint hashes: 10000 succeeded, 0 skipped, 0 failed.")
         self.assertEqual(self.shared.progress_print_out.getvalue(), "1 / 10000 \n10000 / 10000 \n" + FINISHED)
 
+    def test_slow_flush_does_not_make_all_completed_files_print(self):
+        self.models(4)
+        output = self.shared.progress_print_out = Mock()
+        now = 0.0
+        self.clock.monotonic = lambda: now
+
+        def slow_flush():
+            nonlocal now
+            now += 1.02
+
+        output.flush.side_effect = slow_flush
+        self.assertEqual(self.action(2), "Checkpoint hashes: 4 succeeded, 0 skipped, 0 failed.")
+        self.assertEqual(output.write.call_args_list, [call("1 / 4 \n"), call("4 / 4 \n"), call(FINISHED)])
+
+    def test_broken_progress_output_does_not_prevent_publication(self):
+        for method, error in (("write", ValueError("closed")), ("flush", BrokenPipeError())):
+            with self.subTest(method=method):
+                info, = self.models(1)
+                self.shared.progress_print_out = Mock()
+                getattr(self.shared.progress_print_out, method).side_effect = error
+                self.assertEqual(self.action(1), "Checkpoint hashes: 1 succeeded, 0 skipped, 0 failed.")
+                self.assertEqual(info.sha256, hashlib.sha256(b"model 0").hexdigest())
+
     def test_reader_connections_are_reused_and_closed_before_verification(self):
         infos = self.models(12)
         store = self.caches["hashes"] = MetadataCache(self.root)
@@ -141,7 +164,8 @@ class BatchHashTests(unittest.TestCase):
 
     def test_slow_first_file_does_not_hold_up_other_files_or_progress(self):
         first, *_ = self.models(5)
-        self.clock.monotonic = iter([10.0, 11.0, 11.999, 12.0, 12.1]).__next__
+        # Poll between completions and restart the interval after emitting each line.
+        self.clock.monotonic = iter([10.0, 11.0, 11.0, 11.999, 12.0, 12.0, 12.1]).__next__
         lines = []
         progress = threading.Event()
         caller = threading.current_thread()
