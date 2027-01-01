@@ -11,6 +11,8 @@ from unittest.mock import patch
 import torch
 from PIL import Image
 
+from tools.tests.test_refiner_restore import load_refiner_method
+
 PACKAGES = Path(__file__).resolve().parents[2] / "modules_forge" / "packages"
 with patch.object(sys, "argv", [sys.argv[0], "--cpu"]), patch.object(sys, "path", [str(PACKAGES), *sys.path]):
     from modules import shared, shared_init
@@ -19,8 +21,10 @@ with patch.object(sys, "argv", [sys.argv[0], "--cpu"]), patch.object(sys, "path"
         with patch("modules.options.Options.load"):
             shared_init.initialize()
 
+    from backend import utils
     from backend.diffusion_engine.base import ForgeDiffusionEngine, ForgeObjects
     from backend.modules.k_prediction import Prediction
+    from backend.patcher.unet import UnetPatcher
     from modules import processing, sd_models, sd_samplers_cfg_denoiser, sd_samplers_common, sd_samplers_kdiffusion
 
 
@@ -51,9 +55,9 @@ class RefinerSamplerTests(unittest.TestCase):
         self.enterContext(patch.object(sd_models, "checkpoints_list", {}))
         self.enterContext(patch.object(sd_models, "checkpoint_aliases", {}))
         self.enterContext(patch.object(sd_models.hashes, "sha256", lambda path, *_: Path(path).stem.lower() * 64))
-        for name in ("A", "B"):
+        for name in ("A", "B", "C"):
             path = root / f"{name}.ckpt"
-            path.write_bytes(name.encode())
+            torch.save({"unet.weight": torch.tensor([[float(ord(name))]])}, path)
             sd_models.CheckpointInfo(str(path), prefetched_sha256_entry=None).register()
         self.enterContext(patch.dict(sys.modules, {"backend.loader": SimpleNamespace(forge_loader=self.load)}))
         self.enterContext(patch.object(shared, "opts", processing.opts))
@@ -106,6 +110,92 @@ class RefinerSamplerTests(unittest.TestCase):
     def denoise(self, cfg, denoiser_params, cond_scale, **kwargs):
         self.steps.append((cfg.inner_model.inner_model.sd_checkpoint_info.name_for_extra, cond_scale))
         return denoiser_params.x, None, None
+
+    def enable_fast_refiner(self):
+        self.p.n_iter = 1
+        processing.opts.data["refiner_fast_sd"] = True
+        self.p.scripts.postprocess = torch.inference_mode()(load_refiner_method("postprocess"))
+        self.reads, self.residents = [], []
+        self.enterContext(patch.object(processing.memory_management, "current_loaded_models", self.residents))
+        guess = SimpleNamespace(guess=lambda sd: SimpleNamespace(unet_key_prefix=["unet."]))
+        self.enterContext(patch.dict(sys.modules, {"huggingface_guess": guess}))
+        read = utils.load_torch_file
+
+        def record(filename, **kwargs):
+            self.reads.append(Path(filename).stem)
+            return read(filename, **kwargs)
+
+        def load(filename, **kwargs):
+            model = self.load(filename, **kwargs)
+            core = model.forge_objects.unet.model
+            core.diffusion_model = torch.nn.Linear(1, 1, bias=False)
+            core.diffusion_model.weight.copy_(record(filename)["unet.weight"])
+            self.residents.append(SimpleNamespace(model=UnetPatcher(core, "cpu", "cpu"), model_unload=lambda: None))
+            return model
+
+        self.enterContext(patch.object(utils, "load_torch_file", record))
+        sys.modules["backend.loader"].forge_loader = load
+        sys.modules["backend.loader"].preprocess_state_dict = lambda sd: sd
+
+    def test_fast_refiner_exception_does_not_restore_into_next_checkpoint(self):
+        self.enable_fast_refiner()
+        with patch.object(sd_samplers_common, "sampling_prepare", side_effect=RuntimeError("prepare failed")):
+            with self.assertRaisesRegex(RuntimeError, "prepare failed"):
+                processing.process_images(self.p)
+        processing.opts.data["sd_model_checkpoint"] = "C"
+        self.p.refiner_switch_at = None
+        processing.process_images(self.p)
+        self.assertEqual(self.reads, ["A", "B", "C"])
+        self.assertEqual(self.p.sd_model.forge_objects.unet.model.diffusion_model.weight.item(), ord("C"))
+
+    def test_missing_postprocess_forces_one_clean_base_reload(self):
+        self.enable_fast_refiner()
+        with patch.object(self.p.scripts, "postprocess", lambda *args: None):
+            processing.process_images(self.p)
+        self.p.refiner_switch_at = None
+        processing.process_images(self.p)
+        self.assertEqual(self.at_reload, [0, 0])
+        self.assertEqual(self.reads, ["A", "B", "A"])
+        self.assertEqual(self.steps[-3:], [("A", 2)] * 3)
+
+    def test_fast_refiner_restores_and_reuses_base(self):
+        self.enable_fast_refiner()
+
+        def nested(p, image):
+            with patch.object(processing, "process_images_inner", lambda inner: None):
+                processing.process_images(p)
+
+        self.p.scripts.postprocess_image = nested
+        processing.process_images(self.p)
+        self.assertEqual(self.reads, ["A", "B", "A"])
+        self.assertEqual(self.p.sd_model.forge_objects.unet.model.diffusion_model.weight.item(), ord("A"))
+        self.assertFalse(sd_models.forge_model_reload()[1])
+
+    def test_fast_restore_skips_replacement_owner_and_keeps_its_cache(self):
+        self.enable_fast_refiner()
+
+        def replace(p, image):
+            processing.opts.data["sd_model_checkpoint"] = "C"
+            sd_models.forge_model_reload()
+
+        self.p.scripts.postprocess_image = replace
+        processing.process_images(self.p)
+        self.assertEqual(self.reads, ["A", "B", "C"])
+        self.assertFalse(sd_models.forge_model_reload()[1])
+        self.assertIsNone(sd_samplers_common.ORIGINAL_CHECKPOINT)
+
+    def test_fast_restore_rejects_a_replaced_file_before_copying(self):
+        self.enable_fast_refiner()
+
+        def replace(p, image):
+            source = Path(p.sd_model.sd_checkpoint_info.filename)
+            source.with_name("C.ckpt").replace(source)
+
+        self.p.scripts.postprocess_image = replace
+        processing.process_images(self.p)
+        self.assertEqual(self.reads, ["A", "B"])
+        self.assertEqual(sd_models.model_data.forge_hash, "")
+        self.assertIsNone(sd_samplers_common.ORIGINAL_CHECKPOINT)
 
     def test_each_batch_starts_on_current_base_model_and_cfg(self):
         self.p.sampler_name = "Euler a"
