@@ -11,7 +11,7 @@ import unittest
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -178,6 +178,54 @@ class LoraTests(unittest.TestCase):
                     self.assertIsNone(self.model.current_lora_hash)
                     for objects in (self.model.forge_objects, self.model.forge_objects_after_applying_lora):
                         self.assertEqual((objects.unet, objects.clip), expected)
+
+    def test_identity_error_invalidates_the_key_and_restores_matching_weights(self):
+        from modules_forge import local_assets
+
+        applied = object(), object()
+        self.patcher.side_effect = lambda *_a, **_kw: applied
+        self.load()
+        self.model.forge_objects = self.model.forge_objects_original.shallow_copy()
+        with patch.object(local_assets, "file_version", side_effect=PermissionError("locked")):
+            with self.assertRaisesRegex(PermissionError, "locked"):
+                self.load()
+        self.assertIsNone(self.model.current_lora_hash)
+        self.assertEqual((self.model.forge_objects.unet, self.model.forge_objects.clip), applied)
+        self.load()
+        self.assertEqual(self.reader.call_count, 2)
+
+    def test_changed_file_cannot_publish_a_mixed_set(self):
+        from modules_forge import local_assets
+
+        other = self.path.with_name("b.safetensors")
+        self.ns["available_network_aliases"]["b"] = Objects(filename=str(other), read_hash=Mock())
+        load = self.ns["load_networks"]
+        version = local_assets.file_version
+
+        def replace_during_read(filename):
+            if filename == str(self.path):
+                old = other.stat()
+                other.write_bytes(b"new")
+                os.utime(other, ns=(old.st_atime_ns, old.st_mtime_ns))
+            return {}
+
+        for weak in (False, True):
+            with self.subTest(weak=weak):
+                self.load()
+                other.write_bytes(b"old")
+                size, mtime, _, inode = version(other)
+                self.reader.side_effect = replace_during_read
+
+                def stamp(path, weak=weak, fallback=(size, mtime, None, inode)):
+                    return fallback if weak and Path(path) == other else version(path)
+
+                with patch.object(local_assets, "file_version", stamp), self.assertRaises(ValueError):
+                    load(["a", "b"])
+                self.assertIsNone(self.model.current_lora_hash)
+                self.assertIs(self.model.forge_objects_after_applying_lora, self.model.forge_objects_original)
+                self.reader.side_effect = None
+                load(["a", "b"])
+                self.assertIn(local_assets.file_identity(other)["sha256"], self.model.current_lora_hash)
 
     def test_partial_patch_does_not_survive_a_failed_set(self):
         self.load()

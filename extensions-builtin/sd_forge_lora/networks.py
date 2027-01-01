@@ -154,45 +154,49 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
     if missing:
         raise ValueError("LoRAが見つかりません。一覧を更新して選び直してください: " + ", ".join(missing))
 
-    from modules_forge.local_assets import file_identity, hash_cache_batch, record_file_digest
+    from modules_forge.local_assets import (
+        file_identity,
+        file_identity_with_version,
+        file_version,
+        hash_cache_batch,
+        record_file_digest,
+    )
 
-    with hash_cache_batch():
-        ready = []
-        for network_on_disk, name, u, t in zip(networks_on_disk, names, unet_multipliers, te_multipliers, strict=True):
-            try:
-                net = load_network(name, network_on_disk)
-                net.mentioned_name = name
-                if hasattr(network_on_disk, "read_hash_with_full"):
-                    version, full_digest = network_on_disk.read_hash_with_full()
-                    if version is not None and full_digest is not None:
-                        record_file_digest(network_on_disk.filename, version, full_digest)
-                else:
-                    network_on_disk.read_hash()
-                loaded_networks.append(net)
-                ready.append((network_on_disk.filename, u, t))
-            except Exception:
-                failed_networks[name] = "could not load network"
-                logger.error(f'Failed to load LoRA: "{name}"')
-                continue
-
-        online_mode = dynamic_args.online_lora or False
-        compiled_lora_targets = [(filename, u, t, online_mode) for filename, u, t in ready]
-
-        # Recheck the current version even when the network already had an AddNet hash.
-        file_versions = []
-        for filename, *_ in compiled_lora_targets:
-            file_versions.append(file_identity(filename)["sha256"])
-    compiled_lora_targets_hash = str((compiled_lora_targets, file_versions))
-    if current_sd.current_lora_hash == compiled_lora_targets_hash:
-        return failed_networks
-
-    # Stage the whole set before publishing. A failed load must be retried,
-    # even if the next request reverts to the last successful choice.
     reset = current_sd.current_lora_hash == str([])
-    current_sd.current_lora_hash = None
     active = current_sd.forge_objects
     original = current_sd.forge_objects_original
+    compiled_lora_targets = []
     try:
+        with hash_cache_batch():
+            ready = []
+            for network_on_disk, name, u, t in zip(networks_on_disk, names, unet_multipliers, te_multipliers, strict=True):
+                try:
+                    net = load_network(name, network_on_disk)
+                    net.mentioned_name = name
+                    if hasattr(network_on_disk, "read_hash_with_full"):
+                        version, full_digest = network_on_disk.read_hash_with_full()
+                        if version is not None and full_digest is not None:
+                            record_file_digest(network_on_disk.filename, version, full_digest)
+                    else:
+                        network_on_disk.read_hash()
+                    loaded_networks.append(net)
+                    ready.append((network_on_disk.filename, u, t))
+                except Exception:
+                    failed_networks[name] = "could not load network"
+                    logger.error(f'Failed to load LoRA: "{name}"')
+                    continue
+
+            online_mode = dynamic_args.online_lora or False
+            compiled_lora_targets = [(filename, u, t, online_mode) for filename, u, t in ready]
+
+            # An AddNet hash alone does not identify the full file.
+            files = [file_identity_with_version(filename) for filename, *_ in compiled_lora_targets]
+        compiled_lora_targets_hash = str((compiled_lora_targets, [identity["sha256"] for identity, _ in files]))
+        if current_sd.current_lora_hash == compiled_lora_targets_hash:
+            return failed_networks
+
+        # Stage the whole set before publishing.
+        current_sd.current_lora_hash = None
         applied = active.shallow_copy()
         applied.unet, applied.clip = original.unet, original.clip
         for filename, strength_model, strength_clip, online_mode in compiled_lora_targets:
@@ -200,7 +204,17 @@ def load_networks(names: list[str], te_multipliers: list[float] = None, unet_mul
             if any(key.startswith("lora_unet__") for key in lora_sd):
                 lora_sd = state_dict_prefix_replace(lora_sd, {"lora_unet__": "lora_unet_"})
             applied.unet, applied.clip = load_lora_for_models(applied.unet, applied.clip, lora_sd, strength_model, strength_clip, filename=filename, online_mode=online_mode)
+
+        # Another file in the set can change while the first one is loading.
+        for (filename, *_), (identity, version) in zip(compiled_lora_targets, files, strict=True):
+            if version[2] is None:
+                unchanged = file_identity(filename) == identity
+            else:
+                unchanged = file_version(filename) == version
+            if not unchanged:
+                raise ValueError(f"読み込み中に LoRA が変更されました。再実行してください: {os.path.basename(filename)}")
     except Exception:
+        current_sd.current_lora_hash = None
         # Conditioning uses active, while sampling restores the saved copy.
         # Never carry Hires-only LoRAs or patches from before a Refiner reset.
         if reset or getattr(current_sd, "_applied_lora_targets", None) != compiled_lora_targets:
