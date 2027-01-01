@@ -381,8 +381,15 @@ def _scan_checkpoints():
         model_list.update(modelloader.load_models(model_path=_dir, ext_filter=[".ckpt", ".safetensors", ".gguf"], ext_blacklist=[".vae.ckpt", ".vae.safetensors"]))
     from modules_forge.local_assets import library, selection
 
-    model_list.update(path for path in library().get("forge_checkpoint", []) if os.path.isfile(path))
-    model_list.update(path for path in selection("forge").get("checkpoints", {}).values() if os.path.isfile(path))
+    def add_saved_paths(paths):
+        for path in paths:
+            if isinstance(path, str) and path in model_list:
+                continue
+            if os.path.isfile(path):
+                model_list.add(path)
+
+    add_saved_paths(library().get("forge_checkpoint", []))
+    add_saved_paths(selection("forge").get("checkpoints", {}).values())
 
     if not model_list:
         return {}
