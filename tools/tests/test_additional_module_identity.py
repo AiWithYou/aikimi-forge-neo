@@ -376,6 +376,7 @@ class CheckpointManagerStartupTests(unittest.TestCase):
         self.assertFalse(any((self.ui.ui_forge_preset._id, "change") in e.targets for e in events))
         (failure,) = (e for e in events if e.trigger_after == preset._id and e.trigger_only_on_failure)
         self.assertIs(failure.fn, self.ui.recover_preset_ui)
+        self.assertEqual(block.forge_restore_ids, [refresh._id, preset._id, failure._id])
         initial = next(e for e in events if e.fn is self.ui.on_preset_change and (block._id, "load") in e.targets)
         self.assertEqual(preset.outputs, initial.outputs)
         self.assertNotIn(self.ui.ui_forge_preset, preset.outputs)

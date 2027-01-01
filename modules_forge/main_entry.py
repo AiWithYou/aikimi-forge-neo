@@ -996,6 +996,8 @@ def forge_main_entry():
         show_progress=False,
         **MODULE_SELECTION_QUEUE,
     )
+    # Extensions can register listeners with identical targets, inputs and outputs.
+    Context.root_block.forge_restore_ids = [_event_refresh["id"], preset_load["id"], recovery["id"]]
     for event in (preset_load, recovery):
         event.success(js="clickLoraRefresh", fn=None, queue=False, show_progress=False)
     Context.root_block.load(on_preset_change, inputs=[ui_forge_preset], outputs=output_targets, queue=False, show_progress=False)

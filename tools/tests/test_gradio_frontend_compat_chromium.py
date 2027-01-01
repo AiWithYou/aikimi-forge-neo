@@ -8,6 +8,7 @@ import gradio as gr
 
 from modules import gradio_frontend_compat
 from tools.tests.chromium_helpers import _wait_expression, cdp_page, find_chromium, reserve_local_port
+from tools.tests.test_runtime_efficiency import load_definitions
 
 
 class GradioModuleInputChromiumTests(unittest.TestCase):
@@ -208,8 +209,14 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
         self.assertEqual(page.exceptions, [])
 
     def test_slow_preset_observer_cannot_delay_the_lock_or_replay_the_preset(self):
+        for mode in ("always_last", "multiple"):
+            with self.subTest(mode=mode):
+                self.check_slow_observer(mode)
+
+    def check_slow_observer(self, mode):
         observing, release, observed_last = threading.Event(), threading.Event(), threading.Event()
         observed, applied = [], []
+        recovering, finish = threading.Event(), threading.Event()
 
         def observe(value):
             observed.append(value)
@@ -217,8 +224,17 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
                 observing.set()
                 if not release.wait(15):
                     raise TimeoutError("Observer was not released")
+                if mode == "multiple":
+                    raise gr.Error("Observer unavailable")
             else:
                 observed_last.set()
+            return gr.skip()
+
+        def recover():
+            recovering.set()
+            if not finish.wait(15):
+                raise TimeoutError("Observer recovery was not released")
+            return gr.skip(), gr.skip()
 
         def apply(value):
             applied.append(value)
@@ -229,11 +245,19 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
             modules = gr.Dropdown(
                 ["A", "B", "C"], value=["A"], multiselect=True, interactive=True, elem_id="setting_sd_modules"
             )
-            preset.input(observe, preset, queue=False, trigger_mode="always_last", show_progress="hidden")
-            preset.input(apply, preset, modules, trigger_mode="multiple", show_progress="hidden")
+            observer = preset.input(observe, preset, modules, queue=False, trigger_mode=mode, show_progress="hidden")
+            observer.failure(recover, outputs=[preset, modules], queue=False, show_progress="hidden")
+            change = preset.input(apply, preset, modules, trigger_mode="multiple", show_progress="hidden")
+            recovery = change.failure(lambda: ("A", ["A"]), outputs=[preset, modules], show_progress="hidden")
+            demo.forge_restore_ids = [change["id"], recovery["id"]]
+            config = load_definitions("modules/gradio_extensions.py", {"Blocks_get_config_file"}, {
+                "original_Blocks_get_config_file": gr.Blocks.get_config_file,
+            })["Blocks_get_config_file"]
+            demo.get_config_file = config.__get__(demo)
 
         page = self.open_demo(demo)
         self.addCleanup(release.set)
+        self.addCleanup(finish.set)
         self.choose(page, "forge_ui_preset", 1)
         self.assertTrue(observing.wait(5))
         locked = page.evaluate("document.querySelector('#setting_sd_modules').inert")
@@ -242,8 +266,11 @@ class GradioModuleInputChromiumTests(unittest.TestCase):
         self.assertEqual(applied, [])
         release.set()
         self.assertTrue(observed_last.wait(5))
+        if mode == "multiple":
+            self.assertTrue(recovering.wait(5))
         self.assertTrue(page.wait_for("#setting_sd_modules .token > span", "element.textContent === 'C'"))
         self.assertTrue(page.wait_for("#setting_sd_modules", "!element.inert"))
+        finish.set()
         self.assertEqual((locked, observed, applied), (True, ["B", "C"], ["B", "C"]))
         self.assertEqual(page.exceptions, [])
 

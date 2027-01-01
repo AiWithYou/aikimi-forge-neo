@@ -86,10 +86,8 @@ _BLOCKS_EDITS = (
         b'if(e.type==="event"&&i?.length>1&&this.forgeModules!=null&&('
         b'e.event_name==="input"&&e.target_id===this.forgePreset||'
         b'e.event_name==="click"&&e.target_id===this.forgeRefresh)){'
-        b'const core=i.find(d=>d.targets.length===1&&d.outputs.includes(this.forgeModules)&&'
-        b'(e.event_name==="click"||d.trigger_modes==="multiple"&&d.inputs[0]===this.forgePreset));'
-        b'if(core){let ready;const run=(d,gate)=>this.dispatch({...e,type:"fn",fn_index:d.id,'
-        b'forgeWait:gate,forgeObserver:d!==core});'
+        b"const core=i.find(d=>this.client.config?.forge_restore_ids?.includes(d.id));"
+        b'if(core){let ready;const run=(d,gate)=>this.dispatch({...e,type:"fn",fn_index:d.id,forgeWait:gate});'
         b'const main=run(core,new Promise(resolve=>ready=resolve));'
         b'try{for(const d of i)if(d===core){ready();await main}else await run(d)}'
         b'finally{ready()}return}}'
@@ -119,7 +117,8 @@ _BLOCKS_EDITS = (
         b"this.cancel(t.cancels);"
         b'const isModuleInput=this.forgeModules!=null&&t.targets.length===1&&'
         b'e.event_name==="input"&&e.target_id===this.forgeModules;'
-        b"const hasModules=!e.forgeObserver&&this.forgeModules!=null&&t.outputs.includes(this.forgeModules);"
+        b"const ids=this.client.config?.forge_restore_ids;"
+        b"const hasModules=this.forgeModules!=null&&t.outputs.includes(this.forgeModules)&&(!ids||ids.includes(t.id));"
         b"const presetInput=hasModules&&this.forgePreset!=null&&t.targets.length===1&&"
         b'e.event_name==="input"&&e.target_id===this.forgePreset;'
         b'const presetRecovery=hasModules&&this.forgePreset!=null&&e.type==="fn"&&'
