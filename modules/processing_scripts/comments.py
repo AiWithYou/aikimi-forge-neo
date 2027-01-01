@@ -71,7 +71,9 @@ def _update_line(raw: str, line: str) -> str:
         skipped += len(block[0])
 
     # The rest of the raw line includes trailing blocks, whitespace and any line comment.
-    return "".join(parts) + line[cursor:] + raw[len(original) + skipped:]
+    updated = "".join(parts) + line[cursor:] + raw[len(original) + skipped:]
+    # A line comment can consume intentional trailing whitespace. Only discard that line's comments.
+    return updated if strip_comments(updated) == line else line
 
 
 def update_prompt_with_comments(raw: str, prompt: str) -> str:

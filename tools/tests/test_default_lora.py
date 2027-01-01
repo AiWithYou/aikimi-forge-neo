@@ -173,6 +173,13 @@ class DefaultLoraTests(unittest.TestCase):
             ("cat<lora:A:0> # keep\ndog\n", "cat<lora:B:0.5>\ndog", "cat<lora:B:0.5> # keep\ndog<lora:A:1.0>"),
             ("cat<lora:A:0> // keep\ndog # tail\n\n", "cat<lora:B:0.5>\ndog", "cat<lora:B:0.5> // keep\ndog<lora:A:1.0> # tail"),
             ("cat # keep\n/* open\ndog\t // tail\n", "cat\n/* open\ndog", "cat # keep\n/* open\ndog<lora:A:1.0>\t // tail"),
+            ("cat <lora:A:0> # x\ndog # keep", "cat \ndog", "cat \ndog<lora:A:1.0> # keep"),
+            ("dog // keep\ncat <lora:A:0> // x", "dog<lora:A:0.3>\ncat ", "dog<lora:A:0.3> // keep\ncat "),
+            (
+                "fox/*1*//*2*/ # keep\ncat\t<lora:A:0> // x\ndog/*a\nb*/ // keep\n",
+                "fox\ncat\t\ndog<lora:A:0.3>\n",
+                "fox/*1*//*2*/ # keep\ncat\t\ndog<lora:A:0.3>/*a\nb*/ // keep\n",
+            ),
             (
                 "cat/* note\n# still block */<lora:A:0> // keep\ndog # yes\nfox",
                 "cat<lora:B:0.5>\nwolf\nbird",
