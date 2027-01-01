@@ -82,13 +82,14 @@ class DirWithTextualInversionEmbeddings:
 class EmbeddingDatabase:
     _extensions = (".bin", ".pt", ".safetensors", ".sft")
 
-    def __init__(self):
+    def __init__(self, *, track_snapshot=True):
         self.ids_lookup = {}
         self.word_embeddings = {}
         self.skipped_embeddings = {}
         self.expected_shape = -1
         self.embedding_dirs = {}
         self.previously_displayed_embeddings = ()
+        self._track_snapshot = track_snapshot
         self.loaded_snapshot = None
         self._load_failed = False
 
@@ -157,11 +158,15 @@ class EmbeddingDatabase:
             return None
         return {key: entries.get(key) for key in keys}
 
-    def _embedding_files(self, embdir):
+    def _embedding_files(self, embdir, *, strict=False):
         if not os.path.isdir(embdir.path):
+            if strict:
+                raise NotADirectoryError(embdir.path)
             return
 
-        def on_error(_error):
+        def on_error(error):
+            if strict and isinstance(error, OSError):
+                raise error
             self._load_failed = True
 
         for root, _, fns in os.walk(embdir.path, followlinks=True, onerror=on_error):
@@ -173,20 +178,32 @@ class EmbeddingDatabase:
                         continue
 
                     yield fullfn, fn
-                except Exception:
-                    self._load_failed = True
+                except Exception as error:
+                    on_error(error)
                     errors.report(f"Error loading embedding {fn}", exc_info=True)
 
     def _load_from_dirs(self, embdirs):
-        with getattr(hashes.cache("hashes"), "connection_scope", nullcontext)():
-            prefetch = type(self).load_from_file is EmbeddingDatabase.load_from_file
+        prefetch = type(self).load_from_file is EmbeddingDatabase.load_from_file
+
+        def collect_files(**scan_options):
             files = []
             for embdir in embdirs:
-                for path, filename in self._embedding_files(embdir):
+                for path, filename in self._embedding_files(embdir, **scan_options):
                     name, ext = os.path.splitext(filename)
                     if prefetch and ext.lower() not in self._extensions:
                         continue
                     files.append((path, filename, "textual_inversion/" + name))
+            return files
+
+        with getattr(hashes.cache("hashes"), "connection_scope", nullcontext)():
+            if not self._track_snapshot and type(self) is EmbeddingDatabase:
+                # Without a preliminary snapshot, retry a failed scan once before loading any tensors.
+                try:
+                    files = collect_files(strict=True)
+                except OSError:
+                    files = collect_files()
+            else:
+                files = collect_files()
 
             entries = self._prefetch_hashes([key for _, _, key in files]) if prefetch else None
             for path, filename, key in files:
@@ -258,7 +275,8 @@ class EmbeddingDatabase:
 
         custom_dir_loader = type(self).load_from_dir is not EmbeddingDatabase.load_from_dir
         track_snapshot = (
-            not custom_dir_loader
+            self._track_snapshot
+            and not custom_dir_loader
             and type(self).load_from_file is EmbeddingDatabase.load_from_file
             and len(self.embedding_dirs) == 1
         )

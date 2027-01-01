@@ -455,6 +455,7 @@ class ApiEmbeddingTests(unittest.TestCase):
             "backend/utils.py", {"load_torch_file"}, {"torch": torch, "safetensors": safetensors, "DISABLE_MMAP": True}
         )
         self.read_tensor = MagicMock(wraps=reader["load_torch_file"])
+        self.sha256 = MagicMock(return_value=None)
         ti = load_definitions(
             "modules/textual_inversion/textual_inversion.py",
             {"Embedding", "EmbeddingDatabase", "DirWithTextualInversionEmbeddings", "create_embedding_from_data"},
@@ -464,7 +465,7 @@ class ApiEmbeddingTests(unittest.TestCase):
                 "torch": torch,
                 "devices": SimpleNamespace(device="cpu"),
                 "load_torch_file": self.read_tensor,
-                "hashes": SimpleNamespace(cache=lambda _: cache, sha256=MagicMock(return_value=None)),
+                "hashes": SimpleNamespace(cache=lambda _: cache, sha256=self.sha256),
                 "errors": MagicMock(),
             },
         )
@@ -476,6 +477,7 @@ class ApiEmbeddingTests(unittest.TestCase):
         self.source.skipped_embeddings["other"] = ti["Embedding"](None, "other", step=7)
         self.source_dir = self.source.embedding_dirs[self.directory]
         self.read_tensor.reset_mock()
+        self.sha256.reset_mock()
 
         # Exercise the actual constructor with routes and script setup isolated from the UI.
         self.options = SimpleNamespace(embeddings_dir=os.path.join(str(root), ".", "embeddings"), api_server_stop=False)
@@ -515,7 +517,9 @@ class ApiEmbeddingTests(unittest.TestCase):
 
     def test_unchanged_ui_embeddings_skip_all_loading_and_preserve_public_results(self):
         expected = self.api_class.get_embeddings(SimpleNamespace(embedding_db=self.source))
-        api = self.api_class(MagicMock(), Lock())
+        with patch.object(os, "walk", wraps=os.walk) as walk:
+            api = self.api_class(MagicMock(), Lock())
+        walk.assert_called_once()
         self.load.assert_not_called()
         self.read_tensor.assert_not_called()
         self.connect.assert_not_called()
@@ -536,7 +540,11 @@ class ApiEmbeddingTests(unittest.TestCase):
         api.embedding_db.skipped_embeddings.clear()
         api.embedding_db.ids_lookup[0].clear()
         (self.directory / "second.safetensors").write_bytes((self.directory / "first.safetensors").read_bytes())
-        api.refresh_embeddings()
+        with patch.object(os, "walk", wraps=os.walk) as walk:
+            api.refresh_embeddings()
+        walk.assert_called_once()
+        self.assertIsNone(api.embedding_db.loaded_snapshot)
+        self.assertIsNotNone(self.source.loaded_snapshot)
         self.load.assert_called_once_with(api.embedding_db, force_reload=True, sync_with_sd_model=False)
         self.assertEqual(list(api.get_embeddings()["loaded"]), ["first", "second"])
         self.assertEqual(list(self.source.word_embeddings), ["first"])
@@ -553,8 +561,62 @@ class ApiEmbeddingTests(unittest.TestCase):
 
     def test_ui_not_imported(self):
         del sys.modules[self.ui_module]
-        self.assert_reloaded()
+        with patch.object(os, "walk", wraps=os.walk) as walk:
+            self.assert_reloaded()
+        walk.assert_called_once()
         self.assertNotIn(self.ui_module, sys.modules)
+
+    def test_refresh_recovers_from_transient_root_and_walk_failures(self):
+        api = self.api_class(MagicMock(), Lock())
+        original_walk = os.walk
+
+        def flaky_walk(top, **kwargs):
+            if walk.call_count == 1:
+                kwargs["onerror"](PermissionError("busy"))
+                return iter(())
+            return original_walk(top, **kwargs)
+
+        with patch.object(os.path, "isdir") as isdir:
+            isdir.side_effect = lambda _path: isdir.call_count > 1
+            api.refresh_embeddings()
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
+        with patch.object(os, "walk", side_effect=flaky_walk) as walk:
+            api.refresh_embeddings()
+        self.assertEqual(walk.call_count, 2)
+        self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
+        self.assertEqual(self.read_tensor.call_count, 2)
+
+    def test_refresh_retries_partial_scan_once_before_loading_any_files(self):
+        self._reload_source_with_nested("second.safetensors")
+        api = self.api_class(MagicMock(), Lock())
+        original_stat = os.stat
+
+        def flaky_stat(path, *args, **kwargs):
+            if os.path.basename(path) == "second.safetensors" and (persistent or walk.call_count == 1):
+                raise PermissionError("busy")
+            return original_stat(path, *args, **kwargs)
+
+        for persistent, expected in [(False, ["first", "second"]), (True, ["first"])]:
+            self.read_tensor.reset_mock()
+            self.connect.reset_mock()
+            with self.subTest(persistent=persistent), patch.object(os, "walk", wraps=os.walk) as walk:
+                with patch.object(os, "stat", side_effect=flaky_stat):
+                    api.refresh_embeddings()
+                self.assertEqual(walk.call_count, 2)
+                self.assertEqual(list(api.get_embeddings()["loaded"]), expected)
+                self.assertEqual(self.read_tensor.call_count, len(expected))
+                self.connect.assert_called_once()
+
+    def test_refresh_does_not_retry_tensor_or_hash_failures(self):
+        api = self.api_class(MagicMock(), Lock())
+        for operation in (self.read_tensor, self.sha256):
+            with self.subTest(operation=operation), patch.object(os, "walk", wraps=os.walk) as walk:
+                operation.side_effect = PermissionError("busy")
+                api.refresh_embeddings()
+                operation.side_effect = None
+                operation.assert_called_once()
+                walk.assert_called_once()
+                self.assertEqual(api.get_embeddings()["loaded"], {})
 
     def test_ui_database_not_created_yet(self):
         del sys.modules[self.ui_module].embedding_db

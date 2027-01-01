@@ -100,7 +100,7 @@ def _public_forge_model_status(status, module_list):
 
 
 def _init_embedding_db(embeddings_dir):
-    db = modules.textual_inversion.textual_inversion.EmbeddingDatabase()
+    db = modules.textual_inversion.textual_inversion.EmbeddingDatabase(track_snapshot=False)
     db.add_embedding_dir(embeddings_dir)
 
     ui_module = sys.modules.get("modules.ui_extra_networks_textual_inversion")
