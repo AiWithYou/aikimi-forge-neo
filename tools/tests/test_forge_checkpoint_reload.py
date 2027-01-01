@@ -12,6 +12,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+from modules.file_identity import cache_file_identity
 from modules_forge import local_assets
 from tools.tests.test_additional_module_identity import load_main_entry, stub_modules
 
@@ -76,6 +77,8 @@ class ForgeCheckpointReloadTests(unittest.TestCase):
             compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / "modules/sd_models.py"), "exec"),
             self.namespace,
         )
+        hashes = self.namespace["hashes"]
+        hashes.sha256_with_identity = lambda path, key: (hashes.sha256(path, key), cache_file_identity(path))
         self.calls = []
         self.info = self.namespace["CheckpointInfo"](str(self.source))
         self.info.register()

@@ -6,6 +6,7 @@ import gradio as gr
 
 from modules import (
     aikimi_diagnostics,
+    errors,
     script_callbacks,
     scripts,
     sd_models,
@@ -324,18 +325,47 @@ class UiSettings:
             )
 
             def calculate_all_checkpoint_hash_fn(max_thread):
-                checkpoints_list = sd_models.checkpoints_list.values()
+                requests = sd_models.checkpoint_hash_requests()
+                results, checks = {}, {}
+                failed = 0
+
+                def collect(futures):
+                    nonlocal failed
+                    for info, future in futures.items():
+                        try:
+                            result = future.result()
+                        except Exception as e:
+                            failed += 1
+                            errors.display(e, f"calculating hash for {info.filename}")
+                            continue
+                        if result is not None:
+                            yield info, result
+
                 with ThreadPoolExecutor(max_workers=max_thread) as executor:
-                    futures = [executor.submit(checkpoint.calculate_shorthash) for checkpoint in checkpoints_list]
-                    completed = 0
-                    for _ in as_completed(futures):
-                        completed += 1
-                        shared.progress_print_out.write(f"{completed} / {len(checkpoints_list)} \n")
-                    shared.progress_print_out.write("Finish calculating hash for all checkpoints\n")
+                    futures = {info: executor.submit(info.read_hash) for info in requests}
+                    for completed, _ in enumerate(as_completed(futures.values()), 1):
+                        shared.progress_print_out.write(f"{completed} / {len(requests)} \n")
+
+                    # Earlier reads can go stale while the remaining checkpoints are being hashed.
+                    for info, (digest, version) in collect(futures):
+                        if digest is None:
+                            continue
+                        request, stable_digest = requests[info]
+                        if digest == stable_digest:
+                            results[info] = request, digest, version
+                        else:
+                            checks[info] = executor.submit(info.verified_hash, request, digest, version)
+                    results.update(collect(checks))
+
+                succeeded = sd_models.apply_checkpoint_hashes(results)
+                skipped = len(requests) - succeeded - failed
+                shared.progress_print_out.write("Finish calculating hash for all checkpoints\n")
+                return f"Checkpoint hashes: {succeeded} succeeded, {skipped} skipped, {failed} failed."
 
             calculate_all_checkpoint_hash.click(
                 fn=calculate_all_checkpoint_hash_fn,
                 inputs=[calculate_all_checkpoint_hash_threads],
+                outputs=[self.result],
             )
 
         self.interface = settings_interface

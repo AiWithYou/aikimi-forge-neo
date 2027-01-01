@@ -115,6 +115,34 @@ class HashCacheTests(unittest.TestCase):
         ):
             self.assertEqual(self.module.sha256_with_full(self.path, "model", True), ("cached", None, None))
 
+    def test_digest_identity_comes_from_the_read_or_the_matching_cache_record(self):
+        read = self.module.sha256_with_identity
+        expected = hashlib.sha256(self.path.read_bytes()).hexdigest(), self.module._hash_file_identity(self.path)
+        self.assertEqual(read(self.path, "model"), expected)
+        self.assertEqual(self.module.sha256_with_full(self.path, "full"), (expected[0], file_version(self.path), expected[0]))
+        self.assertEqual(self.module.sha256_with_full(self.path, "full"), (expected[0], None, None))
+        record = self.caches["hashes"]["model"]
+        with patch.object(self.module, "_hash_request_lock", side_effect=AssertionError("warm cache locked")):
+            self.assertEqual(read(self.path, "model"), expected)
+            self.shared.cmd_opts.no_hashing = True
+            self.assertEqual(read(self.path, "missing"), (None, None))
+            self.assertEqual(read(self.path, "model"), expected)
+        self.shared.cmd_opts.no_hashing = False
+        self.caches["hashes"] = Mock()
+        self.caches["hashes"].get.side_effect = [None, record]
+        with patch.object(self.module, "calculate_sha256_real", side_effect=AssertionError("duplicate read")):
+            self.assertEqual(read(self.path, "model"), expected)
+        self.assertEqual(self.caches["hashes"].get.call_count, 2)
+
+    def test_weak_read_is_not_upgraded_to_a_verified_version(self):
+        strong = self.module._hash_file_identity(self.path)
+        weak = (*strong[:6], None)
+        for stamps in ((strong, weak), (weak, strong)):
+            with self.subTest(stamps=stamps), patch.object(self.module, "_hash_file_identity", side_effect=stamps):
+                actual = self.module.sha256_with_identity(self.path, "model")
+                self.assertEqual(actual, (hashlib.sha256(self.path.read_bytes()).hexdigest(), weak))
+                self.assertNotIn("model", self.caches["hashes"])
+
     def test_dual_hash_file_changed_during_read_is_not_cached(self):
         calculate = self.module.addnet_hash_safetensors
 

@@ -46,6 +46,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.cmd_opts = SimpleNamespace(ckpt_dirs=[])
         self.files = []
         self.hashes = SimpleNamespace(sha256_from_cache=lambda *_args: None, sha256=lambda *_args: "a" * 64)
+        self.hashes.sha256_with_identity = lambda path, key: (self.hashes.sha256(path, key), file_identity.cache_file_identity(path))
         self.loader = SimpleNamespace(load_models=lambda **_kwargs: self.files)
         self.enterContext(patch.object(local_assets, "library", return_value={}))
         self.enterContext(patch.object(local_assets, "selection", return_value={}))
@@ -806,7 +807,7 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         self.list_models()
         target = self.selection(str(path))
         other = self.make_file(self.models, "other.ckpt")
-        self.hash_cache.get.return_value = {"sha256": "a" * 64, "file_identity": file_identity.cache_file_identity(other)}
+        self.hashes.sha256_with_identity = Mock(return_value=("a" * 64, file_identity.cache_file_identity(other)))
         target.info.calculate_shorthash()
         self.assertIsNone(target.sha256)
         with self.assertRaisesRegex(ValueError, "changed"):
@@ -872,8 +873,6 @@ class CheckpointPathIdentityTests(unittest.TestCase):
         same = self.selection(path)
         a, b = "a" * 64, "a" * 10 + "b" * 54
         self.hashes.sha256 = Mock(side_effect=[a, b, None, b, a])
-        version = file_identity.cache_file_identity(path)
-        self.hash_cache.get.side_effect = [{"file_identity": version, "sha256": digest} for digest in (a, b)]
         info = first.info
         info.calculate_shorthash()
         info.calculate_shorthash()

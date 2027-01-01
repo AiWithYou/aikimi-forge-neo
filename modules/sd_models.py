@@ -213,64 +213,93 @@ class CheckpointInfo:
             by_path[self._path_key] = self
             checkpoints_list, checkpoint_aliases = _checkpoint_index(by_path.values())
 
+    def read_hash(self):
+        digest, version = hashes.sha256_with_identity(self.filename, self.cache_key(self.filename))
+        if digest is not None and (
+            not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest)
+        ):
+            raise ValueError("Invalid checkpoint SHA-256")
+        return digest, version
+
+    def verified_hash(self, request, digest, version):
+        current = self.file_version()
+        if current == version or (version[-1] is None and current[:6] == version[:6]):
+            return request, digest, version
+        return None
+
+    def _apply_hash(self, request, digest, version):
+        """Under the registry lock, update the original instance and report a visible change."""
+        if request < self._hash_applied:
+            return False
+        self._hash_applied = request
+        self._hash_entry = None
+        current = checkpoint_aliases.get(self._path_key)
+        if _pending_registrations is not None and (current is self or (current and not current.sha256 and digest)):
+            # The scan may have read a previous cache entry, even for an identical digest.
+            _pending_registrations.setdefault(self._path_key, None)
+        if digest == self.sha256:
+            return False
+        self._set_hash(digest, version=version if version and version[-1] is not None else None)
+        return current is self
+
+    def _hash_successor(self, request, digest):
+        current = checkpoint_aliases.get(self._path_key)
+        if (
+            current is not None and current is not self and digest and current.sha256 is None
+            and current.hash == self.hash and request == self._hash_request and current._hash_request == 0
+        ):
+            return current
+        return None
+
+    def _verified_hash_entry(self, digest, version):
+        # A scan finished before the first digest reached the cache. Update only
+        # its still-unhashed entry, never put the old instance back in the list.
+        try:
+            key = self.cache_key(self.filename)
+            entry = cache.cache("hashes").get(key)
+            if (
+                entry and version and len(version) == 7 and version[-1] is not None
+                and entry.get("file_identity") == version and entry.get("sha256") == digest
+                and hashes.sha256_from_cache(self.filename, key, False, entry) == digest
+                and self.file_version() == version
+            ):
+                return entry
+        except Exception:
+            # Failure to refresh a second entry must not fail the completed calculation.
+            return None
+        return None
+
+    def _inherit_hash(self, request, digest, current, selected_version, entry):
+        if not entry or request != self._hash_applied or self._hash_successor(request, digest) is not current:
+            return False
+        stamp = entry["file_identity"]
+        if selected_version not in (None, stamp) or current._selected_version not in (None, stamp):
+            return False
+        current._hash_entry = entry
+        current._set_hash(digest, version=stamp)
+        return True
+
     def calculate_shorthash(self):
         global checkpoints_list, checkpoint_aliases
         with _checkpoint_lock:
             self._hash_request += 1
             request = self._hash_request
-        sha256 = hashes.sha256(self.filename, self.cache_key(self.filename))
-        version = self.hash_version(sha256) if self._selected_version is not None and sha256 else None
+        digest, version = self.read_hash()
         with _checkpoint_lock:
-            # A later request may already have confirmed even an unchanged digest.
-            if request < self._hash_applied:
-                return self.shorthash
-            self._hash_applied = request
-            self._hash_entry = None
-            current = checkpoint_aliases.get(self._path_key)
-            if _pending_registrations is not None and (current is self or (current and not current.sha256 and sha256)):
-                # The scan may have read a previous cache entry, even for an identical digest.
-                _pending_registrations.setdefault(self._path_key, None)
-            if sha256 != self.sha256:
-                old_ids = self.ids
-                self._set_hash(sha256, version=version)
-                if current is self:
-                    checkpoints_list, checkpoint_aliases = _checkpoint_index(
-                        checkpoints_list.values(), changed=self, old_ids=old_ids
-                    )
-            # The newest of two identical results may be the first one able to
-            # update a rescan. A request on the new entry always takes priority.
-            if (
-                current is self or current is None or not sha256 or current.sha256 or current.hash != self.hash
-                or request != self._hash_request or current._hash_request
-            ):
+            old_ids = self.ids
+            if self._apply_hash(request, digest, version):
+                checkpoints_list, checkpoint_aliases = _checkpoint_index(
+                    checkpoints_list.values(), changed=self, old_ids=old_ids
+                )
+            current = self._hash_successor(request, digest)
+            if current is None:
                 return self.shorthash
             selected_version = current._selected_version
 
-        # A scan finished before the first digest reached the cache. Update only
-        # its still-unhashed entry, never put the old instance back in the list.
-        try:
-            key = self.cache_key(current.filename)
-            entry = cache.cache("hashes").get(key)
-            stamp = entry and entry.get("file_identity")
-            if (
-                not stamp or len(stamp) != 7 or stamp[-1] is None or entry.get("sha256") != sha256
-                or hashes.sha256_from_cache(current.filename, key, False, entry) != sha256
-                or current.file_version() != stamp
-            ):
-                return self.shorthash
-        except Exception:
-            # Failure to refresh a second entry must not fail the completed calculation.
-            return self.shorthash
+        entry = current._verified_hash_entry(digest, version)
         with _checkpoint_lock:
-            if (
-                checkpoint_aliases.get(self._path_key) is current and current.sha256 is None
-                and request == self._hash_applied == self._hash_request
-                and current._hash_request == 0 and selected_version in (None, stamp)
-                and current._selected_version in (None, stamp)
-            ):
-                old_ids = current.ids
-                current._hash_entry = entry
-                current._set_hash(sha256, version=stamp)
+            old_ids = current.ids
+            if self._inherit_hash(request, digest, current, selected_version, entry):
                 checkpoints_list, checkpoint_aliases = _checkpoint_index(
                     checkpoints_list.values(), changed=current, old_ids=old_ids
                 )
@@ -319,6 +348,45 @@ def setup_model():
 def checkpoint_tiles(use_short=False):
     with _checkpoint_lock:
         return [info.tile(use_short) for info in checkpoints_list.values()]
+
+
+def checkpoint_hash_requests():
+    requests = {}
+    with _checkpoint_lock:
+        for info in checkpoints_list.values():
+            # An earlier request can still change the digest while this batch is running.
+            stable_digest = info.sha256 if info._hash_request == info._hash_applied else None
+            info._hash_request += 1
+            requests[info] = info._hash_request, stable_digest
+    return requests
+
+
+def apply_checkpoint_hashes(results):
+    """Publish a completed batch in the current list order, including verified rescan entries."""
+    global checkpoints_list, checkpoint_aliases
+    checked = {}
+    while True:
+        with _checkpoint_lock:
+            pending = []
+            for info, (request, digest, version) in results.items():
+                if info not in checked and (current := info._hash_successor(request, digest)) is not None:
+                    pending.append((info, current, current._selected_version, digest, version))
+            if not pending:
+                changed = False
+                applied = 0
+                for info, (request, digest, version) in results.items():
+                    changed |= info._apply_hash(request, digest, version)
+                    if info._hash_applied == request:
+                        applied += 1
+                        if info in checked:
+                            changed |= info._inherit_hash(request, digest, *checked[info])
+                if changed:
+                    checkpoints_list, checkpoint_aliases = _checkpoint_index(checkpoints_list.values())
+                return applied
+
+        # A different path can be rescanned during I/O. Check each path at most once.
+        for info, current, selected_version, digest, version in pending:
+            checked[info] = current, selected_version, current._verified_hash_entry(digest, version)
 
 
 def list_models():
