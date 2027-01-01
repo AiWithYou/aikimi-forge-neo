@@ -139,6 +139,8 @@ def _run_api_processing(p, script_runner, selectable_scripts, script_args):
         UnknownOptionError,
     )
 
+    # Assigning script_args can run setup scripts that change this flag.
+    p._api_disable_extra_networks = getattr(p, "disable_extra_networks", False)
     try:
         if selectable_scripts is not None:
             p.script_args = script_args
