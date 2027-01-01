@@ -559,6 +559,19 @@ class StableDiffusionProcessing:
     def get_conds(self):
         return self.c, self.uc
 
+    def _prompt_inputs(self, prompts, *, is_hr=False):
+        # A saved row can be read back as input, especially on every Hires reparse.
+        # Only undo our own automatic append. Explicit edits are new inputs.
+        defaults = getattr(self, "_default_lora_rows", None)
+        if not defaults:
+            return prompts
+
+        inputs = []
+        for index, prompt in enumerate(prompts, self.iteration * self.batch_size):
+            row = defaults.get((is_hr, index))
+            inputs.append(row[1] if row is not None and prompt is row[0] else prompt)
+        return inputs
+
     def parse_extra_network_prompts(self):
         # Only our own unchanged output rows have lost their tags. A new input
         # list is authoritative even when it contains the same plain text.
@@ -568,6 +581,7 @@ class StableDiffusionProcessing:
         if prompts is previous and batch == last_batch and len(prompts) == len(rows):
             prompts = [source if text is clean else text for text, (clean, source) in zip(prompts, rows, strict=True)]
 
+        prompts = self._prompt_inputs(prompts)
         self.prompts, self.extra_network_data = extra_networks.parse_prompts(prompts, p=self)
         self._parsed_prompt_rows = self.prompts, batch, tuple(zip(self.prompts, prompts, strict=True))
 
@@ -1814,7 +1828,7 @@ class StableDiffusionProcessingTxt2Img(StableDiffusionProcessing):
 
         if self.enable_hr:
             batch = slice(self.iteration * self.batch_size, (self.iteration + 1) * self.batch_size)
-            self.hr_prompts = (self.all_hr_prompts or [])[batch]
+            self.hr_prompts = self._prompt_inputs((self.all_hr_prompts or [])[batch], is_hr=True)
             self.hr_negative_prompts = (self.all_hr_negative_prompts or [])[batch]
 
             self.hr_prompts, self.hr_extra_network_data = extra_networks.parse_prompts(self.hr_prompts, p=self, is_hr=True)

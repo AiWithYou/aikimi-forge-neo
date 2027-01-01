@@ -76,10 +76,30 @@ def _update_line(raw: str, line: str) -> str:
     return updated if strip_comments(updated) == line else line
 
 
-def update_prompt_with_comments(raw: str, prompt: str) -> str:
+def update_prompt_with_comments(raw: str, prompt: str, *, before_default: str | None = None) -> str:
     """Keep comments on the corresponding lines, including when a final newline is removed."""
-    sources = _prompt_lines(raw)
-    updated = "\n".join(_update_line(next(sources, ""), line) for line in prompt.split("\n"))
+    sources = list(_prompt_lines(raw))
+    # Match the rows before an appended default changes the identity of the final tag line.
+    lines = (prompt if before_default is None else before_default).split("\n")
+    if len(sources) > 1 or len(lines) > 1:
+        # A LoRA-only row can be inserted, moved or deleted without changing the text rows.
+        def text(line):
+            return re.sub(r"<lora:[^<>]+>", "", line).strip()
+
+        before = [text(strip_comments(row)) for row in sources]
+        after = [text(line) for line in lines]
+        if before != after and [s for s in before if s] == [s for s in after if s]:
+            # Match repeated rows in order, and tag-only rows by their exact tags.
+            by_line = {}
+            for row, key in zip(reversed(sources), reversed(before), strict=True):
+                by_line.setdefault(key or strip_comments(row).strip(), []).append(row)
+            sources = []
+            for line, key in zip(lines, after, strict=True):
+                matches = by_line.get(key or line.strip())
+                sources.append(matches.pop() if matches else "")
+
+    rows = iter(sources)
+    updated = "\n".join(_update_line(next(rows, ""), line) for line in prompt.split("\n"))
     return updated if strip_comments(updated) == prompt else prompt
 
 

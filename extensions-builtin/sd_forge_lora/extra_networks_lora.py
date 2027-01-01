@@ -18,9 +18,12 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
 
     @staticmethod
     def add_default_lora(p: "StableDiffusionProcessing", prompt: str, data: dict, index: int, is_hr: bool):
+        index += p.iteration * p.batch_size
+        rows = getattr(p, "_default_lora_rows", {})
+        previous = rows.pop((is_hr, index), None)
         name = shared.opts.sd_lora
-        default = networks.available_networks.get(name)
-        if name == "None" or default is None:
+        default = None if p.disable_extra_networks or name == "None" else networks.available_networks.get(name)
+        if default is None and previous is None:
             return
 
         def matches(explicit):
@@ -36,12 +39,16 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
                 return True
             return os.path.normcase(os.path.realpath(entry.filename)) == os.path.normcase(os.path.realpath(default.filename))
 
-        if not any(matches(params.positional[0]) for params in data.get("lora", ()) if params.positional):
-            weight = str(shared.opts.extra_networks_default_multiplier)
-            data["lora"].append(extra_networks.ExtraNetworkParams([name, weight]))
-            prompt += f"<lora:{name}:{weight}>"
+        source = prompt
+        if default is not None:
+            if not any(matches(params.positional[0]) for params in data.get("lora", ()) if params.positional):
+                weight = str(shared.opts.extra_networks_default_multiplier)
+                data["lora"].append(extra_networks.ExtraNetworkParams([name, weight]))
+                prompt += f"<lora:{name}:{weight}>"
+            rows[is_hr, index] = prompt, source
+            p._default_lora_rows = rows
 
-        index += p.iteration * p.batch_size
+        # Refresh previously saved rows even when the default has just been disabled.
         stored = getattr(p, "all_hr_prompts" if is_hr else "all_prompts", None)
         if stored is not None and index < len(stored):
             stored[index] = prompt
@@ -54,7 +61,7 @@ class ExtraNetworkLora(extra_networks.ExtraNetwork):
         if raw is not None and index < len(raw):
             from modules.processing_scripts.comments import update_prompt_with_comments
 
-            raw[index] = update_prompt_with_comments(raw[index], prompt)
+            raw[index] = update_prompt_with_comments(raw[index], prompt, before_default=source)
 
     def activate(self, p: "StableDiffusionProcessing", params_list: list["extra_networks.ExtraNetworkParams"]):
         names: list[str] = []

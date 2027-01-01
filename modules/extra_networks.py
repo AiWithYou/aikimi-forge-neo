@@ -177,7 +177,7 @@ def parse_prompts(prompts, *, p=None, is_hr=False):
     res = []
     extra_data = None
     add_default = None
-    if p is not None and not p.disable_extra_networks:
+    if p is not None and (not p.disable_extra_networks or getattr(p, "_default_lora_rows", None)):
         add_default = getattr(extra_network_registry.get("lora"), "add_default_lora", None)
 
     for index, prompt in enumerate(prompts):
