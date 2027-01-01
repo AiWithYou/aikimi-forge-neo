@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
@@ -461,6 +462,7 @@ class ApiEmbeddingTests(unittest.TestCase):
             {"Embedding", "EmbeddingDatabase", "DirWithTextualInversionEmbeddings", "create_embedding_from_data"},
             {
                 "os": os,
+                "stat": stat,
                 "nullcontext": nullcontext,
                 "torch": torch,
                 "devices": SimpleNamespace(device="cpu"),
@@ -585,6 +587,28 @@ class ApiEmbeddingTests(unittest.TestCase):
         self.assertEqual(walk.call_count, 2)
         self.assertEqual(list(api.get_embeddings()["loaded"]), ["first"])
         self.assertEqual(self.read_tensor.call_count, 2)
+
+    def test_api_retries_when_walk_mistakes_a_directory_for_a_file(self):
+        self._reload_source_with_nested("second.safetensors")
+        del sys.modules[self.ui_module].embedding_db
+        original_walk = os.walk
+
+        def flaky_walk(top, **kwargs):
+            # A transient DirEntry.is_dir() error can put a directory in filenames without calling onerror.
+            if walk.call_count == 1:
+                return iter([(top, [], ["first.safetensors", "nested"])])
+            return original_walk(top, **kwargs)
+
+        for operation in ("init", "refresh"):
+            self.read_tensor.reset_mock()
+            with self.subTest(operation=operation), patch.object(os, "walk", side_effect=flaky_walk) as walk:
+                if operation == "init":
+                    api = self.api_class(MagicMock(), Lock())
+                else:
+                    api.refresh_embeddings()
+                self.assertEqual(list(api.get_embeddings()["loaded"]), ["first", "second"])
+                self.assertEqual(walk.call_count, 2)
+                self.assertEqual(self.read_tensor.call_count, 2)
 
     def test_refresh_retries_partial_scan_once_before_loading_any_files(self):
         self._reload_source_with_nested("second.safetensors")

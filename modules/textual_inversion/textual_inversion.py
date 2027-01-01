@@ -1,4 +1,5 @@
 import os
+import stat
 from collections import namedtuple
 from contextlib import nullcontext
 
@@ -174,7 +175,10 @@ class EmbeddingDatabase:
                 try:
                     fullfn = os.path.join(root, fn)
 
-                    if os.stat(fullfn).st_size == 0:
+                    info = os.stat(fullfn)
+                    if strict and stat.S_ISDIR(info.st_mode):
+                        raise IsADirectoryError(fullfn)
+                    if info.st_size == 0:
                         continue
 
                     yield fullfn, fn
