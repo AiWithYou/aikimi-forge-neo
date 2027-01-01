@@ -173,6 +173,98 @@ class CheckpointEditorTests(unittest.TestCase):
                     self.assertEqual(self.files(), self.before)
         self.page.lister.update_file_entry.assert_not_called()
 
+    def test_disambiguate_case_using_the_actual_model_directory(self):
+        alias = self.a.with_stem("SAME")
+        sibling = alias.with_suffix(".ckpt")
+        form = self.open(self.a)
+        sibling.touch()
+        if alias.exists():
+            # A case-insensitive volume can also have a case-preserving normcase.
+            with patch.object(os.path, "normcase", lambda path: os.fspath(path)):
+                self.assert_blocked(form, self.a)
+                self.register(sibling)
+                with self.assertRaises(gr.Error):
+                    self.open(self.a)
+        else:
+            self.register(sibling)
+            self.submit(self.save, form, self.a)
+            self.submit(self.preview, form, self.a)
+            self.assertFalse(alias.with_suffix(".json").exists())
+            self.assertFalse(alias.with_suffix(".png").exists())
+
+    def test_cleanup_leaves_another_folders_files_alone(self):
+        form = self.open(self.a)
+        replace = self.editor._replace
+        moved = self.root / "moved"
+        unrelated = []
+
+        def change_folder(name, item, check, temporary, output):
+            self.a.parent.rename(moved)
+            other = Path(temporary)
+            other.parent.mkdir(parents=True)
+            other.write_bytes(b"unrelated")
+            unrelated.append(other)
+            replace(name, item, check, temporary, output)
+
+        for event in (self.preview, self.save):
+            with self.subTest(action=event["fn"].__name__), patch.object(self.editor, "_replace", change_folder):
+                with self.assertRaises(gr.Error):
+                    self.submit(event, form, self.a)
+                different = self.a.parent.rename(self.root / event["fn"].__name__)
+                moved.rename(self.a.parent)
+                self.assertEqual((different / unrelated[-1].relative_to(self.a.parent)).read_bytes(), b"unrelated")
+                for suffix in (".png", ".json"):
+                    path = self.a.with_suffix(suffix)
+                    self.assertEqual(path.read_bytes(), self.before[path])
+        self.page.lister.update_file_entry.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows DACL")
+    def test_replacement_retains_an_explicit_protected_dacl(self):
+        import ctypes
+
+        api = ctypes.WinDLL("advapi32", use_last_error=True)
+        sd = ctypes.c_void_p()
+        # Protected ACL, full access to the owner only.
+        self.assertTrue(api.ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;FA;;;OW)", 1, ctypes.byref(sd), None))
+        self.addCleanup(ctypes.windll.kernel32.LocalFree, sd)
+
+        def permissions(output):
+            descriptor = ctypes.create_string_buffer(4096)
+            size = ctypes.c_ulong()
+            self.assertTrue(api.GetFileSecurityW(str(output), 4, descriptor, len(descriptor), ctypes.byref(size)))
+            return descriptor.raw[:size.value]
+
+        for event, suffix in ((self.preview, ".png"), (self.save, ".json")):
+            with self.subTest(suffix=suffix):
+                output = self.a.with_suffix(suffix)
+                inherited = permissions(output)
+                self.assertTrue(api.SetFileSecurityW(str(output), 4, sd))
+                before = permissions(output)
+                self.assertFalse(before == inherited)
+                self.submit(event, self.open(self.a), self.a)
+                self.assertNotEqual(output.read_bytes(), self.before[output])
+                self.assertTrue(permissions(output) == before, "The replacement lost its protected DACL")
+
+    @unittest.skipUnless(os.name == "nt", "Windows read-only attribute")
+    def test_failed_replacement_of_read_only_files_leaves_no_temporary_data(self):
+        for event, suffix in ((self.preview, ".png"), (self.save, ".json")):
+            with self.subTest(suffix=suffix):
+                output = self.a.with_suffix(suffix)
+                output.chmod(0o444)
+                try:
+                    with self.assertRaises(PermissionError):
+                        self.submit(event, self.open(self.a), self.a)
+                    self.assertEqual(self.files(), self.before)
+                finally:
+                    output.chmod(0o600)
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode")
+    def test_preview_retains_permission_bits(self):
+        preview = self.a.with_suffix(".png")
+        preview.chmod(0o640)
+        self.submit(self.preview, self.open(self.a), self.a)
+        self.assertEqual(preview.stat().st_mode & 0o777, 0o640)
+
     def test_a_rebuild_while_reading_cannot_return_a_mixed_form(self):
         original = self.item
         original["preview"] = "a.png"

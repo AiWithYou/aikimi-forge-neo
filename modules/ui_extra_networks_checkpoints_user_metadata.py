@@ -13,6 +13,36 @@ from modules_forge import main_entry, presets
 refresh_symbol = '\U0001f504'  # 🔄
 
 
+def _prepare_replacement(temporary, destination):
+    try:
+        mode = destination.lstat().st_mode
+    except FileNotFoundError:
+        # On Windows rename refuses to overwrite a file created in the meantime.
+        return os.rename
+    if os.name != "nt":
+        os.chmod(temporary, mode & 0o777)
+        return os.replace
+
+    # os.replace alone gives an existing file the directory's default DACL.
+    import ctypes
+
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    dacl = 0x0004  # DACL_SECURITY_INFORMATION
+    inherit = 0x0100  # SE_DACL_AUTO_INHERIT_REQ
+    size = ctypes.c_ulong()
+    api.GetFileSecurityW(str(destination), dacl, None, 0, ctypes.byref(size))
+    if not size.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    sd = ctypes.create_string_buffer(size.value)
+    if not (
+        api.GetFileSecurityW(str(destination), dacl, sd, size, ctypes.byref(size))
+        and api.SetSecurityDescriptorControl(sd, inherit, inherit)
+        and api.SetFileSecurityW(str(temporary), dacl, sd)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return os.replace
+
+
 def _module_choices(modules):
     choices = sorted(((label, key) for key, (label, _) in modules.items()), key=lambda item: item[0].casefold())
     return [("Built in", "Built in"), *choices]
@@ -71,26 +101,39 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
         # page.items collapses equal stems, including .ckpt and .safetensors sharing a sidecar.
         registered = None
         ambiguous = "Multiple checkpoints share the same metadata and preview. Use separate names or folders."
-        stem = os.path.normcase(name)
-        stems = {stem}
-        if preview and stem.endswith(".preview"):
-            stems.add(stem.removesuffix(".preview"))
-        for checkpoint in sd_models.checkpoints_list.values():
-            other = checkpoint.filename
-            if other == filename:
-                registered = other
-            elif os.path.splitext(os.path.normcase(other))[0].rpartition(os.sep)[2] in stems:
-                if Path(other).parent.resolve() == model.parent.resolve():
-                    raise gr.Error(ambiguous)
-        if not registered:
-            raise gr.Error(stale)
+        folded = name.casefold()
+        alternate = folded.removesuffix(".preview") if preview and folded.endswith(".preview") else None
+
+        def shares_output(other):
+            candidate = other.casefold()
+            if candidate == alternate:
+                other += ".preview"
+            elif candidate != folded:
+                return False
+            if name == other:
+                return True
+            # normcase cannot tell whether this particular directory ignores case.
+            try:
+                return model.samefile(model.with_name(other + model.suffix))
+            except FileNotFoundError:
+                return False
+
         try:
+            for checkpoint in sd_models.checkpoints_list.values():
+                other = checkpoint.filename
+                if other == filename:
+                    registered = other
+                elif shares_output(os.path.splitext(os.path.basename(other))[0]):
+                    if Path(other).parent.resolve() == model.parent.resolve():
+                        raise gr.Error(ambiguous)
+            if not registered:
+                raise gr.Error(stale)
             if check_folder:
                 # A sibling may have appeared since the last scan, even while preparing the write.
                 with os.scandir(model.parent) as entries:
                     for entry in entries:
                         other, ext = os.path.splitext(entry.name)
-                        if os.path.normcase(other) not in stems or ext.lower() not in (".ckpt", ".safetensors", ".gguf"):
+                        if ext.lower() not in (".ckpt", ".safetensors", ".gguf") or not shares_output(other):
                             continue
                         if entry.name.endswith((".vae.ckpt", ".vae.safetensors")) or os.path.normcase(entry.name) == os.path.normcase(model.name):
                             continue
@@ -120,20 +163,25 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
     def _replace(self, name, item, check, temporary, destination):
         lock = sd_models._checkpoint_lock
         filename, preview = item.get("filename"), item.get("local_preview")
-        registry = check(destination)
-        if not lock.acquire(blocking=False):
-            # Don't trust file checks made before waiting. Retry once, outside the lock.
+        registry = sd_models.checkpoints_list
+        for attempt in range(2):
+            if check(destination) is not registry:
+                raise gr.Error("The checkpoint list changed. Reopen the editor.")
+            replace = _prepare_replacement(temporary, destination)
+            if lock.acquire(blocking=False):
+                break
+            if attempt:
+                raise gr.Error("The checkpoint list is changing. Reopen the editor.")
+            # Retry both the file checks and permission copy outside the lock.
             with lock:
                 pass
-            if check(destination) is not registry or not lock.acquire(blocking=False):
-                raise gr.Error("The checkpoint list is changing. Reopen the editor.")
         try:
             if (
                 registry is not sd_models.checkpoints_list or self.page.items.get(name) is not item
                 or item.get("filename") != filename or item.get("local_preview") != preview
             ):
                 raise gr.Error("The checkpoint list changed. Reopen the editor.")
-            os.replace(temporary, destination)
+            replace(temporary, destination)
         finally:
             lock.release()
 
@@ -176,11 +224,17 @@ class CheckpointUserMetadataEditor(ui_extra_networks_user_metadata.UserMetadataE
             return self._check_output(name, path, loaded_id, Path(preview), output, preview=True, final=final)
 
         def write_image(image, geninfo, destination):
+            from modules.atomic_file import discard_temporary
+
             check(destination, final=False)
-            with tempfile.TemporaryDirectory(dir=output.parent) as folder:
-                temporary = os.path.join(folder, "preview" + extension)
-                images.save_image_with_geninfo(image, geninfo, temporary)
+            with tempfile.NamedTemporaryFile(prefix=".aikimi-", suffix=extension, dir=output.parent, delete=False) as file:
+                temporary = Path(file.name)
+                original = os.fstat(file.fileno())
+            try:
+                images.save_image_with_geninfo(image, geninfo, str(temporary))
                 self._replace(name, item, check, temporary, output)
+            finally:
+                discard_temporary(temporary, original)
 
         return super().save_preview(index, gallery, name, item=item, write_image=write_image)
 

@@ -7,6 +7,7 @@ import os
 import stat
 import tempfile
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -14,6 +15,13 @@ from typing import Any
 # Windows path resolution/stat calls can briefly deny a concurrent replacement.
 # Serialize this small settings-only surface, including its metadata lookups.
 _write_lock = RLock()
+
+
+def discard_temporary(path: Path, original: os.stat_result) -> None:
+    """Never remove another file at the same path after a directory swap."""
+    with suppress(FileNotFoundError):
+        if original.st_ino and os.path.samestat(original, path.lstat()):
+            path.unlink()
 
 
 def atomic_write_text(
@@ -24,22 +32,24 @@ def atomic_write_text(
     Resolve symlinks to preserve the behavior of open(filename, "w"). Unique
     sibling temporary files prevent simultaneous saves from mixing their bytes.
     Existing permissions are retained; new files use tempfile's private defaults.
-    A custom replacement must either commit the file or raise.
+    A custom replacement must preserve permissions and either commit the file or raise.
     """
     payload = text.encode("utf-8")
     with _write_lock:
         target = Path(filename).resolve()
         try:
-            mode = stat.S_IMODE(target.stat().st_mode)
+            mode = stat.S_IMODE(target.stat().st_mode) if replace is None else None
         except FileNotFoundError:
             mode = None
 
-        temporary = None
+        temporary = original = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="wb", prefix=".aikimi-", suffix=".tmp", dir=target.parent, delete=False
             ) as file:
                 temporary = Path(file.name)
+                if replace is not None:
+                    original = os.fstat(file.fileno())
                 file.write(payload)
                 file.flush()
                 os.fsync(file.fileno())
@@ -51,7 +61,10 @@ def atomic_write_text(
             os.replace(temporary, target)
         finally:
             if temporary is not None:
-                temporary.unlink(missing_ok=True)
+                if original is None:
+                    temporary.unlink(missing_ok=True)
+                else:
+                    discard_temporary(temporary, original)
 
 
 def atomic_write_json(
